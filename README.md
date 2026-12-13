@@ -1,5 +1,7 @@
 # Minimap
 
+[![CI](https://github.com/NOllie7x/Minimap/actions/workflows/ci.yml/badge.svg)](https://github.com/NOllie7x/Minimap/actions/workflows/ci.yml)
+
 Minimap 是供开发者与编程代理协作的本地任务工作台。它把任务状态、负责人、当前下一步、检查点、等待依赖和决策请求保存在同一份 SQLite 数据中，并提供中文深色 Web 界面和命令行客户端。
 
 项目定位是开发工作连续性：任务不只保存“做什么”和“做到哪一步”，还保存接手者恢复工作所需的阻塞关系、未决请求、检查点和最近活动。人或编码代理可以通过恢复摘要在上下文切换、交接或长时间等待后快速继续工作。
@@ -120,4 +122,4 @@ API 前缀为 `/api/v1`。常用路由：
 
 ## 验证与当前边界
 
-`node tools/smoke.mjs` 和 `node tools/integration.mjs` 是仓库中的手工验证脚本，分别覆盖基础任务流转和项目权限、请求去重、依赖、收件箱及报表；`npm run mcp:test` 验证 MCP 握手、工具发现、上下文读取和写入生命周期；`npm run worker:test` 验证租约竞争、心跳、释放、过期恢复，以及自动执行成功、失败和超时写回。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、OIDC 登录、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 API、MCP、安全、OIDC 和 Worker 测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。

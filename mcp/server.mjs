@@ -4,7 +4,7 @@ import { createClient } from './client.mjs';
 import { MinimapMcpError } from './errors.mjs';
 import { invokeTool, TOOL_DEFINITIONS } from './tools.mjs';
 
-const SERVER_INFO = { name: 'minimap-mcp', version: '0.1.0' };
+const SERVER_INFO = { name: 'minimap-mcp', version: '0.2.0' };
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const DEFAULT_PROTOCOL = SUPPORTED_PROTOCOLS[0];
 let client;

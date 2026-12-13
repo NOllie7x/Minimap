@@ -1,0 +1,24 @@
+import { spawnSync } from 'node:child_process';
+
+const tests = [
+  ['API integration', 'tools/integration.mjs'],
+  ['MCP integration', 'tools/mcp-integration.mjs'],
+  ['Security integration', 'tools/security-integration.mjs'],
+  ['OIDC integration', 'tools/oidc-integration.mjs'],
+  ['Worker integration', 'tools/worker-integration.mjs']
+];
+
+for (const [name, script] of tests) {
+  console.log(`\n=== ${name} ===`);
+  const result = spawnSync(process.execPath, [script], {
+    cwd: process.cwd(),
+    env: process.env,
+    stdio: 'inherit',
+    timeout: 120000
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    process.exitCode = result.status || 1;
+    break;
+  }
+}

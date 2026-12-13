@@ -1,6 +1,6 @@
 {
   "name": "minimap",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "backup": "node tools/backup.mjs",
     "restore": "node tools/restore.mjs",
     "restore:drill": "node tools/restore-drill.mjs",
+    "test": "node tools/test-all.mjs",
     "tasks": "node tools/tasks.mjs",
     "integration": "node tools/integration.mjs",
     "mcp": "node mcp/server.mjs",
