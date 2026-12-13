@@ -425,8 +425,8 @@ async function loadState() {
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, prefix TEXT NOT NULL UNIQUE, title TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'private')), owner TEXT NOT NULL, created_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL CHECK (project_number > 0), record_kind TEXT NOT NULL DEFAULT 'work' CHECK (record_kind IN ('work', 'knowledge')), title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', dri TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')), due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'in_progress', 'waiting', 'parked', 'done', 'closed')), version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, lease_owner TEXT, lease_expires_at TEXT, lease_heartbeat_at TEXT, workspace TEXT, branch TEXT, UNIQUE(project_prefix, project_number));
+    CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, prefix TEXT NOT NULL UNIQUE, title TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'private')), owner TEXT NOT NULL, created_at TEXT NOT NULL, archived_at TEXT);
+    CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL CHECK (project_number > 0), record_kind TEXT NOT NULL DEFAULT 'work' CHECK (record_kind IN ('work', 'knowledge')), title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', dri TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')), due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'in_progress', 'waiting', 'parked', 'done', 'closed')), version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, lease_owner TEXT, lease_expires_at TEXT, lease_heartbeat_at TEXT, workspace TEXT, branch TEXT, archived_at TEXT, UNIQUE(project_prefix, project_number));
     CREATE TABLE IF NOT EXISTS task_events (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), action TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, from_state TEXT, to_state TEXT, note TEXT NOT NULL DEFAULT '', context_json TEXT NOT NULL DEFAULT '{}', request_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS memberships (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), subject_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('viewer', 'member', 'writer', 'manager', 'admin')), status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, UNIQUE(project_id, subject_id));
     CREATE TABLE IF NOT EXISTS peer_asks (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), request_type TEXT NOT NULL CHECK (request_type IN ('question', 'decision', 'fyi')), recipient_id TEXT NOT NULL, question TEXT NOT NULL, options_json TEXT NOT NULL DEFAULT '[]', answer_json TEXT, status TEXT NOT NULL DEFAULT 'open', created_by TEXT NOT NULL, created_at TEXT NOT NULL, answered_at TEXT);
@@ -459,10 +459,10 @@ async function persist() {
   database.exec('BEGIN IMMEDIATE');
   try {
     database.exec('DELETE FROM task_events; DELETE FROM peer_asks; DELETE FROM memberships; DELETE FROM tasks; DELETE FROM projects; DELETE FROM idempotency_keys;');
-    const projectInsert = database.prepare('INSERT INTO projects (id,prefix,title,visibility,owner,created_at) VALUES (?,?,?,?,?,?)');
-    for (const project of state.projects) projectInsert.run(project.id, project.prefix, project.title, project.visibility, project.owner, project.created_at);
-    const taskInsert = database.prepare('INSERT INTO tasks (id,project_id,project_prefix,project_number,record_kind,title,brief,dri,priority,due_at,current_step,state,version,created_at,updated_at,blocked_by,lease_owner,lease_expires_at,lease_heartbeat_at,workspace,branch) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-    for (const task of state.tasks) taskInsert.run(task.id, task.project_id, task.project_prefix, task.project_number, task.record_kind, task.title, task.brief, task.dri, task.priority, asNullable(task.due_at), task.current_step, task.state, task.version, task.created_at, task.updated_at, asNullable(task.blocked_by), asNullable(task.lease_owner), asNullable(task.lease_expires_at), asNullable(task.lease_heartbeat_at), asNullable(task.workspace), asNullable(task.branch));
+    const projectInsert = database.prepare('INSERT INTO projects (id,prefix,title,visibility,owner,created_at,archived_at) VALUES (?,?,?,?,?,?,?)');
+    for (const project of state.projects) projectInsert.run(project.id, project.prefix, project.title, project.visibility, project.owner, project.created_at, asNullable(project.archived_at));
+    const taskInsert = database.prepare('INSERT INTO tasks (id,project_id,project_prefix,project_number,record_kind,title,brief,dri,priority,due_at,current_step,state,version,created_at,updated_at,blocked_by,lease_owner,lease_expires_at,lease_heartbeat_at,workspace,branch,archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    for (const task of state.tasks) taskInsert.run(task.id, task.project_id, task.project_prefix, task.project_number, task.record_kind, task.title, task.brief, task.dri, task.priority, asNullable(task.due_at), task.current_step, task.state, task.version, task.created_at, task.updated_at, asNullable(task.blocked_by), asNullable(task.lease_owner), asNullable(task.lease_expires_at), asNullable(task.lease_heartbeat_at), asNullable(task.workspace), asNullable(task.branch), asNullable(task.archived_at));
     const eventInsert = database.prepare('INSERT INTO task_events (id,task_id,action,actor,at,from_state,to_state,note,context_json,request_id) VALUES (?,?,?,?,?,?,?,?,?,?)');
     for (const event of state.events) eventInsert.run(event.id, event.task_id, event.action, event.actor, event.at, asNullable(event.from_state), asNullable(event.to_state), event.note || '', JSON.stringify(event.context || {}), event.request_id || id('legacy'));
     const memberInsert = database.prepare('INSERT INTO memberships (id,project_id,subject_id,role,status,created_at) VALUES (?,?,?,?,?,?)');
@@ -733,8 +733,11 @@ function checkWrite(res, project, subject) { if (!canWrite(project, subject)) { 
 function checkExpected(res, task, input) { if (input.expected_version !== undefined && Number(input.expected_version) !== task.version) { error(res, 409, 'TASK_VERSION_CONFLICT', '工单已被其他人更新', { current_version: task.version, task: publicTask(task) }); return false; } return true; }
 function replay(req, res) { const key = req.headers['idempotency-key']; if (!key || req.method === 'GET') return false; const saved = state.idempotency[`${actor(req)}:${key}`]; if (!saved) return false; send(res, saved.status, saved.body, { 'x-idempotent-replay': 'true' }); return true; }
 async function writeResult(req, res, status, bodyValue) { const key = req.headers['idempotency-key']; if (key) { state.idempotency[`${actor(req)}:${key}`] = { status, body: bodyValue, created_at: now() }; await persist(); } send(res, status, bodyValue); }
-function visibleProjects(subject) { return state.projects.filter((project) => canRead(project, subject)); }
-function visibleTasks(subject) { const projects = new Set(visibleProjects(subject).map((project) => project.prefix)); return state.tasks.filter((task) => projects.has(task.project_prefix)); }
+function visibleProjects(subject, includeArchived = false) { return state.projects.filter((project) => canRead(project, subject) && (includeArchived || !project.archived_at)); }
+function visibleTasks(subject, includeArchived = false) {
+  const projects = new Map(visibleProjects(subject, includeArchived).map((project) => [project.prefix, project]));
+  return state.tasks.filter((task) => projects.has(task.project_prefix) && (includeArchived || !task.archived_at));
+}
 
 async function route(req, res) {
   res.requestId = id('req'); const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); const pathname = url.pathname.replace(/^\/minimap(?=\/|$)/, '') || '/';
@@ -762,15 +765,28 @@ async function route(req, res) {
   if (pathname === '/api/v1/context' && req.method === 'GET') return send(res, 200, { service: 'minimap-local', actor: subject, auth_mode: AUTH_MODE, schema_version: state.schema_version, capabilities: [...Object.keys(TRANSITIONS), 'context_pack', 'lease_claim', 'lease_heartbeat', 'lease_release', 'lease_recovery'], context_pack_versions: [1, 2], activity_actions: [...ACTIVITY_ACTIONS], projects: visibleProjects(subject).map((project) => ({ prefix: project.prefix, title: project.title, visibility: project.visibility })), request_id: res.requestId });
   if (!pathname.startsWith('/api/v1/')) return serveStatic(res, pathname.slice(1));
   try {
-    if (pathname === '/api/v1/projects' && req.method === 'GET') return send(res, 200, { items: visibleProjects(subject), request_id: res.requestId });
+    if (pathname === '/api/v1/projects' && req.method === 'GET') return send(res, 200, { items: visibleProjects(subject, url.searchParams.get('include_archived') === '1'), request_id: res.requestId });
     if (pathname === '/api/v1/projects' && req.method === 'POST') {
       const input = await body(req); const prefix = String(input.prefix || '').trim().toUpperCase(); if (!/^[A-Z][A-Z0-9_]{0,15}$/.test(prefix) || !String(input.title || '').trim()) return error(res, 400, 'INVALID_PROJECT', '项目需要有效的 prefix 和 title'); if (projectByPrefix(prefix)) return error(res, 409, 'PROJECT_EXISTS', '项目 prefix 已存在');
-      const project = { id: id('prj'), prefix, title: String(input.title).trim(), visibility: input.visibility === 'private' ? 'private' : 'shared', owner: subject, created_at: now() }; state.projects.push(project); state.next_numbers[prefix] = 0; state.memberships.push({ id: id('mem'), project_id: project.id, subject_id: subject, role: 'manager', status: 'active', created_at: now() }); await persist(); return writeResult(req, res, 201, { project, receipt: receipt(), request_id: res.requestId });
+      const project = { id: id('prj'), prefix, title: String(input.title).trim(), visibility: input.visibility === 'private' ? 'private' : 'shared', owner: subject, created_at: now(), archived_at: null }; state.projects.push(project); state.next_numbers[prefix] = 0; state.memberships.push({ id: id('mem'), project_id: project.id, subject_id: subject, role: 'manager', status: 'active', created_at: now() }); await persist(); return writeResult(req, res, 201, { project, receipt: receipt(), request_id: res.requestId });
     }
-    const projectMatch = /^\/api\/v1\/projects\/([^/]+)(?:\/(members))?$/.exec(pathname);
+    const projectMatch = /^\/api\/v1\/projects\/([^/]+)(?:\/(members|archive|restore))?$/.exec(pathname);
     if (projectMatch) {
       const project = projectByPrefix(decodeURIComponent(projectMatch[1]).toUpperCase()); if (!project || !checkRead(res, project, subject)) return;
       if (!projectMatch[2] && req.method === 'GET') return send(res, 200, { project, members: state.memberships.filter((item) => item.project_id === project.id), request_id: res.requestId });
+      if (projectMatch[2] === 'archive' && req.method === 'POST') {
+        if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以归档项目');
+        if (state.tasks.some((task) => task.project_prefix === project.prefix && task.state === 'in_progress')) return error(res, 409, 'PROJECT_HAS_ACTIVE_TASKS', '项目仍有进行中的任务，不能归档');
+        project.archived_at = now();
+        await persist();
+        return writeResult(req, res, 200, { project, receipt: receipt(), request_id: res.requestId });
+      }
+      if (projectMatch[2] === 'restore' && req.method === 'POST') {
+        if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以恢复项目');
+        project.archived_at = null;
+        await persist();
+        return writeResult(req, res, 200, { project, receipt: receipt(), request_id: res.requestId });
+      }
       if (projectMatch[2] === 'members' && req.method === 'GET') return send(res, 200, { items: state.memberships.filter((item) => item.project_id === project.id), request_id: res.requestId });
       if (projectMatch[2] === 'members' && req.method === 'POST') {
         if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以管理成员'); const input = await body(req); const memberSubject = String(input.subject_id || '').trim(); const role = String(input.role || 'member'); if (!memberSubject || !['viewer', 'member', 'writer', 'manager', 'admin'].includes(role)) return error(res, 400, 'INVALID_MEMBER', '成员需要 subject_id 和有效 role'); const existing = membership(project.id, memberSubject); if (existing) { existing.role = role; existing.status = 'active'; } else state.memberships.push({ id: id('mem'), project_id: project.id, subject_id: memberSubject, role, status: 'active', created_at: now() }); await persist(); return writeResult(req, res, 201, { member: membership(project.id, memberSubject), receipt: receipt(), request_id: res.requestId });
@@ -820,15 +836,42 @@ async function route(req, res) {
     }
     if (pathname === '/api/v1/tasks' && req.method === 'GET') {
       const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 100); const offset = Math.max(Number(url.searchParams.get('cursor') || 0), 0); const project = url.searchParams.get('project')?.toUpperCase(); const stateFilter = url.searchParams.get('state'); const dri = url.searchParams.get('dri'); const priority = url.searchParams.get('priority');
-      const items = visibleTasks(subject).filter((task) => (!project || task.project_prefix === project) && (!stateFilter || task.state === stateFilter) && (!dri || task.dri === dri) && (!priority || task.priority === priority)).sort((a, b) => b.updated_at.localeCompare(a.updated_at)); const page = items.slice(offset, offset + limit); return send(res, 200, { items: page.map(publicTask), next_cursor: offset + limit < items.length ? String(offset + limit) : null, request_id: res.requestId });
+      const items = visibleTasks(subject, url.searchParams.get('include_archived') === '1').filter((task) => (!project || task.project_prefix === project) && (!stateFilter || task.state === stateFilter) && (!dri || task.dri === dri) && (!priority || task.priority === priority)).sort((a, b) => b.updated_at.localeCompare(a.updated_at)); const page = items.slice(offset, offset + limit); return send(res, 200, { items: page.map(publicTask), next_cursor: offset + limit < items.length ? String(offset + limit) : null, request_id: res.requestId });
     }
     if (pathname === '/api/v1/tasks' && req.method === 'POST') {
-      const input = await body(req); const prefix = String(input.project || '').toUpperCase(); const project = projectByPrefix(prefix); if (!project) return error(res, 404, 'PROJECT_NOT_FOUND', '项目不存在'); if (!checkWrite(res, project, subject)) return; if (!String(input.title || '').trim() || !String(input.step || '').trim()) return error(res, 400, 'INVALID_TASK', '工单需要 title 和 step'); if (input.due_at !== undefined && input.due_at !== null && !validDateTime(input.due_at)) return error(res, 400, 'INVALID_TASK', 'due_at 必须是 UTC ISO-8601 时间');
-      const number = (state.next_numbers[prefix] || 0) + 1; state.next_numbers[prefix] = number; const timestamp = now(); const task = { id: id('task'), ticket: `${prefix}-${number}`, project_prefix: prefix, project_id: project.id, project_number: number, record_kind: input.record_kind === 'knowledge' ? 'knowledge' : 'work', title: String(input.title).trim(), brief: String(input.brief || ''), dri: String(input.dri || subject), priority: ['low', 'normal', 'high', 'urgent'].includes(input.priority) ? input.priority : 'normal', due_at: input.due_at || null, current_step: String(input.step).trim(), state: 'ready', version: 1, created_at: timestamp, updated_at: timestamp, blocked_by: null, lease_owner: null, lease_expires_at: null, lease_heartbeat_at: null, workspace: null, branch: null }; state.tasks.push(task); addEvent(task, 'add', req, `创建工单：${task.current_step}`, { from_state: null, to_state: 'ready' }); await persist(); return writeResult(req, res, 201, { task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
+      const input = await body(req); const prefix = String(input.project || '').toUpperCase(); const project = projectByPrefix(prefix); if (!project) return error(res, 404, 'PROJECT_NOT_FOUND', '项目不存在'); if (project.archived_at) return error(res, 409, 'PROJECT_ARCHIVED', '归档项目不能创建任务'); if (!checkWrite(res, project, subject)) return; if (!String(input.title || '').trim() || !String(input.step || '').trim()) return error(res, 400, 'INVALID_TASK', '工单需要 title 和 step'); if (input.due_at !== undefined && input.due_at !== null && !validDateTime(input.due_at)) return error(res, 400, 'INVALID_TASK', 'due_at 必须是 UTC ISO-8601 时间');
+      const number = (state.next_numbers[prefix] || 0) + 1; state.next_numbers[prefix] = number; const timestamp = now(); const task = { id: id('task'), ticket: `${prefix}-${number}`, project_prefix: prefix, project_id: project.id, project_number: number, record_kind: input.record_kind === 'knowledge' ? 'knowledge' : 'work', title: String(input.title).trim(), brief: String(input.brief || ''), dri: String(input.dri || subject), priority: ['low', 'normal', 'high', 'urgent'].includes(input.priority) ? input.priority : 'normal', due_at: input.due_at || null, current_step: String(input.step).trim(), state: 'ready', version: 1, created_at: timestamp, updated_at: timestamp, blocked_by: null, lease_owner: null, lease_expires_at: null, lease_heartbeat_at: null, workspace: null, branch: null, archived_at: null }; state.tasks.push(task); addEvent(task, 'add', req, `创建工单：${task.current_step}`, { from_state: null, to_state: 'ready' }); await persist(); return writeResult(req, res, 201, { task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
     }
     const taskMatch = /^\/api\/v1\/tasks\/([^/]+)(?:\/(.*))?$/.exec(pathname);
     if (taskMatch) {
       const task = taskByTicket(decodeURIComponent(taskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; const suffix = taskMatch[2] || '';
+      if (suffix === 'archive' && req.method === 'POST') {
+        if (!checkWrite(res, project, subject)) return;
+        const input = await body(req);
+        if (!checkExpected(res, task, input)) return;
+        if (task.state === 'in_progress' || leaseActive(task)) return error(res, 409, 'TASK_ACTIVE', '进行中或已领取的任务不能归档');
+        if (state.tasks.some((item) => item.blocked_by === task.ticket && !['done', 'closed'].includes(item.state))) return error(res, 409, 'TASK_HAS_DEPENDENTS', '仍有任务依赖此任务，不能归档');
+        const from = task.state;
+        task.archived_at = now();
+        task.version += 1;
+        task.updated_at = now();
+        clearLease(task);
+        addEvent(task, 'archive', req, '任务已归档', { from_state: from, to_state: task.state });
+        await persist();
+        return writeResult(req, res, 200, { task: publicTask(task), receipt: receipt(), request_id: res.requestId });
+      }
+      if (suffix === 'restore' && req.method === 'POST') {
+        if (!checkWrite(res, project, subject)) return;
+        const input = await body(req);
+        if (!checkExpected(res, task, input)) return;
+        const from = task.state;
+        task.archived_at = null;
+        task.version += 1;
+        task.updated_at = now();
+        addEvent(task, 'restore', req, '任务已恢复', { from_state: from, to_state: task.state });
+        await persist();
+        return writeResult(req, res, 200, { task: publicTask(task), receipt: receipt(), request_id: res.requestId });
+      }
       if (suffix === 'lease/heartbeat' && req.method === 'POST') {
         if (!checkWrite(res, project, subject)) return;
         const input = await body(req);

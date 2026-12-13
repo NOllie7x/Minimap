@@ -13,6 +13,7 @@ All notable changes to Minimap are documented here.
 - OIDC Bearer JWT/JWKS validation and browser Authorization Code + PKCE login.
 - Signed browser sessions, logout, rate limiting, Origin checks and security headers.
 - Personal Windows startup, scheduled backup and non-destructive restore drill.
+- Safe project and task archive/restore with maintenance UI and archived-data filtering.
 - Cross-platform GitHub Actions CI and unified `npm test` command.
 
 ### Changed

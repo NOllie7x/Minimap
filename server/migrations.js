@@ -106,5 +106,16 @@ export function runMigrations(db) {
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  if (!applied.has(5)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const projectColumns = new Set(db.prepare('PRAGMA table_info(projects)').all().map((row) => row.name));
+      const taskColumns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map((row) => row.name));
+      if (!projectColumns.has('archived_at')) db.exec('ALTER TABLE projects ADD COLUMN archived_at TEXT');
+      if (!taskColumns.has('archived_at')) db.exec('ALTER TABLE tasks ADD COLUMN archived_at TEXT');
+      mark(5);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
   return db.prepare('SELECT version, applied_at FROM schema_migrations ORDER BY version').all();
 }

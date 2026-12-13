@@ -5,7 +5,8 @@ CREATE TABLE IF NOT EXISTS projects (
   title TEXT NOT NULL,
   visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'private')),
   owner TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  archived_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   lease_heartbeat_at TEXT,
   workspace TEXT,
   branch TEXT,
+  archived_at TEXT,
   UNIQUE(project_prefix, project_number)
 );
 

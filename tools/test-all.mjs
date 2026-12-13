@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 
 const tests = [
+  ['Web syntax', 'tools/web-syntax.mjs'],
   ['API integration', 'tools/integration.mjs'],
   ['MCP integration', 'tools/mcp-integration.mjs'],
   ['Security integration', 'tools/security-integration.mjs'],

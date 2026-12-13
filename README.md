@@ -30,6 +30,7 @@ node server/index.js
 - Worker 自动执行器支持 Codex 子进程、持续心跳、日志捕获、超时终止和失败回写。
 - API、MCP 和 Worker 支持 OIDC Bearer JWT、JWKS 缓存、issuer/audience 和过期时间校验。
 - 浏览器支持 OIDC Authorization Code + PKCE 登录、签名 HttpOnly 会话和退出登录。
+- 项目和任务支持安全归档与恢复；“管理”页面不会删除底层数据。
 - 面向人和编码代理的恢复摘要：Web 任务详情中可生成并复制文本或 JSON，CLI 使用 `tasks brief OPS-1` 获取机器可读 JSON，追加 `--text` 可直接输出交接文本，API 使用 `GET /api/v1/tasks/{ticket}/context-pack`。
 - SQLite 数据库完整性检查、在线一致性备份和带恢复前副本的恢复工具。
 

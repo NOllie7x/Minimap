@@ -69,6 +69,21 @@ try {
   await request(`/peer-asks/${ask.ask.id}/answer`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-minimap-actor': 'reviewer' }, body: JSON.stringify({ answer: 'tomorrow' }) });
   const report = await request('/reports');
   if (report.counts.ready < 1) throw new Error('report missing ready task');
+  const beforeArchive = await request(`/tasks/${created.task.ticket}`);
+  const archivedTask = await request(`/tasks/${created.task.ticket}/archive`, { method: 'POST', body: JSON.stringify({ expected_version: beforeArchive.task.version }) });
+  if (!archivedTask.task.archived_at) throw new Error('task archive failed');
+  const activeTaskList = await request('/tasks?limit=100');
+  if (activeTaskList.items.some((task) => task.ticket === created.task.ticket)) throw new Error('archived task remained in active list');
+  const allTaskList = await request('/tasks?limit=100&include_archived=1');
+  if (!allTaskList.items.some((task) => task.ticket === created.task.ticket)) throw new Error('archived task missing from maintenance list');
+  const restoredTask = await request(`/tasks/${created.task.ticket}/restore`, { method: 'POST', body: JSON.stringify({ expected_version: archivedTask.task.version }) });
+  if (restoredTask.task.archived_at) throw new Error('task restore failed');
+  await request('/projects/OPS/archive', { method: 'POST' });
+  const activeProjects = await request('/projects');
+  if (activeProjects.items.some((project) => project.prefix === 'OPS')) throw new Error('archived project remained in active list');
+  const allProjects = await request('/projects?include_archived=1');
+  if (!allProjects.items.some((project) => project.prefix === 'OPS' && project.archived_at)) throw new Error('archived project missing from maintenance list');
+  await request('/projects/OPS/restore', { method: 'POST' });
   console.log(`integration passed: ${created.task.ticket}, ${dependent.task.ticket}, ${after.task.events.length} events`);
 } finally {
   child.kill();
