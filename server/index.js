@@ -18,7 +18,45 @@ const HOST = process.env.HOST || '127.0.0.1';
 const AUTH_MODE = process.env.MINIMAP_AUTH_MODE || 'local';
 const TRUSTED_SUBJECT_HEADER = String(process.env.MINIMAP_TRUSTED_SUBJECT_HEADER || 'x-authenticated-subject').toLowerCase();
 const TRUSTED_SIGNATURE_HEADER = String(process.env.MINIMAP_TRUSTED_SIGNATURE_HEADER || 'x-authenticated-signature').toLowerCase();
+const TRUSTED_TIMESTAMP_HEADER = String(process.env.MINIMAP_TRUSTED_TIMESTAMP_HEADER || 'x-authenticated-timestamp').toLowerCase();
+const TRUSTED_NONCE_HEADER = String(process.env.MINIMAP_TRUSTED_NONCE_HEADER || 'x-authenticated-nonce').toLowerCase();
 const TRUSTED_HEADER_SECRET = process.env.MINIMAP_TRUSTED_HEADER_SECRET || '';
+const TRUSTED_MAX_SKEW_SECONDS = integerEnv('MINIMAP_TRUSTED_MAX_SKEW_SECONDS', 300, 30, 3600);
+const OIDC_ISSUER = String(process.env.MINIMAP_OIDC_ISSUER || '').replace(/\/$/, '');
+const OIDC_AUDIENCE = String(process.env.MINIMAP_OIDC_AUDIENCE || '');
+const OIDC_JWKS_URL = String(process.env.MINIMAP_OIDC_JWKS_URL || '');
+const OIDC_ALGORITHMS = new Set(String(process.env.MINIMAP_OIDC_ALGORITHMS || 'RS256,ES256').split(',').map((item) => item.trim()).filter(Boolean));
+const OIDC_SUBJECT_CLAIM = String(process.env.MINIMAP_OIDC_SUBJECT_CLAIM || 'sub');
+const OIDC_CLOCK_SKEW_SECONDS = integerEnv('MINIMAP_OIDC_CLOCK_SKEW_SECONDS', 60, 0, 3600);
+const OIDC_JWKS_CACHE_SECONDS = integerEnv('MINIMAP_OIDC_JWKS_CACHE_SECONDS', 300, 30, 86400);
+const OIDC_AUTHORIZATION_ENDPOINT = String(process.env.MINIMAP_OIDC_AUTHORIZATION_ENDPOINT || '');
+const OIDC_TOKEN_ENDPOINT = String(process.env.MINIMAP_OIDC_TOKEN_ENDPOINT || '');
+const OIDC_CLIENT_ID = String(process.env.MINIMAP_OIDC_CLIENT_ID || '');
+const OIDC_CLIENT_SECRET = String(process.env.MINIMAP_OIDC_CLIENT_SECRET || '');
+const OIDC_REDIRECT_URI = String(process.env.MINIMAP_OIDC_REDIRECT_URI || '');
+const OIDC_SCOPE = String(process.env.MINIMAP_OIDC_SCOPE || 'openid profile email');
+const OIDC_POST_LOGIN_PATH = String(process.env.MINIMAP_OIDC_POST_LOGIN_PATH || '/');
+const SESSION_SECRET = String(process.env.MINIMAP_SESSION_SECRET || '');
+const SESSION_MAX_AGE_SECONDS = integerEnv('MINIMAP_SESSION_MAX_AGE_SECONDS', 3600, 300, 86400);
+const OIDC_BROWSER_FIELDS = [OIDC_AUTHORIZATION_ENDPOINT, OIDC_TOKEN_ENDPOINT, OIDC_CLIENT_ID, OIDC_REDIRECT_URI, SESSION_SECRET].filter(Boolean);
+const OIDC_BROWSER_ENABLED = OIDC_BROWSER_FIELDS.length === 5;
+const SESSION_COOKIE_SECURE = process.env.MINIMAP_SESSION_COOKIE_SECURE === undefined
+  ? OIDC_REDIRECT_URI.startsWith('https://')
+  : booleanEnv('MINIMAP_SESSION_COOKIE_SECURE', true);
+const RATE_LIMIT_REQUESTS = integerEnv('MINIMAP_RATE_LIMIT_REQUESTS', 600, 0, 1000000);
+const RATE_LIMIT_WINDOW_SECONDS = integerEnv('MINIMAP_RATE_LIMIT_WINDOW_SECONDS', 60, 1, 86400);
+const ALLOWED_ORIGINS = new Set(String(process.env.MINIMAP_ALLOWED_ORIGINS || '').split(',').map((item) => item.trim()).filter(Boolean));
+const ALLOW_INSECURE_BIND = booleanEnv('MINIMAP_ALLOW_INSECURE_BIND', false);
+const ENABLE_HSTS = booleanEnv('MINIMAP_ENABLE_HSTS', false);
+const SECURITY_HEADERS = Object.freeze({
+  'content-security-policy': "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'",
+  'cross-origin-opener-policy': 'same-origin',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  ...(ENABLE_HSTS ? { 'strict-transport-security': 'max-age=31536000; includeSubDomains' } : {})
+});
 const STATES = new Set(['ready', 'in_progress', 'waiting', 'parked', 'done', 'closed']);
 const TRANSITIONS = {
   start: { from: ['ready'], to: 'in_progress' },
@@ -33,24 +71,335 @@ const TRANSITIONS = {
 };
 const ACTIVITY_ACTIONS = new Set(['log', 'checkpoint', 'handoff', 'question', 'decision', 'fyi', 'update']);
 const ADMIN_ACTORS = new Set(['local-dev', ...(process.env.MINIMAP_ADMINS || '').split(',').map((x) => x.trim()).filter(Boolean)]);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const rateBuckets = new Map();
+const seenNonces = new Map();
+let oidcJwksCache = { keys: [], expiresAt: 0 };
+let oidcJwksFetch = null;
+let oidcLastJwksRefreshAt = 0;
+
+if (!['local', 'trusted-header', 'oidc'].includes(AUTH_MODE)) throw new Error(`不支持的 MINIMAP_AUTH_MODE：${AUTH_MODE}`);
+if (!LOOPBACK_HOSTS.has(HOST) && AUTH_MODE === 'local' && !ALLOW_INSECURE_BIND) {
+  throw new Error('local 身份模式只能绑定回环地址；共享部署请使用 trusted-header 或显式设置 MINIMAP_ALLOW_INSECURE_BIND=true');
+}
+if (AUTH_MODE === 'trusted-header' && Buffer.byteLength(TRUSTED_HEADER_SECRET, 'utf8') < 32) {
+  throw new Error('trusted-header 模式要求 MINIMAP_TRUSTED_HEADER_SECRET 至少 32 字节');
+}
+if (AUTH_MODE === 'oidc') {
+  if (!OIDC_ISSUER || !OIDC_AUDIENCE || !OIDC_JWKS_URL) {
+    throw new Error('oidc 模式要求 MINIMAP_OIDC_ISSUER、MINIMAP_OIDC_AUDIENCE 和 MINIMAP_OIDC_JWKS_URL');
+  }
+  const jwksUrl = new URL(OIDC_JWKS_URL);
+  if (!['http:', 'https:'].includes(jwksUrl.protocol)) throw new Error('MINIMAP_OIDC_JWKS_URL 必须使用 http 或 https');
+  if (jwksUrl.protocol === 'http:' && !LOOPBACK_HOSTS.has(jwksUrl.hostname)) throw new Error('非回环 OIDC JWKS URL 必须使用 HTTPS');
+  if (!OIDC_ALGORITHMS.size || [...OIDC_ALGORITHMS].some((algorithm) => !['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'].includes(algorithm))) {
+    throw new Error('MINIMAP_OIDC_ALGORITHMS 包含不支持的算法');
+  }
+  if (OIDC_BROWSER_FIELDS.length && !OIDC_BROWSER_ENABLED) {
+    throw new Error('浏览器 OIDC 配置不完整；需要 authorization/token endpoint、client id、redirect uri 和 session secret');
+  }
+  if (OIDC_BROWSER_ENABLED) {
+    if (Buffer.byteLength(SESSION_SECRET, 'utf8') < 32) throw new Error('MINIMAP_SESSION_SECRET 至少需要 32 字节');
+    if (!OIDC_POST_LOGIN_PATH.startsWith('/') || OIDC_POST_LOGIN_PATH.startsWith('//')) throw new Error('MINIMAP_OIDC_POST_LOGIN_PATH 必须是站内绝对路径');
+    for (const endpoint of [OIDC_AUTHORIZATION_ENDPOINT, OIDC_TOKEN_ENDPOINT, OIDC_REDIRECT_URI]) {
+      const parsed = new URL(endpoint);
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('OIDC 浏览器端点必须使用 http 或 https');
+      if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsed.hostname)) throw new Error('非回环 OIDC 浏览器端点必须使用 HTTPS');
+    }
+    if (!ALLOWED_ORIGINS.size) ALLOWED_ORIGINS.add(new URL(OIDC_REDIRECT_URI).origin);
+  }
+}
 
 let state;
 let database;
 
 function now() { return new Date().toISOString(); }
 function id(prefix) { return `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`; }
+function integerEnv(name, fallback, min, max) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数`);
+  return value;
+}
+function booleanEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (['1', 'true', 'yes', 'on'].includes(raw.toLowerCase())) return true;
+  if (['0', 'false', 'no', 'off'].includes(raw.toLowerCase())) return false;
+  throw new Error(`${name} 必须是布尔值`);
+}
 function actor(req) {
+  if (req.authSubject) return req.authSubject;
   if (AUTH_MODE === 'trusted-header') return String(req.headers[TRUSTED_SUBJECT_HEADER] || '');
   return String(req.headers['x-minimap-actor'] || 'local-dev');
 }
-function authenticate(req) {
-  if (AUTH_MODE !== 'trusted-header') return { subject: actor(req) };
-  const subject = actor(req);
+function decodeBase64UrlJson(value) {
+  if (typeof value !== 'string' || !value || value.length > 10000) throw new Error('invalid JWT segment');
+  const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid JWT object');
+  return parsed;
+}
+
+async function oidcKeys(force = false) {
+  const timestamp = Date.now();
+  if (!force && oidcJwksCache.keys.length && oidcJwksCache.expiresAt > timestamp) return oidcJwksCache.keys;
+  if (oidcJwksFetch) return oidcJwksFetch;
+  oidcJwksFetch = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch(OIDC_JWKS_URL, { headers: { accept: 'application/json' }, signal: controller.signal });
+      if (!response.ok) throw new Error(`JWKS returned ${response.status}`);
+      const body = await response.json();
+      if (!Array.isArray(body.keys) || !body.keys.length) throw new Error('JWKS has no keys');
+      oidcJwksCache = { keys: body.keys, expiresAt: Date.now() + OIDC_JWKS_CACHE_SECONDS * 1000 };
+      oidcLastJwksRefreshAt = Date.now();
+      return oidcJwksCache.keys;
+    } catch (error) {
+      const providerError = new Error(`OIDC JWKS unavailable: ${error.message}`);
+      providerError.code = 'AUTH_PROVIDER_UNAVAILABLE';
+      throw providerError;
+    } finally {
+      clearTimeout(timer);
+      oidcJwksFetch = null;
+    }
+  })();
+  return oidcJwksFetch;
+}
+
+async function verifyOidcToken(token, expectedAudience = OIDC_AUDIENCE) {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 65536) throw new Error('token size');
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('token shape');
+  const header = decodeBase64UrlJson(parts[0]);
+  const claims = decodeBase64UrlJson(parts[1]);
+  if (!OIDC_ALGORITHMS.has(header.alg)) throw new Error('unsupported algorithm');
+  let keys = await oidcKeys(false);
+  let jwk = keys.find((key) => (!header.kid || key.kid === header.kid) && (!key.use || key.use === 'sig') && (!key.alg || key.alg === header.alg));
+  if (!jwk && header.kid && Date.now() - oidcLastJwksRefreshAt > 5000) {
+    keys = await oidcKeys(true);
+    jwk = keys.find((key) => key.kid === header.kid && (!key.use || key.use === 'sig') && (!key.alg || key.alg === header.alg));
+  }
+  if (!jwk) throw new Error('signing key not found');
+  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const algorithm = {
+    RS256: ['sha256'], RS384: ['sha384'], RS512: ['sha512'],
+    ES256: ['sha256', { key, dsaEncoding: 'ieee-p1363' }],
+    ES384: ['sha384', { key, dsaEncoding: 'ieee-p1363' }],
+    ES512: ['sha512', { key, dsaEncoding: 'ieee-p1363' }]
+  }[header.alg];
+  const verifyKey = algorithm.length === 1 ? key : algorithm[1];
+  const valid = crypto.verify(algorithm[0], Buffer.from(`${parts[0]}.${parts[1]}`), verifyKey, Buffer.from(parts[2], 'base64url'));
+  if (!valid) throw new Error('signature');
+  const timestamp = Math.floor(Date.now() / 1000);
+  if (String(claims.iss || '').replace(/\/$/, '') !== OIDC_ISSUER) throw new Error('issuer');
+  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!audiences.includes(expectedAudience)) throw new Error('audience');
+  if (typeof claims.exp !== 'number' || claims.exp + OIDC_CLOCK_SKEW_SECONDS <= timestamp) throw new Error('expired');
+  if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || claims.nbf - OIDC_CLOCK_SKEW_SECONDS > timestamp)) throw new Error('not active');
+  const subject = claims[OIDC_SUBJECT_CLAIM];
+  if (typeof subject !== 'string' || !subject.trim()) throw new Error('subject');
+  return { subject: subject.trim(), claims };
+}
+
+function parseCookies(req) {
+  const result = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const index = part.indexOf('=');
+    if (index <= 0) continue;
+    result[part.slice(0, index).trim()] = part.slice(index + 1).trim();
+  }
+  return result;
+}
+
+function signOpaque(payload, secret) {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto.createHmac('sha256', secret).update(body, 'utf8').digest('base64url');
+  return `${body}.${signature}`;
+}
+
+function verifyOpaque(value, secret) {
+  if (typeof value !== 'string' || value.length > 10000) return null;
+  const index = value.lastIndexOf('.');
+  if (index <= 0) return null;
+  const body = value.slice(0, index);
+  const signature = value.slice(index + 1);
+  const expected = crypto.createHmac('sha256', secret).update(body, 'utf8').digest('base64url');
+  if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  try { return JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+}
+
+function sessionFromRequest(req) {
+  if (!OIDC_BROWSER_ENABLED) return null;
+  const session = verifyOpaque(parseCookies(req).minimap_session, SESSION_SECRET);
+  if (!session || typeof session.sub !== 'string' || !session.sub || typeof session.exp !== 'number' || session.exp <= Math.floor(Date.now() / 1000)) return null;
+  return session;
+}
+
+function appendSetCookie(res, value) {
+  const existing = res.getHeader('set-cookie');
+  const values = existing === undefined ? [] : (Array.isArray(existing) ? existing : [String(existing)]);
+  res.setHeader('set-cookie', [...values, value]);
+}
+
+function cookieValue(name, value, options = {}) {
+  const parts = [`${name}=${value}`, `Path=${options.path || '/'}`, 'HttpOnly', `SameSite=${options.sameSite || 'Lax'}`];
+  if (options.maxAge !== undefined) parts.push(`Max-Age=${options.maxAge}`);
+  if (options.secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function safeReturnPath(value, fallback = OIDC_POST_LOGIN_PATH) {
+  return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//') && !/[\r\n]/.test(value) ? value : fallback;
+}
+
+function redirect(res, location) {
+  res.writeHead(302, {
+    ...SECURITY_HEADERS,
+    'cache-control': 'no-store',
+    location,
+    'x-request-id': res.requestId
+  });
+  res.end();
+}
+
+async function loginRedirect(req, res, url) {
+  if (!OIDC_BROWSER_ENABLED) return error(res, 503, 'OIDC_BROWSER_DISABLED', '浏览器 OIDC 登录未配置');
+  const state = crypto.randomBytes(32).toString('base64url');
+  const verifier = crypto.randomBytes(48).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const returnTo = safeReturnPath(url.searchParams.get('return_to'));
+  appendSetCookie(res, cookieValue('minimap_oidc_state', signOpaque({
+    state,
+    verifier,
+    return_to: returnTo,
+    exp: Math.floor(Date.now() / 1000) + 600
+  }, SESSION_SECRET), { path: '/auth', maxAge: 600, secure: SESSION_COOKIE_SECURE }));
+  const authorization = new URL(OIDC_AUTHORIZATION_ENDPOINT);
+  authorization.searchParams.set('response_type', 'code');
+  authorization.searchParams.set('client_id', OIDC_CLIENT_ID);
+  authorization.searchParams.set('redirect_uri', OIDC_REDIRECT_URI);
+  authorization.searchParams.set('scope', OIDC_SCOPE);
+  authorization.searchParams.set('state', state);
+  authorization.searchParams.set('code_challenge', challenge);
+  authorization.searchParams.set('code_challenge_method', 'S256');
+  return redirect(res, authorization.toString());
+}
+
+async function oidcCallback(req, res, url) {
+  if (!OIDC_BROWSER_ENABLED) return error(res, 503, 'OIDC_BROWSER_DISABLED', '浏览器 OIDC 登录未配置');
+  const stateCookie = verifyOpaque(parseCookies(req).minimap_oidc_state, SESSION_SECRET);
+  appendSetCookie(res, cookieValue('minimap_oidc_state', '', { path: '/auth', maxAge: 0, secure: SESSION_COOKIE_SECURE }));
+  if (!stateCookie || typeof stateCookie.exp !== 'number' || stateCookie.exp <= Math.floor(Date.now() / 1000)) return error(res, 400, 'OIDC_STATE_INVALID', '登录状态无效或已过期');
+  const returnedState = String(url.searchParams.get('state') || '');
+  const expectedState = String(stateCookie.state || '');
+  if (returnedState.length !== expectedState.length || !crypto.timingSafeEqual(Buffer.from(returnedState), Buffer.from(expectedState))) {
+    return error(res, 400, 'OIDC_STATE_INVALID', '登录 state 不匹配');
+  }
+  if (url.searchParams.get('error')) return error(res, 400, 'OIDC_LOGIN_FAILED', '身份提供方拒绝了登录');
+  const code = String(url.searchParams.get('code') || '');
+  if (!code) return error(res, 400, 'OIDC_CODE_MISSING', '缺少授权码');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let tokenPayload;
+  try {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: OIDC_REDIRECT_URI,
+      client_id: OIDC_CLIENT_ID,
+      code_verifier: String(stateCookie.verifier || '')
+    });
+    const headers = { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' };
+    if (OIDC_CLIENT_SECRET) headers.authorization = `Basic ${Buffer.from(`${OIDC_CLIENT_ID}:${OIDC_CLIENT_SECRET}`).toString('base64')}`;
+    const response = await fetch(OIDC_TOKEN_ENDPOINT, { method: 'POST', headers, body, signal: controller.signal });
+    if (!response.ok) throw new Error(`token endpoint returned ${response.status}`);
+    tokenPayload = await response.json();
+  } catch {
+    return error(res, 502, 'OIDC_TOKEN_EXCHANGE_FAILED', '无法完成 OIDC 授权码交换');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!tokenPayload?.id_token) return error(res, 502, 'OIDC_ID_TOKEN_MISSING', '身份提供方没有返回 ID token');
+  let identity;
+  try {
+    identity = await verifyOidcToken(tokenPayload.id_token, OIDC_CLIENT_ID);
+  } catch {
+    return error(res, 401, 'OIDC_ID_TOKEN_INVALID', 'ID token 校验失败');
+  }
+  const session = {
+    sub: identity.subject,
+    name: String(identity.claims.name || identity.claims.preferred_username || ''),
+    email: String(identity.claims.email || ''),
+    exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS
+  };
+  appendSetCookie(res, cookieValue('minimap_session', signOpaque(session, SESSION_SECRET), { maxAge: SESSION_MAX_AGE_SECONDS, secure: SESSION_COOKIE_SECURE }));
+  return redirect(res, safeReturnPath(stateCookie.return_to, OIDC_POST_LOGIN_PATH));
+}
+
+async function authenticate(req) {
+  if (AUTH_MODE === 'local') return { subject: actor(req) };
+  if (AUTH_MODE === 'oidc') {
+    const authorization = String(req.headers.authorization || '');
+    const match = /^Bearer\s+(.+)$/i.exec(authorization);
+    if (!match) {
+      const session = sessionFromRequest(req);
+      if (session) return { subject: session.sub, authType: 'session', session };
+      return { error: ['AUTH_REQUIRED', '需要 Bearer OIDC 令牌或浏览器会话', 401] };
+    }
+    try {
+      return { subject: (await verifyOidcToken(match[1].trim())).subject, authType: 'bearer' };
+    } catch (error) {
+      if (error.code === 'AUTH_PROVIDER_UNAVAILABLE') return { error: ['AUTH_PROVIDER_UNAVAILABLE', '身份提供方不可用', 503] };
+      return { error: ['UNAUTHENTICATED', 'OIDC 令牌无效', 401] };
+    }
+  }
+  const subject = String(req.headers[TRUSTED_SUBJECT_HEADER] || '').trim();
   const signature = String(req.headers[TRUSTED_SIGNATURE_HEADER] || '');
-  if (!TRUSTED_HEADER_SECRET || !subject || !signature) return { error: ['UNAUTHENTICATED', '需要可信网关身份'] };
-  const expected = crypto.createHmac('sha256', TRUSTED_HEADER_SECRET).update(subject, 'utf8').digest('hex');
+  const timestamp = String(req.headers[TRUSTED_TIMESTAMP_HEADER] || '');
+  const nonce = String(req.headers[TRUSTED_NONCE_HEADER] || '').trim();
+  if (!subject || !signature || !timestamp || !nonce) return { error: ['UNAUTHENTICATED', '需要可信网关身份、时间戳和 nonce'] };
+  const unixSeconds = Number(timestamp);
+  if (!Number.isInteger(unixSeconds) || Math.abs(Math.floor(Date.now() / 1000) - unixSeconds) > TRUSTED_MAX_SKEW_SECONDS) {
+    return { error: ['UNAUTHENTICATED', '可信网关时间戳无效或已过期'] };
+  }
+  if (nonce.length < 8 || nonce.length > 200) return { error: ['UNAUTHENTICATED', '可信网关 nonce 格式无效'] };
+  const nonceKey = `${subject}:${nonce}`;
+  const nonceExpiry = seenNonces.get(nonceKey);
+  if (nonceExpiry && nonceExpiry > Date.now()) return { error: ['UNAUTHENTICATED', '可信网关请求已被使用'] };
+  const expected = crypto.createHmac('sha256', TRUSTED_HEADER_SECRET).update(`${subject}\n${timestamp}\n${nonce}`, 'utf8').digest('hex');
   if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return { error: ['UNAUTHENTICATED', '可信网关身份签名无效'] };
+  seenNonces.set(nonceKey, Date.now() + TRUSTED_MAX_SKEW_SECONDS * 2000);
+  if (seenNonces.size > 20000) for (const [key, expiry] of seenNonces) if (expiry <= Date.now()) seenNonces.delete(key);
   return { subject };
+}
+function rateLimit(subject, req) {
+  if (!RATE_LIMIT_REQUESTS) return { allowed: true, remaining: RATE_LIMIT_REQUESTS, resetAt: Date.now() + RATE_LIMIT_WINDOW_SECONDS * 1000 };
+  const timestamp = Date.now();
+  const key = `${subject}:${req.socket.remoteAddress || 'unknown'}`;
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= timestamp) {
+    bucket = { count: 0, resetAt: timestamp + RATE_LIMIT_WINDOW_SECONDS * 1000 };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  if (rateBuckets.size > 10000) for (const [entryKey, entry] of rateBuckets) if (entry.resetAt <= timestamp) rateBuckets.delete(entryKey);
+  return { allowed: bucket.count <= RATE_LIMIT_REQUESTS, remaining: Math.max(0, RATE_LIMIT_REQUESTS - bucket.count), resetAt: bucket.resetAt };
+}
+function mutationOriginAllowed(req) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return true;
+  if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') return false;
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.size) return ALLOWED_ORIGINS.has(origin);
+  try {
+    const parsed = new URL(origin);
+    const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    return parsed.host === forwardedHost;
+  } catch {
+    return false;
+  }
 }
 function validDateTime(value) { return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && !Number.isNaN(Date.parse(value)); }
 function emptyState() { return { schema_version: 2, projects: [], tasks: [], events: [], memberships: [], asks: [], idempotency: {}, next_numbers: {} }; }
@@ -77,7 +426,7 @@ async function loadState() {
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, prefix TEXT NOT NULL UNIQUE, title TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'private')), owner TEXT NOT NULL, created_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL CHECK (project_number > 0), record_kind TEXT NOT NULL DEFAULT 'work' CHECK (record_kind IN ('work', 'knowledge')), title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', dri TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')), due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'in_progress', 'waiting', 'parked', 'done', 'closed')), version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, UNIQUE(project_prefix, project_number));
+    CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL CHECK (project_number > 0), record_kind TEXT NOT NULL DEFAULT 'work' CHECK (record_kind IN ('work', 'knowledge')), title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', dri TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')), due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'in_progress', 'waiting', 'parked', 'done', 'closed')), version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, lease_owner TEXT, lease_expires_at TEXT, lease_heartbeat_at TEXT, workspace TEXT, branch TEXT, UNIQUE(project_prefix, project_number));
     CREATE TABLE IF NOT EXISTS task_events (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), action TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, from_state TEXT, to_state TEXT, note TEXT NOT NULL DEFAULT '', context_json TEXT NOT NULL DEFAULT '{}', request_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS memberships (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), subject_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('viewer', 'member', 'writer', 'manager', 'admin')), status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, UNIQUE(project_id, subject_id));
     CREATE TABLE IF NOT EXISTS peer_asks (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), request_type TEXT NOT NULL CHECK (request_type IN ('question', 'decision', 'fyi')), recipient_id TEXT NOT NULL, question TEXT NOT NULL, options_json TEXT NOT NULL DEFAULT '[]', answer_json TEXT, status TEXT NOT NULL DEFAULT 'open', created_by TEXT NOT NULL, created_at TEXT NOT NULL, answered_at TEXT);
@@ -112,8 +461,8 @@ async function persist() {
     database.exec('DELETE FROM task_events; DELETE FROM peer_asks; DELETE FROM memberships; DELETE FROM tasks; DELETE FROM projects; DELETE FROM idempotency_keys;');
     const projectInsert = database.prepare('INSERT INTO projects (id,prefix,title,visibility,owner,created_at) VALUES (?,?,?,?,?,?)');
     for (const project of state.projects) projectInsert.run(project.id, project.prefix, project.title, project.visibility, project.owner, project.created_at);
-    const taskInsert = database.prepare('INSERT INTO tasks (id,project_id,project_prefix,project_number,record_kind,title,brief,dri,priority,due_at,current_step,state,version,created_at,updated_at,blocked_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-    for (const task of state.tasks) taskInsert.run(task.id, task.project_id, task.project_prefix, task.project_number, task.record_kind, task.title, task.brief, task.dri, task.priority, asNullable(task.due_at), task.current_step, task.state, task.version, task.created_at, task.updated_at, asNullable(task.blocked_by));
+    const taskInsert = database.prepare('INSERT INTO tasks (id,project_id,project_prefix,project_number,record_kind,title,brief,dri,priority,due_at,current_step,state,version,created_at,updated_at,blocked_by,lease_owner,lease_expires_at,lease_heartbeat_at,workspace,branch) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    for (const task of state.tasks) taskInsert.run(task.id, task.project_id, task.project_prefix, task.project_number, task.record_kind, task.title, task.brief, task.dri, task.priority, asNullable(task.due_at), task.current_step, task.state, task.version, task.created_at, task.updated_at, asNullable(task.blocked_by), asNullable(task.lease_owner), asNullable(task.lease_expires_at), asNullable(task.lease_heartbeat_at), asNullable(task.workspace), asNullable(task.branch));
     const eventInsert = database.prepare('INSERT INTO task_events (id,task_id,action,actor,at,from_state,to_state,note,context_json,request_id) VALUES (?,?,?,?,?,?,?,?,?,?)');
     for (const event of state.events) eventInsert.run(event.id, event.task_id, event.action, event.actor, event.at, asNullable(event.from_state), asNullable(event.to_state), event.note || '', JSON.stringify(event.context || {}), event.request_id || id('legacy'));
     const memberInsert = database.prepare('INSERT INTO memberships (id,project_id,subject_id,role,status,created_at) VALUES (?,?,?,?,?,?)');
@@ -126,7 +475,76 @@ async function persist() {
   } catch (error) { database.exec('ROLLBACK'); throw error; }
 }
 
-function send(res, status, body, headers = {}) { const payload = typeof body === 'string' ? body : JSON.stringify(body); res.writeHead(status, { 'content-type': typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8', ...headers }); res.end(payload); }
+function leaseView(task) {
+  if (!task.lease_owner) return null;
+  return {
+    owner: task.lease_owner,
+    expires_at: task.lease_expires_at,
+    heartbeat_at: task.lease_heartbeat_at,
+    workspace: task.workspace,
+    branch: task.branch
+  };
+}
+
+function leaseActive(task) {
+  return Boolean(task.lease_owner && task.lease_expires_at && Date.parse(task.lease_expires_at) > Date.now());
+}
+
+function clearLease(task) {
+  task.lease_owner = null;
+  task.lease_expires_at = null;
+  task.lease_heartbeat_at = null;
+  task.workspace = null;
+  task.branch = null;
+}
+
+function addSystemEvent(task, action, note, context = {}) {
+  const timestamp = now();
+  const event = {
+    id: id('evt'),
+    task_id: task.id,
+    action,
+    actor: 'system',
+    at: timestamp,
+    from_state: 'in_progress',
+    to_state: 'ready',
+    note,
+    context,
+    request_id: id('req')
+  };
+  state.events.push(event);
+  return event;
+}
+
+async function recoverExpiredLeases() {
+  const expired = state.tasks.filter((task) => task.lease_owner && task.lease_expires_at && Date.parse(task.lease_expires_at) <= Date.now());
+  if (!expired.length) return [];
+  const recovered = [];
+  for (const task of expired) {
+    const previous = leaseView(task);
+    task.state = 'ready';
+    task.version += 1;
+    task.updated_at = now();
+    clearLease(task);
+    addSystemEvent(task, 'lease_expired', '租约已过期，任务恢复为就绪', { previous_lease: previous });
+    recovered.push({ ticket: task.ticket, version: task.version, previous_lease: previous });
+  }
+  await persist();
+  return recovered;
+}
+
+function send(res, status, body, headers = {}) {
+  const payload = typeof body === 'string' ? body : JSON.stringify(body);
+  const contentType = typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8';
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    'cache-control': contentType.includes('json') ? 'no-store' : 'no-cache',
+    'content-type': contentType,
+    ...(res.requestId ? { 'x-request-id': res.requestId } : {}),
+    ...headers
+  });
+  res.end(payload);
+}
 function error(res, status, code, message, details = {}) { send(res, status, { error: { code, message, details }, request_id: res.requestId }); }
 async function body(req) { let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 2_000_000) throw Object.assign(new Error('请求体过大'), { status: 413, code: 'PAYLOAD_TOO_LARGE' }); } if (!raw) return {}; try { return JSON.parse(raw); } catch { throw Object.assign(new Error('请求体必须是 JSON'), { status: 400, code: 'INVALID_JSON' }); } }
 function projectByPrefix(prefix) { return state.projects.find((item) => item.prefix === prefix); }
@@ -319,12 +737,29 @@ function visibleProjects(subject) { return state.projects.filter((project) => ca
 function visibleTasks(subject) { const projects = new Set(visibleProjects(subject).map((project) => project.prefix)); return state.tasks.filter((task) => projects.has(task.project_prefix)); }
 
 async function route(req, res) {
-  res.requestId = id('req'); const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); const pathname = url.pathname.replace(/^\/minimap(?=\/|$)/, '') || '/'; const auth = authenticate(req); if (auth.error) return error(res, 401, auth.error[0], auth.error[1]); const subject = auth.subject;
-  if (replay(req, res)) return;
+  res.requestId = id('req'); const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); const pathname = url.pathname.replace(/^\/minimap(?=\/|$)/, '') || '/';
   if (pathname === '/healthz') return send(res, 200, { status: 'ok', service: 'minimap-local', request_id: res.requestId });
   if (pathname === '/readyz') return send(res, 200, { status: 'ready', schema_version: state.schema_version, request_id: res.requestId });
-  if (pathname === '/api/v1/context' && req.method === 'GET') return send(res, 200, { service: 'minimap-local', actor: subject, schema_version: state.schema_version, capabilities: [...Object.keys(TRANSITIONS), 'context_pack'], context_pack_versions: [1, 2], activity_actions: [...ACTIVITY_ACTIONS], projects: visibleProjects(subject).map((project) => ({ prefix: project.prefix, title: project.title, visibility: project.visibility })), request_id: res.requestId });
+  if (AUTH_MODE === 'oidc' && pathname === '/auth/login' && req.method === 'GET') return loginRedirect(req, res, url);
+  if (AUTH_MODE === 'oidc' && pathname === '/auth/callback' && req.method === 'GET') return oidcCallback(req, res, url);
+  if (AUTH_MODE === 'oidc' && pathname === '/auth/logout') {
+    appendSetCookie(res, cookieValue('minimap_session', '', { maxAge: 0, secure: SESSION_COOKIE_SECURE }));
+    return redirect(res, '/auth/login');
+  }
   if (pathname === '/' || pathname === '/index.html') return serveStatic(res, 'index.html');
+  const auth = await authenticate(req); if (auth.error) return error(res, auth.error[2] || 401, auth.error[0], auth.error[1]); const subject = auth.subject; req.authSubject = subject;
+  const limit = rateLimit(subject, req);
+  res.setHeader('x-ratelimit-limit', String(RATE_LIMIT_REQUESTS));
+  res.setHeader('x-ratelimit-remaining', String(limit.remaining));
+  res.setHeader('x-ratelimit-reset', String(Math.ceil(limit.resetAt / 1000)));
+  if (!limit.allowed) {
+    res.setHeader('retry-after', String(Math.max(1, Math.ceil((limit.resetAt - Date.now()) / 1000))));
+    return error(res, 429, 'RATE_LIMITED', '请求过于频繁');
+  }
+  if (!mutationOriginAllowed(req)) return error(res, 403, 'CSRF_ORIGIN_REJECTED', '请求来源不允许执行写操作');
+  if (replay(req, res)) return;
+  if (pathname === '/api/v1/auth/session' && req.method === 'GET') return send(res, 200, { authenticated: true, actor: subject, auth_mode: AUTH_MODE, auth_type: auth.authType || AUTH_MODE, display_name: auth.session?.name || null, email: auth.session?.email || null, request_id: res.requestId });
+  if (pathname === '/api/v1/context' && req.method === 'GET') return send(res, 200, { service: 'minimap-local', actor: subject, auth_mode: AUTH_MODE, schema_version: state.schema_version, capabilities: [...Object.keys(TRANSITIONS), 'context_pack', 'lease_claim', 'lease_heartbeat', 'lease_release', 'lease_recovery'], context_pack_versions: [1, 2], activity_actions: [...ACTIVITY_ACTIONS], projects: visibleProjects(subject).map((project) => ({ prefix: project.prefix, title: project.title, visibility: project.visibility })), request_id: res.requestId });
   if (!pathname.startsWith('/api/v1/')) return serveStatic(res, pathname.slice(1));
   try {
     if (pathname === '/api/v1/projects' && req.method === 'GET') return send(res, 200, { items: visibleProjects(subject), request_id: res.requestId });
@@ -341,17 +776,86 @@ async function route(req, res) {
         if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以管理成员'); const input = await body(req); const memberSubject = String(input.subject_id || '').trim(); const role = String(input.role || 'member'); if (!memberSubject || !['viewer', 'member', 'writer', 'manager', 'admin'].includes(role)) return error(res, 400, 'INVALID_MEMBER', '成员需要 subject_id 和有效 role'); const existing = membership(project.id, memberSubject); if (existing) { existing.role = role; existing.status = 'active'; } else state.memberships.push({ id: id('mem'), project_id: project.id, subject_id: memberSubject, role, status: 'active', created_at: now() }); await persist(); return writeResult(req, res, 201, { member: membership(project.id, memberSubject), receipt: receipt(), request_id: res.requestId });
       }
     }
+    if (pathname === '/api/v1/leases/claim' && req.method === 'POST') {
+      const recovered = await recoverExpiredLeases();
+      const input = await body(req);
+      const ttlSeconds = input.ttl_seconds === undefined ? 120 : Number(input.ttl_seconds);
+      if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 86400) return error(res, 400, 'INVALID_LEASE', 'ttl_seconds 必须是 1 到 86400 之间的整数');
+      const workspace = String(input.workspace || '').trim();
+      if (!workspace || workspace.length > 2048) return error(res, 400, 'INVALID_LEASE', 'workspace 必须是非空路径');
+      const branch = input.branch === undefined || input.branch === null ? null : String(input.branch).trim().slice(0, 255) || null;
+      const projectPrefix = input.project ? String(input.project).trim().toUpperCase() : null;
+      const requestedTicket = input.ticket ? String(input.ticket).trim().toUpperCase() : null;
+      let candidates = visibleTasks(subject).filter((task) => task.state === 'ready' && canWrite(projectForTask(task), subject));
+      if (projectPrefix) candidates = candidates.filter((task) => task.project_prefix === projectPrefix);
+      if (requestedTicket) {
+        const existing = taskByTicket(requestedTicket);
+        if (existing?.lease_owner === subject && leaseActive(existing)) {
+          return send(res, 200, { task: publicTask(existing), lease: leaseView(existing), recovered, request_id: res.requestId });
+        }
+        candidates = candidates.filter((task) => task.ticket === requestedTicket);
+      }
+      const priorityOrder = { urgent: 0, high: 1, normal: 2, low: 3 };
+      candidates.sort((a, b) => (priorityOrder[a.priority] - priorityOrder[b.priority]) || a.updated_at.localeCompare(b.updated_at));
+      const task = candidates[0];
+      if (!task) return send(res, 200, { task: null, lease: null, recovered, request_id: res.requestId });
+      const timestamp = now();
+      const from = task.state;
+      task.state = 'in_progress';
+      task.version += 1;
+      task.updated_at = timestamp;
+      task.lease_owner = subject;
+      task.lease_expires_at = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+      task.lease_heartbeat_at = timestamp;
+      task.workspace = workspace;
+      task.branch = branch;
+      addEvent(task, 'lease_acquired', req, `任务已由 ${subject} 领取`, { from_state: from, to_state: 'in_progress', context: { lease: leaseView(task) } });
+      await persist();
+      return writeResult(req, res, 200, { task: publicTask(task), lease: leaseView(task), recovered, receipt: receipt(), request_id: res.requestId });
+    }
+    if (pathname === '/api/v1/leases/mine' && req.method === 'GET') {
+      const recovered = await recoverExpiredLeases();
+      const items = visibleTasks(subject).filter((task) => task.lease_owner === subject && leaseActive(task)).map((task) => ({ task: publicTask(task), lease: leaseView(task) }));
+      return send(res, 200, { items, recovered, request_id: res.requestId });
+    }
     if (pathname === '/api/v1/tasks' && req.method === 'GET') {
       const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 100); const offset = Math.max(Number(url.searchParams.get('cursor') || 0), 0); const project = url.searchParams.get('project')?.toUpperCase(); const stateFilter = url.searchParams.get('state'); const dri = url.searchParams.get('dri'); const priority = url.searchParams.get('priority');
       const items = visibleTasks(subject).filter((task) => (!project || task.project_prefix === project) && (!stateFilter || task.state === stateFilter) && (!dri || task.dri === dri) && (!priority || task.priority === priority)).sort((a, b) => b.updated_at.localeCompare(a.updated_at)); const page = items.slice(offset, offset + limit); return send(res, 200, { items: page.map(publicTask), next_cursor: offset + limit < items.length ? String(offset + limit) : null, request_id: res.requestId });
     }
     if (pathname === '/api/v1/tasks' && req.method === 'POST') {
       const input = await body(req); const prefix = String(input.project || '').toUpperCase(); const project = projectByPrefix(prefix); if (!project) return error(res, 404, 'PROJECT_NOT_FOUND', '项目不存在'); if (!checkWrite(res, project, subject)) return; if (!String(input.title || '').trim() || !String(input.step || '').trim()) return error(res, 400, 'INVALID_TASK', '工单需要 title 和 step'); if (input.due_at !== undefined && input.due_at !== null && !validDateTime(input.due_at)) return error(res, 400, 'INVALID_TASK', 'due_at 必须是 UTC ISO-8601 时间');
-      const number = (state.next_numbers[prefix] || 0) + 1; state.next_numbers[prefix] = number; const timestamp = now(); const task = { id: id('task'), ticket: `${prefix}-${number}`, project_prefix: prefix, project_id: project.id, project_number: number, record_kind: input.record_kind === 'knowledge' ? 'knowledge' : 'work', title: String(input.title).trim(), brief: String(input.brief || ''), dri: String(input.dri || subject), priority: ['low', 'normal', 'high', 'urgent'].includes(input.priority) ? input.priority : 'normal', due_at: input.due_at || null, current_step: String(input.step).trim(), state: 'ready', version: 1, created_at: timestamp, updated_at: timestamp, blocked_by: null }; state.tasks.push(task); addEvent(task, 'add', req, `创建工单：${task.current_step}`, { from_state: null, to_state: 'ready' }); await persist(); return writeResult(req, res, 201, { task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
+      const number = (state.next_numbers[prefix] || 0) + 1; state.next_numbers[prefix] = number; const timestamp = now(); const task = { id: id('task'), ticket: `${prefix}-${number}`, project_prefix: prefix, project_id: project.id, project_number: number, record_kind: input.record_kind === 'knowledge' ? 'knowledge' : 'work', title: String(input.title).trim(), brief: String(input.brief || ''), dri: String(input.dri || subject), priority: ['low', 'normal', 'high', 'urgent'].includes(input.priority) ? input.priority : 'normal', due_at: input.due_at || null, current_step: String(input.step).trim(), state: 'ready', version: 1, created_at: timestamp, updated_at: timestamp, blocked_by: null, lease_owner: null, lease_expires_at: null, lease_heartbeat_at: null, workspace: null, branch: null }; state.tasks.push(task); addEvent(task, 'add', req, `创建工单：${task.current_step}`, { from_state: null, to_state: 'ready' }); await persist(); return writeResult(req, res, 201, { task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
     }
     const taskMatch = /^\/api\/v1\/tasks\/([^/]+)(?:\/(.*))?$/.exec(pathname);
     if (taskMatch) {
       const task = taskByTicket(decodeURIComponent(taskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; const suffix = taskMatch[2] || '';
+      if (suffix === 'lease/heartbeat' && req.method === 'POST') {
+        if (!checkWrite(res, project, subject)) return;
+        const input = await body(req);
+        if (!checkExpected(res, task, input)) return;
+        if (task.state !== 'in_progress' || task.lease_owner !== subject) return error(res, 409, 'LEASE_NOT_HELD', '当前主体未持有此任务的有效租约');
+        if (!leaseActive(task)) return error(res, 409, 'LEASE_EXPIRED', '任务租约已经过期，请重新领取');
+        const ttlSeconds = input.ttl_seconds === undefined ? 120 : Number(input.ttl_seconds);
+        if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 86400) return error(res, 400, 'INVALID_LEASE', 'ttl_seconds 必须是 1 到 86400 之间的整数');
+        task.lease_heartbeat_at = now();
+        task.lease_expires_at = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+        await persist();
+        return send(res, 200, { task: publicTask(task), lease: leaseView(task), request_id: res.requestId });
+      }
+      if (suffix === 'lease/release' && req.method === 'POST') {
+        if (!checkWrite(res, project, subject)) return;
+        const input = await body(req);
+        if (!checkExpected(res, task, input)) return;
+        if (task.state !== 'in_progress' || task.lease_owner !== subject) return error(res, 409, 'LEASE_NOT_HELD', '当前主体未持有此任务的有效租约');
+        const from = task.state;
+        task.state = 'ready';
+        task.version += 1;
+        task.updated_at = now();
+        clearLease(task);
+        addEvent(task, 'lease_released', req, input.note ? String(input.note).trim() : '任务租约已释放', { from_state: from, to_state: 'ready' });
+        await persist();
+        return writeResult(req, res, 200, { task: publicTask(task), lease: null, receipt: receipt(), request_id: res.requestId });
+      }
       if (!suffix && req.method === 'GET') return send(res, 200, { task: publicTask(task), request_id: res.requestId });
       if (suffix === 'context-pack' && req.method === 'GET') {
         const options = contextOptions(url);
@@ -359,7 +863,7 @@ async function route(req, res) {
         const context = options.version === 2 ? contextPackV2(task, options) : contextPack(task);
         if (options.version === 2) {
           const etag = `\"${task.ticket}:${task.version}:${url.searchParams.toString()}\"`;
-          if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag }); return res.end(); }
+          if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ...SECURITY_HEADERS, 'cache-control': 'no-store', etag, 'x-request-id': res.requestId }); return res.end(); }
           return send(res, 200, { context, request_id: res.requestId }, { etag });
         }
         return send(res, 200, { context: { ...context, request_id: res.requestId }, request_id: res.requestId });
@@ -379,14 +883,14 @@ async function route(req, res) {
           if (['done', 'closed'].includes(dependency.state)) return error(res, 409, 'DEPENDENCY_ALREADY_RESOLVED', '阻塞依赖已经完成，无需进入等待');
           if (dependencyCycle(task, dependency)) return error(res, 409, 'DEPENDENCY_CYCLE', '阻塞依赖会形成循环');
         }
-        const from = task.state; task.state = transition.to; task.current_step = input.next_step ? String(input.next_step).trim() : task.current_step; if (input.transition === 'wait') task.blocked_by = input.blocked_by || null; if (input.transition === 'reopen' || input.transition === 'unpark') task.blocked_by = null; if (input.transition === 'transfer') task.dri = String(input.new_dri).trim(); task.version++; task.updated_at = now(); const event = addEvent(task, input.transition, req, input.note || input.result || '', { from_state: from, to_state: task.state, context: { waiting_on: input.waiting_on || null, blocked_by: input.blocked_by || null, result: input.result || null, new_dri: input.new_dri || null } }); const resolved = [];
+        const from = task.state; task.state = transition.to; task.current_step = input.next_step ? String(input.next_step).trim() : task.current_step; if (input.transition === 'wait') task.blocked_by = input.blocked_by || null; if (input.transition === 'reopen' || input.transition === 'unpark') task.blocked_by = null; if (input.transition === 'transfer') task.dri = String(input.new_dri).trim(); if (task.state !== 'in_progress') clearLease(task); task.version++; task.updated_at = now(); const event = addEvent(task, input.transition, req, input.note || input.result || '', { from_state: from, to_state: task.state, context: { waiting_on: input.waiting_on || null, blocked_by: input.blocked_by || null, result: input.result || null, new_dri: input.new_dri || null } }); const resolved = [];
         if (input.transition === 'done') for (const dependent of state.tasks.filter((item) => item.blocked_by === task.ticket && item.state === 'waiting')) { dependent.blocked_by = null; dependent.state = 'ready'; dependent.version++; dependent.updated_at = now(); resolved.push(dependent.ticket); addEvent(dependent, 'dependency_resolved', req, `依赖 ${task.ticket} 已完成，工单恢复就绪`, { from_state: 'waiting', to_state: 'ready', context: { dependency: task.ticket } }); }
         await persist(); return writeResult(req, res, 200, { task: publicTask(task), event, resolved_dependents: resolved, receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
       }
     }
     const askTaskMatch = /^\/api\/v1\/tasks\/([^/]+)\/peer-asks$/.exec(pathname);
     if (askTaskMatch && req.method === 'POST') {
-      const task = taskByTicket(decodeURIComponent(askTaskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; if (!checkWrite(res, project, subject)) return; const input = await body(req); const type = String(input.request_type || 'question'); const recipient = String(input.recipient_id || '').trim(); const question = String(input.question || '').trim(); if (!['question', 'decision', 'fyi'].includes(type) || !recipient || !question) return error(res, 400, 'INVALID_ASK', '请求需要 request_type、recipient_id 和 question');
+      const task = taskByTicket(decodeURIComponent(askTaskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; if (!checkWrite(res, project, subject)) return; const input = await body(req); if (!checkExpected(res, task, input)) return; const type = String(input.request_type || 'question'); const recipient = String(input.recipient_id || '').trim(); const question = String(input.question || '').trim(); if (!['question', 'decision', 'fyi'].includes(type) || !recipient || !question) return error(res, 400, 'INVALID_ASK', '请求需要 request_type、recipient_id 和 question');
       const ask = { id: id('ask'), task_id: task.id, request_type: type, recipient_id: recipient, question, options: Array.isArray(input.options) ? input.options : [], answer: null, status: 'open', created_by: subject, created_at: now(), answered_at: null }; state.asks.push(ask); task.version++; task.updated_at = now(); addEvent(task, type, req, question, { context: { ask_id: ask.id, recipient_id: recipient, options: ask.options } }); await persist(); return writeResult(req, res, 201, { ask, task: publicTask(task), receipt: receipt(), request_id: res.requestId });
     }
     const answerMatch = /^\/api\/v1\/peer-asks\/([^/]+)\/answer$/.exec(pathname);

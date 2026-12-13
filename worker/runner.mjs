@@ -1,0 +1,243 @@
+import { spawn } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+function failureDetails(stderr, stdout, fallback) {
+  const text = `${stderr}\n${stdout}`.trim() || fallback;
+  return text.slice(-4000);
+}
+
+function buildPrompt(task, context, workspace) {
+  return `You are executing Minimap ticket ${task.ticket} in workspace ${workspace}.
+
+Use the minimap MCP tools. Read ${task.ticket} before changing code. Work only on this ticket.
+Record meaningful checkpoints with evidence. Run the relevant verification.
+When verification passes, call minimap_done with the result and evidence.
+If blocked on external input, use minimap_ask and then minimap_wait.
+If the task is already complete, do not repeat the work.
+
+Current handoff:
+${context?.resume?.resume_summary || `${task.ticket} · ${task.title}\nNext step: ${task.current_step}`}
+`;
+}
+
+async function terminateProcessTree(child) {
+  if (child.exitCode !== null) return;
+  if (process.platform === 'win32') {
+    await new Promise((resolve) => {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      killer.once('exit', resolve);
+      killer.once('error', resolve);
+    });
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+}
+
+async function latestTask(client, ticket) {
+  try {
+    return (await client.getJson(`/api/v1/tasks/${encodeURIComponent(ticket)}`)).task;
+  } catch (error) {
+    if (error.code === 'TASK_NOT_FOUND') return null;
+    throw error;
+  }
+}
+
+async function releaseIfHeld(client, task, note) {
+  if (!task || task.state !== 'in_progress' || !task.lease_owner) return null;
+  try {
+    return await client.postJson(`/api/v1/tasks/${encodeURIComponent(task.ticket)}/lease/release`, {
+      expected_version: task.version,
+      note
+    });
+  } catch (error) {
+    if (['VERSION_CONFLICT', 'LEASE_NOT_HELD', 'LEASE_EXPIRED'].includes(error.code)) return null;
+    throw error;
+  }
+}
+
+async function recordFailure(client, task, ticker, reason, details, emit) {
+  if (!task || task.state !== 'in_progress') return;
+  const note = `Worker execution failed: ${reason}`;
+  let current = task;
+  try {
+    const checkpoint = await client.postJson(`/api/v1/tasks/${encodeURIComponent(current.ticket)}/activity`, {
+      action: 'checkpoint',
+      expected_version: current.version,
+      note,
+      details: `${ticker}: ${details}`,
+      links: []
+    });
+    current = checkpoint.task;
+    const waiting = await client.postJson(`/api/v1/tasks/${encodeURIComponent(current.ticket)}/transitions`, {
+      transition: 'wait',
+      expected_version: current.version,
+      waiting_on: 'Worker execution failed',
+      note
+    });
+    emit('failed', { ticket: current.ticket, reason, state: waiting.task.state, version: waiting.task.version });
+  } catch (error) {
+    emit('failure_writeback_error', { ticket: task.ticket, code: error.code || 'WORKER_ERROR', message: error.message });
+    await releaseIfHeld(client, await latestTask(client, task.ticket), `Failure writeback failed: ${reason}`);
+  }
+}
+
+async function executeTask(client, claim, options, emit) {
+  let currentTask = claim.task;
+  let lease = claim.lease;
+  const prompt = buildPrompt(currentTask, claim.context, options.workspace);
+  const logDir = path.resolve(options.logDir || path.join(process.cwd(), 'var', 'worker'));
+  await mkdir(logDir, { recursive: true });
+  const stamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-');
+  const logPath = path.join(logDir, `${currentTask.ticket}-${stamp}.log`);
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  let heartbeatError = null;
+  let heartbeatInFlight = false;
+  let child;
+
+  const childEnv = {
+    ...process.env,
+    MINIMAP_URL: client.baseUrl,
+    MINIMAP_ACTOR: client.actor,
+    MINIMAP_WORKER_TICKET: currentTask.ticket,
+    MINIMAP_WORKER_WORKSPACE: options.workspace,
+    MINIMAP_WORKER_BRANCH: currentTask.branch || '',
+    MINIMAP_WORKER_TASK_VERSION: String(currentTask.version)
+  };
+  emit('executor_started', { ticket: currentTask.ticket, executor: options.executor, log_path: logPath });
+  child = spawn(options.executor, options.executorArgs || [], {
+    cwd: options.workspace,
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    detached: process.platform !== 'win32'
+  });
+  child.stdout.on('data', (chunk) => stdoutChunks.push(chunk.toString()));
+  child.stderr.on('data', (chunk) => stderrChunks.push(chunk.toString()));
+  options.control.child = child;
+  child.stdin.end(prompt);
+
+  const heartbeatTimer = setInterval(async () => {
+    if (heartbeatInFlight || options.control.stopping || heartbeatError || child.exitCode !== null) return;
+    heartbeatInFlight = true;
+    try {
+      const heartbeat = await client.postJson(`/api/v1/tasks/${encodeURIComponent(currentTask.ticket)}/lease/heartbeat`, {
+        ttl_seconds: options.ttlSeconds
+      });
+      currentTask = heartbeat.task;
+      lease = heartbeat.lease;
+      emit('heartbeat', { ticket: currentTask.ticket, version: currentTask.version, expires_at: lease.expires_at });
+    } catch (error) {
+      heartbeatError = error;
+      emit('heartbeat_error', { ticket: currentTask.ticket, code: error.code || 'WORKER_ERROR', message: error.message });
+    } finally {
+      heartbeatInFlight = false;
+    }
+  }, options.heartbeatSeconds * 1000);
+
+  let timedOut = false;
+  const timeout = setTimeout(async () => {
+    timedOut = true;
+    emit('timeout', { ticket: currentTask.ticket, seconds: options.taskTimeoutSeconds });
+    await terminateProcessTree(child);
+  }, options.taskTimeoutSeconds * 1000);
+
+  const exit = await new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+    child.once('error', (error) => resolve({ code: 1, signal: null, error }));
+  });
+  clearTimeout(timeout);
+  clearInterval(heartbeatTimer);
+  options.control.child = null;
+
+  const stdout = stdoutChunks.join('');
+  const stderr = stderrChunks.join('');
+  await writeFile(logPath, `# ticket ${currentTask.ticket}\n# executor ${options.executor}\n# exit ${JSON.stringify(exit)}\n\n## stdout\n${stdout}\n\n## stderr\n${stderr}`, 'utf8');
+
+  const finalTask = await latestTask(client, currentTask.ticket);
+  if (finalTask && ['done', 'waiting', 'parked'].includes(finalTask.state)) {
+    emit('completed', { ticket: finalTask.ticket, state: finalTask.state, version: finalTask.version, log_path: logPath });
+    return { ok: true, task: finalTask, logPath };
+  }
+
+  if (options.control.stopping) {
+    await releaseIfHeld(client, finalTask, 'Worker interrupted; lease released');
+    emit('stopped', { ticket: currentTask.ticket, log_path: logPath });
+    return { ok: false, stopped: true, task: finalTask, logPath };
+  }
+
+  let reason = timedOut ? `timeout after ${options.taskTimeoutSeconds}s` : `executor exited ${exit.code ?? exit.signal}`;
+  if (heartbeatError) reason = `heartbeat failed: ${heartbeatError.message}`;
+  if (heartbeatError) {
+    if (heartbeatError.code === 'LEASE_NOT_HELD' || heartbeatError.code === 'LEASE_EXPIRED') {
+      emit('lease_lost', { ticket: currentTask.ticket, code: heartbeatError.code });
+      return { ok: false, task: finalTask, logPath };
+    }
+  }
+  await recordFailure(client, finalTask, currentTask.ticket, reason, failureDetails(stderr, stdout, exit.error?.message || 'no executor output'), emit);
+  return { ok: false, task: await latestTask(client, currentTask.ticket), logPath, reason };
+}
+
+async function acquire(client, options) {
+  const mine = await client.getJson('/api/v1/leases/mine');
+  const existing = mine.items.find((item) => item.task.project_prefix === options.project) || mine.items[0];
+  if (existing) {
+    const context = (await client.getJson(`/api/v1/tasks/${encodeURIComponent(existing.task.ticket)}/context-pack`, {
+      version: 2,
+      activity_limit: 10,
+      request_limit: 20,
+      dependency_depth: 1
+    })).context;
+    return { task: existing.task, lease: existing.lease, context, adopted: true };
+  }
+  const claim = await client.postJson('/api/v1/leases/claim', {
+    project: options.project || undefined,
+    ticket: options.ticket || undefined,
+    workspace: options.workspace,
+    branch: options.branch,
+    ttl_seconds: options.ttlSeconds
+  });
+  if (!claim.task) return null;
+  const context = (await client.getJson(`/api/v1/tasks/${encodeURIComponent(claim.task.ticket)}/context-pack`, {
+    version: 2,
+    activity_limit: 10,
+    request_limit: 20,
+    dependency_depth: 1
+  })).context;
+  return { ...claim, context, adopted: false };
+}
+
+export async function runWorker(client, options, emit = (action, data) => console.log(JSON.stringify({ action, ...data }))) {
+  let processed = 0;
+  const control = { stopping: false, child: null };
+  const stop = () => {
+    control.stopping = true;
+    if (control.child) terminateProcessTree(control.child).catch(() => {});
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    while (!control.stopping && processed < options.maxTasks) {
+      const claim = await acquire(client, options);
+      if (!claim) {
+        emit('idle', { project: options.project || null, wait_seconds: options.pollSeconds });
+        if (options.once) return { processed, idle: true };
+        await sleep(options.pollSeconds * 1000);
+        continue;
+      }
+      emit('claimed', { ticket: claim.task.ticket, version: claim.task.version, adopted: claim.adopted, lease_expires_at: claim.lease.expires_at });
+      const result = await executeTask(client, claim, { ...options, control }, emit);
+      processed += 1;
+      if (options.once) return { processed, result };
+      if (!result.ok && result.task?.state === 'in_progress') await releaseIfHeld(client, result.task, 'Worker stopping after failure');
+      if (!control.stopping) await sleep(options.pollSeconds * 1000);
+    }
+    return { processed, stopped: control.stopping };
+  } finally {
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+  }
+}

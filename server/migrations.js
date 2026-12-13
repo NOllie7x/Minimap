@@ -87,5 +87,24 @@ export function runMigrations(db) {
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  if (!applied.has(4)) {
+    const columns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map((row) => row.name));
+    const additions = [
+      ['lease_owner', 'TEXT'],
+      ['lease_expires_at', 'TEXT'],
+      ['lease_heartbeat_at', 'TEXT'],
+      ['workspace', 'TEXT'],
+      ['branch', 'TEXT']
+    ];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [name, type] of additions) {
+        if (!columns.has(name)) db.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${type}`);
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_lease_expiry ON tasks(state, lease_expires_at)');
+      mark(4);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
   return db.prepare('SELECT version, applied_at FROM schema_migrations ORDER BY version').all();
 }

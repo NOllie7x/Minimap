@@ -9,7 +9,14 @@
     "smoke": "node tools/smoke.mjs",
     "backup": "node tools/backup.mjs",
     "restore": "node tools/restore.mjs",
+    "restore:drill": "node tools/restore-drill.mjs",
     "tasks": "node tools/tasks.mjs",
-    "integration": "node tools/integration.mjs"
+    "integration": "node tools/integration.mjs",
+    "mcp": "node mcp/server.mjs",
+    "mcp:test": "node tools/mcp-integration.mjs",
+    "oidc:test": "node tools/oidc-integration.mjs",
+    "security:test": "node tools/security-integration.mjs",
+    "worker": "node worker/index.mjs",
+    "worker:test": "node tools/worker-integration.mjs"
   }
 }

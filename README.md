@@ -23,7 +23,11 @@ node server/index.js
 - 状态流转：开始、等待、恢复、搁置、转交、完成、关闭与重新打开。
 - 检查点、更新下一步、活动时间线、依赖解除（校验悬空、自依赖和循环依赖）、请求去重和版本冲突保护。
 - 向指定成员发起问题、决策或知会请求，并在收件箱回复。
-- 中文 Web 工作台、JSON HTTP API、Node 命令行客户端。
+- 中文 Web 工作台、JSON HTTP API、Node 命令行客户端和 MCP 服务。
+- 持久化任务租约、心跳、工作目录绑定和过期恢复，避免多个 worker 同时处理同一任务。
+- Worker 自动执行器支持 Codex 子进程、持续心跳、日志捕获、超时终止和失败回写。
+- API、MCP 和 Worker 支持 OIDC Bearer JWT、JWKS 缓存、issuer/audience 和过期时间校验。
+- 浏览器支持 OIDC Authorization Code + PKCE 登录、签名 HttpOnly 会话和退出登录。
 - 面向人和编码代理的恢复摘要：Web 任务详情中可生成并复制文本或 JSON，CLI 使用 `tasks brief OPS-1` 获取机器可读 JSON，追加 `--text` 可直接输出交接文本，API 使用 `GET /api/v1/tasks/{ticket}/context-pack`。
 - SQLite 数据库完整性检查、在线一致性备份和带恢复前副本的恢复工具。
 
@@ -42,6 +46,36 @@ node tools/tasks.mjs log OPS-1 "慢查询集中在导出阶段" --action checkpo
 ```
 
 通过 `MINIMAP_URL` 指定服务地址，通过 `MINIMAP_ACTOR` 指定开发主体。
+
+## MCP
+
+MCP 服务通过现有 HTTP API 读取和更新任务，不直接访问 SQLite。读取工具包括 `minimap_context`、`minimap_queue` 和 `minimap_ticket`；写入工具包括开始、更新、检查点、等待、完成和协作请求。写入需要当前任务版本并提供确定性的幂等键。先启动 Minimap，再让 MCP 宿主执行：
+
+```powershell
+node mcp/server.mjs
+```
+
+MCP 使用 `MINIMAP_URL`、`MINIMAP_ACTOR` 和 `MINIMAP_TIMEOUT_MS` 环境变量。详细说明见 [mcp/README.md](mcp/README.md)。
+
+## Worker
+
+Worker CLI 负责任务领取，不直接执行代码：
+
+```powershell
+node worker/index.mjs status
+node worker/index.mjs claim --project MCPLIVE --workspace C:\work\repo --ttl 300
+node worker/index.mjs heartbeat MCPLIVE-2 <expected-version> --ttl 300
+node worker/index.mjs release MCPLIVE-2 <expected-version>
+node worker/index.mjs run --project MCPLIVE --workspace C:\work\repo --executor <codex.exe> --once
+```
+
+租约包含主体、工作目录、分支、心跳和到期时间。有效租约阻止其他 worker 重复领取；过期租约在下次领取时恢复为 `ready`。详细说明见 [worker/README.md](worker/README.md)。
+
+## 共享部署
+
+共享部署使用 HTTPS 网关和带时间戳、nonce、HMAC 签名的可信身份头。服务拒绝在 `local` 模式下监听公网地址，并内置请求限流、Origin 检查和安全响应头。配置和网关签名规则见 [docs/shared-deployment.md](docs/shared-deployment.md)，环境变量模板见 [.env.example](.env.example)。
+
+个人单机部署可使用 `tools/minimap.ps1` 管理启动、停止、状态、每日备份和恢复演练，详见 [docs/personal-deployment.md](docs/personal-deployment.md)。
 
 ## 备份与恢复
 
@@ -75,6 +109,10 @@ API 前缀为 `/api/v1`。常用路由：
 | POST | `/api/v1/tasks/{ticket}/activity` | 追加检查点或更新 |
 | POST | `/api/v1/tasks/{ticket}/transitions` | 执行状态流转 |
 | POST | `/api/v1/tasks/{ticket}/peer-asks` | 发起协作请求 |
+| POST | `/api/v1/leases/claim` | 原子领取可写项目中的就绪任务 |
+| GET | `/api/v1/leases/mine` | 读取当前主体持有的有效租约 |
+| POST | `/api/v1/tasks/{ticket}/lease/heartbeat` | 延长任务租约 |
+| POST | `/api/v1/tasks/{ticket}/lease/release` | 释放租约并恢复任务为就绪 |
 | GET | `/api/v1/notifications/inbox` | 读取当前主体的待回复请求 |
 | GET | `/api/v1/reports` | 获取任务状态汇总 |
 
@@ -82,4 +120,4 @@ API 前缀为 `/api/v1`。常用路由：
 
 ## 验证与当前边界
 
-`node tools/smoke.mjs` 和 `node tools/integration.mjs` 是仓库中的手工验证脚本，分别覆盖基础任务流转和项目权限、请求去重、依赖、收件箱及报表。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、MCP 服务、OIDC 登录、PostgreSQL、通知推送和多实例并发尚未实现。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`node tools/smoke.mjs` 和 `node tools/integration.mjs` 是仓库中的手工验证脚本，分别覆盖基础任务流转和项目权限、请求去重、依赖、收件箱及报表；`npm run mcp:test` 验证 MCP 握手、工具发现、上下文读取和写入生命周期；`npm run worker:test` 验证租约竞争、心跳、释放、过期恢复，以及自动执行成功、失败和超时写回。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、OIDC 登录、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。

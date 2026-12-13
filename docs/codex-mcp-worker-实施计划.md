@@ -156,7 +156,7 @@ minimap/
 
 ### 阶段一：只读 MCP
 
-- 实现 `minimap_context`、`minimap_queue`、`minimap_ticket`。
+- [x] 实现 `minimap_context`、`minimap_queue`、`minimap_ticket`。
 - 配置 Codex 连接并验证可以读取任务和 context-pack。
 - 增加工具参数和响应 schema 测试。
 
@@ -164,39 +164,44 @@ minimap/
 
 ### 阶段二：写入 MCP
 
-- 实现 start、update、checkpoint、wait、done、ask。
-- 统一版本校验、幂等键、错误码和回执。
-- 增加完整任务生命周期集成测试。
+- [x] 实现 start、update、checkpoint、wait、done、ask。
+- [x] 统一版本校验、幂等键、错误码和回执。
+- [x] 增加任务生命周期 MCP 集成测试。
 
 完成标准：Codex 可以独立完成一项测试任务，并在看板中看到完整活动记录。
 
 ### 阶段三：Worker 模式
 
-- 增加任务领取策略、租约和心跳。
-- 绑定仓库路径、分支或工作树。
-- 增加中断恢复、超时和失败回写。
-- 提供启动、停止和日志查看命令。
+- [x] 增加任务领取策略、租约和心跳。
+- [x] 绑定仓库路径和分支。
+- [x] 增加租约超时恢复和 worker 重启后的租约查询。
+- [x] 提供 `worker/index.mjs` 的领取、状态、心跳和释放命令。
+- [x] 增加自动执行器、失败回写策略和执行日志。
 
 完成标准：worker 重启后能从 context-pack 恢复，且不会重复执行已被其他主体领取的任务。
 
 ### 阶段四：共享部署
 
-- 接入 OIDC 或可信网关。
-- 配置项目级权限和审计查询。
-- 加入 HTTPS、速率限制、备份和恢复演练。
+- [x] 接入可信网关签名身份并防止 nonce 重放。
+- [x] 配置静态 Origin 校验、速率限制和安全响应头。
+- [x] 提供 HTTPS 网关部署与网络边界说明。
+- [x] 增加内置 OIDC JWT/JWKS 令牌校验。
+- [x] 增加浏览器 OIDC Authorization Code + PKCE 和签名会话。
+- [ ] 增加多实例共享限流和 nonce 存储。
+- [ ] 完成正式备份和恢复演练。
 
 完成标准：多个 Codex 实例和用户可以安全协作，越权读取和写入会被拒绝并留下审计记录。
 
 ## 11. 验收清单
 
-- [ ] MCP server 可以通过 stdio 启动并完成握手。
-- [ ] Codex 可以读取任务队列和 v2 context-pack。
+- [x] MCP server 可以通过 stdio 启动并完成握手。
+- [x] Codex 可以读取任务队列和 v2 context-pack。
 - [ ] 领取任务具有版本保护或租约保护。
 - [ ] 每个写操作都返回 receipt、request id 和最新版本。
 - [ ] checkpoint、等待、完成和协作请求在 Web 页面可见。
-- [ ] 版本冲突、权限错误和服务不可用都有稳定错误码。
+- [x] 版本冲突、权限错误和服务不可用都有稳定错误码。
 - [ ] worker 中断后可以恢复，不会重复写入结果。
-- [ ] 有 API、MCP 和完整生命周期集成测试。
+- [x] 有 API、MCP 和完整生命周期集成测试。
 - [ ] 远程部署已启用可信身份、HTTPS 和审计。
 
 ## 12. 第一项实际开发任务

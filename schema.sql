@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   blocked_by TEXT,
+  lease_owner TEXT,
+  lease_expires_at TEXT,
+  lease_heartbeat_at TEXT,
+  workspace TEXT,
+  branch TEXT,
   UNIQUE(project_prefix, project_number)
 );
 
@@ -76,4 +81,5 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 
 CREATE INDEX IF NOT EXISTS idx_task_events_task_at ON task_events(task_id, at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_project_state ON tasks(project_prefix, state);
+CREATE INDEX IF NOT EXISTS idx_tasks_lease_expiry ON tasks(state, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_peer_asks_recipient_status ON peer_asks(recipient_id, status);
