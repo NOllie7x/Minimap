@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://minimap.local/schemas/context-pack-v2.schema.json",
+  "title": "Minimap context pack v2 response",
+  "type": "object",
+  "required": ["context", "request_id"],
+  "properties": {
+    "context": { "$ref": "#/$defs/context" },
+    "request_id": { "type": "string", "minLength": 1 }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "isoDate": { "type": "string", "format": "date-time" },
+    "context": {
+      "type": "object",
+      "required": [
+        "schema_version", "meta", "task", "resume", "blockers", "requests",
+        "activity", "related", "steps", "goals", "evidence", "coverage", "extensions"
+      ],
+      "properties": {
+        "schema_version": { "const": 2 },
+        "meta": { "$ref": "#/$defs/meta" },
+        "task": { "$ref": "#/$defs/task" },
+        "resume": { "$ref": "#/$defs/resume" },
+        "blockers": { "type": "array", "items": { "$ref": "#/$defs/blocker" } },
+        "requests": { "$ref": "#/$defs/requests" },
+        "activity": { "$ref": "#/$defs/activity" },
+        "related": { "$ref": "#/$defs/related" },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } },
+        "goals": { "type": "array", "items": { "$ref": "#/$defs/goal" } },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
+        "coverage": { "$ref": "#/$defs/coverage" },
+        "extensions": { "type": "object", "additionalProperties": true },
+        "resume_summary": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "meta": {
+      "type": "object",
+      "required": ["ticket", "project", "generated_at", "task_version", "task_updated_at"],
+      "properties": {
+        "ticket": { "type": "string", "minLength": 1 },
+        "project": {
+          "type": "object",
+          "required": ["prefix", "title"],
+          "properties": {
+            "prefix": { "type": "string", "minLength": 1 },
+            "title": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "generated_at": { "$ref": "#/$defs/isoDate" },
+        "task_version": { "type": "integer", "minimum": 1 },
+        "task_updated_at": { "$ref": "#/$defs/isoDate" }
+      },
+      "additionalProperties": false
+    },
+    "task": {
+      "type": "object",
+      "required": [
+        "id", "ticket", "record_kind", "title", "brief", "state", "priority", "dri",
+        "due_at", "current_step", "created_at", "updated_at"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "ticket": { "type": "string", "minLength": 1 },
+        "record_kind": { "enum": ["work", "knowledge"] },
+        "title": { "type": "string" },
+        "brief": { "type": "string" },
+        "state": { "enum": ["ready", "in_progress", "waiting", "parked", "done", "closed"] },
+        "priority": { "enum": ["low", "normal", "high", "urgent"] },
+        "dri": { "type": "string", "minLength": 1 },
+        "due_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] },
+        "current_step": { "type": "string" },
+        "created_at": { "$ref": "#/$defs/isoDate" },
+        "updated_at": { "$ref": "#/$defs/isoDate" }
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "required": ["source"],
+      "properties": { "source": { "type": "string", "minLength": 1 } },
+      "additionalProperties": true
+    },
+    "resume": {
+      "type": "object",
+        "required": ["next_step", "last_checkpoint", "last_handoff", "summary", "resume_summary"],
+      "properties": {
+        "next_step": {
+          "type": "object",
+          "required": ["text", "source"],
+          "properties": { "text": { "type": "string" }, "source": { "type": "string" } },
+          "additionalProperties": false
+        },
+        "last_checkpoint": { "anyOf": [{ "$ref": "#/$defs/activityItem" }, { "type": "null" }] },
+        "last_handoff": { "anyOf": [{ "$ref": "#/$defs/activityItem" }, { "type": "null" }] },
+        "summary": { "type": "string" },
+        "resume_summary": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "blocker": {
+      "type": "object",
+      "required": ["kind", "status"],
+      "properties": {
+        "id": { "type": ["string", "null"] },
+        "kind": { "enum": ["task", "external"] },
+        "status": { "enum": ["open", "resolved"] },
+        "ticket": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] },
+        "current_step": { "type": ["string", "null"] },
+        "waiting_on": { "type": ["string", "null"] },
+        "condition": { "type": ["string", "null"] },
+        "source_event_id": { "type": ["string", "null"] },
+        "created_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] },
+        "resolved_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "request": {
+      "type": "object",
+      "required": ["id", "request_type", "recipient_id", "question", "options", "status", "created_by", "created_at"],
+      "properties": {
+        "id": { "type": "string" },
+        "request_type": { "enum": ["question", "decision", "fyi"] },
+        "recipient_id": { "type": "string" },
+        "question": { "type": "string" },
+        "options": { "type": "array", "items": {} },
+        "answer": {},
+        "status": { "enum": ["open", "answered"] },
+        "created_by": { "type": "string" },
+        "created_at": { "$ref": "#/$defs/isoDate" },
+        "answered_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "requests": {
+      "type": "object",
+      "required": ["open", "recent_answered"],
+      "properties": {
+        "open": { "type": "array", "items": { "$ref": "#/$defs/request" } },
+        "recent_answered": { "type": "array", "items": { "$ref": "#/$defs/request" } }
+      },
+      "additionalProperties": false
+    },
+    "activityItem": {
+      "type": "object",
+      "required": ["event_id", "action", "actor", "at", "note", "request_id"],
+      "properties": {
+        "event_id": { "type": "string" },
+        "action": { "type": "string" },
+        "actor": { "type": "string" },
+        "at": { "$ref": "#/$defs/isoDate" },
+        "from_state": { "type": ["string", "null"] },
+        "to_state": { "type": ["string", "null"] },
+        "note": { "type": "string" },
+        "details": { "type": "string" },
+        "links": { "type": "array", "items": {} },
+        "request_id": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "activity": {
+      "type": "object",
+      "required": ["recent", "last_checkpoint", "last_handoff"],
+      "properties": {
+        "recent": { "type": "array", "items": { "$ref": "#/$defs/activityItem" } },
+        "last_checkpoint": { "type": ["string", "null"] },
+        "last_handoff": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "relatedTask": {
+      "type": "object",
+      "required": ["ticket", "title", "state", "current_step", "relation"],
+      "properties": {
+        "ticket": { "type": "string" },
+        "title": { "type": "string" },
+        "state": { "type": "string" },
+        "current_step": { "type": "string" },
+        "relation": { "enum": ["blocked_by", "blocks"] }
+      },
+      "additionalProperties": false
+    },
+    "related": {
+      "type": "object",
+      "required": ["depends_on", "blocking"],
+      "properties": {
+        "depends_on": { "type": "array", "items": { "$ref": "#/$defs/relatedTask" } },
+        "blocking": { "type": "array", "items": { "$ref": "#/$defs/relatedTask" } }
+      },
+      "additionalProperties": false
+    },
+    "step": {
+      "type": "object",
+      "required": ["id", "position", "text", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "position": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" },
+        "status": { "enum": ["pending", "in_progress", "done", "skipped"] },
+        "started_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] },
+        "completed_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] },
+        "completed_by": { "type": ["string", "null"] },
+        "result": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "goal": {
+      "type": "object",
+      "required": ["id", "metric", "target_value", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "metric": { "type": "string" },
+        "target_value": {},
+        "target_at": { "anyOf": [{ "$ref": "#/$defs/isoDate" }, { "type": "null" }] },
+        "status": { "enum": ["open", "met", "missed", "cancelled"] }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["kind", "label"],
+      "properties": {
+        "kind": { "enum": ["link", "attachment", "event"] },
+        "label": { "type": "string" },
+        "url": { "type": ["string", "null"] },
+        "event_id": { "type": ["string", "null"] },
+        "attachment_id": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "object",
+      "required": ["included", "limits", "omitted", "unsupported"],
+      "properties": {
+        "included": { "type": "array", "items": { "type": "string" } },
+        "limits": {
+          "type": "object",
+          "required": ["activity", "requests", "dependency_depth"],
+          "properties": {
+            "activity": { "type": "integer", "minimum": 0 },
+            "requests": { "type": "integer", "minimum": 0 },
+            "dependency_depth": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "omitted": {
+          "type": "object",
+          "required": ["activity", "requests", "dependencies"],
+          "properties": {
+            "activity": { "type": "integer", "minimum": 0 },
+            "requests": { "type": "integer", "minimum": 0 },
+            "dependencies": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "unsupported": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "minimap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "smoke": "node tools/smoke.mjs",
+    "backup": "node tools/backup.mjs",
+    "restore": "node tools/restore.mjs",
+    "tasks": "node tools/tasks.mjs",
+    "integration": "node tools/integration.mjs"
+  }
+}

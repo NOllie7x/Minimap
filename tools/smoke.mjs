@@ -1,0 +1,15 @@
+const base = process.env.MINIMAP_URL || 'http://localhost:8765';
+const req = (path, options = {}) => fetch(`${base}/api/v1${path}`, { headers: { 'content-type': 'application/json', 'x-minimap-actor': 'smoke-test' }, ...options }).then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(`${response.status} ${JSON.stringify(data)}`); return data; });
+const prefix = `S${Date.now().toString().slice(-10)}`;
+const project = await req('/projects', { method: 'POST', body: JSON.stringify({ prefix, title: 'Smoke project' }) });
+const created = await req('/tasks', { method: 'POST', body: JSON.stringify({ project: project.project.prefix, title: 'Smoke task', step: 'Run the first check' }) });
+await req(`/tasks/${created.task.ticket}/transitions`, { method: 'POST', body: JSON.stringify({ transition: 'start', note: 'started' }) });
+await req(`/tasks/${created.task.ticket}/activity`, { method: 'POST', body: JSON.stringify({ action: 'checkpoint', note: 'checkpoint recorded' }) });
+await req(`/tasks/${created.task.ticket}/transitions`, { method: 'POST', body: JSON.stringify({ transition: 'wait', note: 'waiting for sample data', waiting_on: 'data-owner' }) });
+await req(`/tasks/${created.task.ticket}/transitions`, { method: 'POST', body: JSON.stringify({ transition: 'resume', note: 'sample data received' }) });
+await req(`/tasks/${created.task.ticket}/transitions`, { method: 'POST', body: JSON.stringify({ transition: 'done', note: 'verified', result: 'verified' }) });
+const final = await req(`/tasks/${created.task.ticket}`);
+const pack = await req(`/tasks/${created.task.ticket}/context-pack`);
+if (final.task.state !== 'done' || final.task.events.length < 6) throw new Error('smoke assertion failed');
+if (pack.context.schema_version !== 1 || pack.context.ticket !== created.task.ticket || !pack.context.resume_summary.includes('下一步')) throw new Error('context pack assertion failed');
+console.log(`smoke passed: ${final.task.ticket}, ${final.task.events.length} events`);

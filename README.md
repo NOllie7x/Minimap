@@ -1,0 +1,85 @@
+# Minimap
+
+Minimap 是供开发者与编程代理协作的本地任务工作台。它把任务状态、负责人、当前下一步、检查点、等待依赖和决策请求保存在同一份 SQLite 数据中，并提供中文深色 Web 界面和命令行客户端。
+
+项目定位是开发工作连续性：任务不只保存“做什么”和“做到哪一步”，还保存接手者恢复工作所需的阻塞关系、未决请求、检查点和最近活动。人或编码代理可以通过恢复摘要在上下文切换、交接或长时间等待后快速继续工作。
+
+## 环境与启动
+
+- Node.js 24（使用内置 `node:sqlite`，无需第三方运行依赖）
+- Windows PowerShell、macOS 或 Linux
+
+```powershell
+node server/index.js
+```
+
+浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。服务默认只监听本机回环地址。要让局域网或反向代理访问时，显式设置 `HOST=0.0.0.0`，并自行配置访问控制和 HTTPS。
+
+数据默认位于 `var/minimap.db`。首次启动会从 `var/minimap.json` 导入项目、任务与活动。可以用 `MINIMAP_DATA_DIR` 或 `MINIMAP_DB_FILE` 指定数据库位置，用 `PORT` 和 `HOST` 修改监听设置。
+
+## 当前功能
+
+- 项目和任务创建、查询、筛选，以及项目私有可见性和成员角色。
+- 状态流转：开始、等待、恢复、搁置、转交、完成、关闭与重新打开。
+- 检查点、更新下一步、活动时间线、依赖解除（校验悬空、自依赖和循环依赖）、请求去重和版本冲突保护。
+- 向指定成员发起问题、决策或知会请求，并在收件箱回复。
+- 中文 Web 工作台、JSON HTTP API、Node 命令行客户端。
+- 面向人和编码代理的恢复摘要：Web 任务详情中可生成并复制文本或 JSON，CLI 使用 `tasks brief OPS-1` 获取机器可读 JSON，追加 `--text` 可直接输出交接文本，API 使用 `GET /api/v1/tasks/{ticket}/context-pack`。
+- SQLite 数据库完整性检查、在线一致性备份和带恢复前副本的恢复工具。
+
+## 命令行
+
+服务运行后可以直接执行 `node tools/tasks.mjs --help` 查看命令。示例：
+
+```powershell
+node tools/tasks.mjs project list
+node tools/tasks.mjs add "验证月报导出" --project OPS --step "复现并记录耗时"
+node tools/tasks.mjs list --state in_progress
+node tools/tasks.mjs show OPS-1
+node tools/tasks.mjs brief OPS-1
+node tools/tasks.mjs start OPS-1 "开始检查查询计划"
+node tools/tasks.mjs log OPS-1 "慢查询集中在导出阶段" --action checkpoint
+```
+
+通过 `MINIMAP_URL` 指定服务地址，通过 `MINIMAP_ACTOR` 指定开发主体。
+
+## 备份与恢复
+
+备份默认写入 `backups/`，先执行 SQLite WAL checkpoint，再生成独立数据库快照并检查完整性：
+
+```powershell
+node tools/backup.mjs
+node tools/backup.mjs D:/minimap-backups/team.sqlite
+```
+
+恢复前先停止 Minimap 服务。恢复工具会验证备份、替换数据库，并把原数据库保留为 `.pre-restore-*` 文件：
+
+```powershell
+node tools/restore.mjs D:/minimap-backups/team.sqlite
+node server/index.js
+```
+
+请将数据库备份复制到工作目录之外的安全位置，并定期实际演练恢复。
+
+## API
+
+API 前缀为 `/api/v1`。常用路由：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/v1/context` | 当前主体、能力和可见项目 |
+| GET/POST | `/api/v1/projects` | 列出或创建项目 |
+| GET/POST | `/api/v1/tasks` | 筛选任务或创建任务 |
+| GET | `/api/v1/tasks/{ticket}` | 读取任务和活动 |
+| GET | `/api/v1/tasks/{ticket}/context-pack` | 读取可供人或编码代理恢复工作的上下文摘要，包含 `schema_version`、当前步骤、阻塞、未决请求、最近活动和 `resume_summary` |
+| POST | `/api/v1/tasks/{ticket}/activity` | 追加检查点或更新 |
+| POST | `/api/v1/tasks/{ticket}/transitions` | 执行状态流转 |
+| POST | `/api/v1/tasks/{ticket}/peer-asks` | 发起协作请求 |
+| GET | `/api/v1/notifications/inbox` | 读取当前主体的待回复请求 |
+| GET | `/api/v1/reports` | 获取任务状态汇总 |
+
+本地开发版用 `x-minimap-actor` 请求头区分主体，`local-dev` 是开发管理员。该身份机制不提供登录或可信身份校验；不要直接暴露到公网或共享网络。正式多人部署前必须接入 OIDC/可信网关身份、CSRF 与速率限制，并完成权限和部署审查。
+
+## 验证与当前边界
+
+`node tools/smoke.mjs` 和 `node tools/integration.mjs` 是仓库中的手工验证脚本，分别覆盖基础任务流转和项目权限、请求去重、依赖、收件箱及报表。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、MCP 服务、OIDC 登录、PostgreSQL、通知推送和多实例并发尚未实现。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。

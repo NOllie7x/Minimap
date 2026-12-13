@@ -1,0 +1,4 @@
+var/
+backups/
+node_modules/
+.env
