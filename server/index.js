@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { runMigrations } from './migrations.js';
 import { assertContextPackV2 } from './context-validator.js';
+import { createRepository } from './repository.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.resolve(process.env.MINIMAP_DATA_DIR || path.join(ROOT, 'var'));
@@ -15,6 +16,7 @@ const LEGACY_DATA_FILE = path.resolve(process.env.MINIMAP_DATA_FILE || path.join
 const PUBLIC_DIR = path.join(ROOT, 'web');
 const PORT = Number(process.env.PORT || 8765);
 const HOST = process.env.HOST || '127.0.0.1';
+const DB_BUSY_TIMEOUT_MS = 5000;
 const AUTH_MODE = process.env.MINIMAP_AUTH_MODE || 'local';
 const TRUSTED_SUBJECT_HEADER = String(process.env.MINIMAP_TRUSTED_SUBJECT_HEADER || 'x-authenticated-subject').toLowerCase();
 const TRUSTED_SIGNATURE_HEADER = String(process.env.MINIMAP_TRUSTED_SIGNATURE_HEADER || 'x-authenticated-signature').toLowerCase();
@@ -112,6 +114,7 @@ if (AUTH_MODE === 'oidc') {
 
 let state;
 let database;
+let repository;
 
 function now() { return new Date().toISOString(); }
 function id(prefix) { return `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`; }
@@ -403,8 +406,6 @@ function mutationOriginAllowed(req) {
 }
 function validDateTime(value) { return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && !Number.isNaN(Date.parse(value)); }
 function emptyState() { return { schema_version: 2, projects: [], tasks: [], events: [], memberships: [], asks: [], idempotency: {}, next_numbers: {} }; }
-function asNullable(value) { return value === undefined ? null : value; }
-
 function normalizeLegacy(input) {
   const base = emptyState();
   const source = input || {};
@@ -425,6 +426,7 @@ async function loadState() {
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};
     CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, prefix TEXT NOT NULL UNIQUE, title TEXT NOT NULL, visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'private')), owner TEXT NOT NULL, created_at TEXT NOT NULL, archived_at TEXT);
     CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL CHECK (project_number > 0), record_kind TEXT NOT NULL DEFAULT 'work' CHECK (record_kind IN ('work', 'knowledge')), title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', dri TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')), due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'in_progress', 'waiting', 'parked', 'done', 'closed')), version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, lease_owner TEXT, lease_expires_at TEXT, lease_heartbeat_at TEXT, workspace TEXT, branch TEXT, archived_at TEXT, UNIQUE(project_prefix, project_number));
     CREATE TABLE IF NOT EXISTS task_events (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), action TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, from_state TEXT, to_state TEXT, note TEXT NOT NULL DEFAULT '', context_json TEXT NOT NULL DEFAULT '{}', request_id TEXT NOT NULL);
@@ -437,15 +439,38 @@ async function loadState() {
   `);
   try { database.exec('ALTER TABLE tasks ADD COLUMN blocked_by TEXT'); } catch { /* already present */ }
   runMigrations(database);
+  repository = createRepository({ database });
   const projectRows = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
+  if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) {
+    state = normalizeLegacy(JSON.parse(await readFile(LEGACY_DATA_FILE, 'utf8')));
+    const importUow = repository.begin();
+    for (const project of state.projects) repository.insertProject(importUow, project);
+    for (const member of state.memberships) repository.insertMembership(importUow, member);
+    for (const task of state.tasks) repository.insertTask(importUow, task);
+    for (const event of state.events) repository.insertTaskEvent(importUow, event);
+    for (const ask of state.asks) repository.insertAsk(importUow, ask);
+    for (const [compound, item] of Object.entries(state.idempotency || {})) {
+      if (!item || typeof item !== 'object' || !('status' in item) || !('body' in item)) continue;
+      const split = compound.indexOf(':');
+      const who = split < 0 ? 'local-dev' : compound.slice(0, split);
+      const key = split < 0 ? compound : compound.slice(split + 1);
+      repository.insertIdempotency(importUow, who, key, item);
+    }
+    importUow.run();
+    return state;
+  }
+  hydrateState();
+  return state;
+}
+
+function hydrateState() {
   const taskRows = database.prepare('SELECT * FROM tasks ORDER BY project_prefix, project_number').all();
   const eventRows = database.prepare('SELECT * FROM task_events ORDER BY at').all();
   const membershipRows = database.prepare('SELECT * FROM memberships ORDER BY created_at').all();
   const askRows = database.prepare('SELECT * FROM peer_asks ORDER BY created_at').all();
   const idemRows = database.prepare('SELECT * FROM idempotency_keys ORDER BY created_at').all();
-  if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) { state = normalizeLegacy(JSON.parse(await readFile(LEGACY_DATA_FILE, 'utf8'))); await persist(); return state; }
   state = emptyState();
-  state.projects = projectRows;
+  state.projects = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
   state.tasks = taskRows.map((task) => ({ ...task, ticket: `${task.project_prefix}-${task.project_number}`, blocked_by: task.blocked_by ?? null }));
   state.events = eventRows.map((event) => ({ ...event, context: JSON.parse(event.context_json || '{}'), request_id: event.request_id || id('legacy') }));
   state.memberships = membershipRows;
@@ -453,26 +478,6 @@ async function loadState() {
   for (const row of idemRows) { const storedKey = String(row.key).startsWith(`${row.actor}:`) ? String(row.key).slice(String(row.actor).length + 1) : row.key; state.idempotency[`${row.actor}:${storedKey}`] = { status: row.status, body: JSON.parse(row.body_json), created_at: row.created_at }; }
   for (const project of state.projects) state.next_numbers[project.prefix] = state.tasks.filter((task) => task.project_prefix === project.prefix).reduce((max, task) => Math.max(max, Number(task.project_number) || 0), 0);
   return state;
-}
-
-async function persist() {
-  database.exec('BEGIN IMMEDIATE');
-  try {
-    database.exec('DELETE FROM task_events; DELETE FROM peer_asks; DELETE FROM memberships; DELETE FROM tasks; DELETE FROM projects; DELETE FROM idempotency_keys;');
-    const projectInsert = database.prepare('INSERT INTO projects (id,prefix,title,visibility,owner,created_at,archived_at) VALUES (?,?,?,?,?,?,?)');
-    for (const project of state.projects) projectInsert.run(project.id, project.prefix, project.title, project.visibility, project.owner, project.created_at, asNullable(project.archived_at));
-    const taskInsert = database.prepare('INSERT INTO tasks (id,project_id,project_prefix,project_number,record_kind,title,brief,dri,priority,due_at,current_step,state,version,created_at,updated_at,blocked_by,lease_owner,lease_expires_at,lease_heartbeat_at,workspace,branch,archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-    for (const task of state.tasks) taskInsert.run(task.id, task.project_id, task.project_prefix, task.project_number, task.record_kind, task.title, task.brief, task.dri, task.priority, asNullable(task.due_at), task.current_step, task.state, task.version, task.created_at, task.updated_at, asNullable(task.blocked_by), asNullable(task.lease_owner), asNullable(task.lease_expires_at), asNullable(task.lease_heartbeat_at), asNullable(task.workspace), asNullable(task.branch), asNullable(task.archived_at));
-    const eventInsert = database.prepare('INSERT INTO task_events (id,task_id,action,actor,at,from_state,to_state,note,context_json,request_id) VALUES (?,?,?,?,?,?,?,?,?,?)');
-    for (const event of state.events) eventInsert.run(event.id, event.task_id, event.action, event.actor, event.at, asNullable(event.from_state), asNullable(event.to_state), event.note || '', JSON.stringify(event.context || {}), event.request_id || id('legacy'));
-    const memberInsert = database.prepare('INSERT INTO memberships (id,project_id,subject_id,role,status,created_at) VALUES (?,?,?,?,?,?)');
-    for (const member of state.memberships) memberInsert.run(member.id || id('mem'), member.project_id, member.subject_id, member.role, member.status || 'active', member.created_at || now());
-    const askInsert = database.prepare('INSERT INTO peer_asks (id,task_id,request_type,recipient_id,question,options_json,answer_json,status,created_by,created_at,answered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
-    for (const ask of state.asks) askInsert.run(ask.id, ask.task_id, ask.request_type, ask.recipient_id, ask.question, JSON.stringify(ask.options || []), ask.answer ? JSON.stringify(ask.answer) : null, ask.status, ask.created_by, ask.created_at, asNullable(ask.answered_at));
-    const idemInsert = database.prepare('INSERT INTO idempotency_keys (key,actor,status,body_json,created_at) VALUES (?,?,?,?,?)');
-    for (const [compound, item] of Object.entries(state.idempotency || {})) { const split = compound.indexOf(':'); const who = split < 0 ? 'local-dev' : compound.slice(0, split); const key = split < 0 ? compound : compound.slice(split + 1); idemInsert.run(`${who}:${key}`, who, item.status, JSON.stringify(item.body), item.created_at || now()); }
-    database.exec('COMMIT');
-  } catch (error) { database.exec('ROLLBACK'); throw error; }
 }
 
 function leaseView(task) {
@@ -519,17 +524,25 @@ function addSystemEvent(task, action, note, context = {}) {
 async function recoverExpiredLeases() {
   const expired = state.tasks.filter((task) => task.lease_owner && task.lease_expires_at && Date.parse(task.lease_expires_at) <= Date.now());
   if (!expired.length) return [];
+  const writes = [];
   const recovered = [];
   for (const task of expired) {
     const previous = leaseView(task);
+    const expectedVersion = task.version;
     task.state = 'ready';
     task.version += 1;
     task.updated_at = now();
     clearLease(task);
-    addSystemEvent(task, 'lease_expired', '租约已过期，任务恢复为就绪', { previous_lease: previous });
+    const event = addSystemEvent(task, 'lease_expired', '租约已过期，任务恢复为就绪', { previous_lease: previous });
+    writes.push({ task, event, expectedVersion });
     recovered.push({ ticket: task.ticket, version: task.version, previous_lease: previous });
   }
-  await persist();
+  runUow((uow) => {
+    for (const write of writes) {
+      repository.updateTask(uow, write.task, write.expectedVersion);
+      repository.insertTaskEvent(uow, write.event);
+    }
+  });
   return recovered;
 }
 
@@ -732,7 +745,50 @@ function checkRead(res, project, subject) { if (!canRead(project, subject)) { er
 function checkWrite(res, project, subject) { if (!canWrite(project, subject)) { error(res, 403, 'FORBIDDEN', '当前主体无权修改此项目'); return false; } return true; }
 function checkExpected(res, task, input) { if (input.expected_version !== undefined && Number(input.expected_version) !== task.version) { error(res, 409, 'TASK_VERSION_CONFLICT', '工单已被其他人更新', { current_version: task.version, task: publicTask(task) }); return false; } return true; }
 function replay(req, res) { const key = req.headers['idempotency-key']; if (!key || req.method === 'GET') return false; const saved = state.idempotency[`${actor(req)}:${key}`]; if (!saved) return false; send(res, saved.status, saved.body, { 'x-idempotent-replay': 'true' }); return true; }
-async function writeResult(req, res, status, bodyValue) { const key = req.headers['idempotency-key']; if (key) { state.idempotency[`${actor(req)}:${key}`] = { status, body: bodyValue, created_at: now() }; await persist(); } send(res, status, bodyValue); }
+function commitWrite(req, res, status, bodyValue, registerOps) {
+  const key = req.headers['idempotency-key'];
+  const uow = repository.begin();
+  registerOps(uow);
+  if (key) {
+    const compound = `${actor(req)}:${key}`;
+    const record = { status, body: bodyValue, created_at: now() };
+    repository.insertIdempotency(uow, actor(req), key, record);
+    state.idempotency[compound] = record;
+  }
+  try {
+    uow.run();
+  } catch (error) {
+    hydrateState();
+    throw error;
+  }
+  send(res, status, bodyValue);
+}
+
+function runUow(registerOps) {
+  const uow = repository.begin();
+  registerOps(uow);
+  try {
+    uow.run();
+  } catch (error) {
+    hydrateState();
+    throw error;
+  }
+}
+
+function persistIdempotencyRecord(actorName, key, record) {
+  const compound = `${actorName}:${key}`;
+  state.idempotency[compound] = record;
+  const uow = repository.begin();
+  repository.insertIdempotency(uow, actorName, key, record);
+  try {
+    uow.run();
+  } catch (error) {
+    hydrateState();
+    throw error;
+  }
+}
+
+async function writeResult(req, res, status, bodyValue) { const key = req.headers['idempotency-key']; if (key) { const record = { status, body: bodyValue, created_at: now() }; persistIdempotencyRecord(actor(req), key, record); } send(res, status, bodyValue); }
 function visibleProjects(subject, includeArchived = false) { return state.projects.filter((project) => canRead(project, subject) && (includeArchived || !project.archived_at)); }
 function visibleTasks(subject, includeArchived = false) {
   const projects = new Map(visibleProjects(subject, includeArchived).map((project) => [project.prefix, project]));
@@ -740,7 +796,7 @@ function visibleTasks(subject, includeArchived = false) {
 }
 
 async function route(req, res) {
-  res.requestId = id('req'); const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); const pathname = url.pathname.replace(/^\/minimap(?=\/|$)/, '') || '/';
+  res.requestId = id('req'); req.requestId = res.requestId; const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); const pathname = url.pathname.replace(/^\/minimap(?=\/|$)/, '') || '/';
   if (pathname === '/healthz') return send(res, 200, { status: 'ok', service: 'minimap-local', request_id: res.requestId });
   if (pathname === '/readyz') return send(res, 200, { status: 'ready', schema_version: state.schema_version, request_id: res.requestId });
   if (AUTH_MODE === 'oidc' && pathname === '/auth/login' && req.method === 'GET') return loginRedirect(req, res, url);
@@ -768,7 +824,7 @@ async function route(req, res) {
     if (pathname === '/api/v1/projects' && req.method === 'GET') return send(res, 200, { items: visibleProjects(subject, url.searchParams.get('include_archived') === '1'), request_id: res.requestId });
     if (pathname === '/api/v1/projects' && req.method === 'POST') {
       const input = await body(req); const prefix = String(input.prefix || '').trim().toUpperCase(); if (!/^[A-Z][A-Z0-9_]{0,15}$/.test(prefix) || !String(input.title || '').trim()) return error(res, 400, 'INVALID_PROJECT', '项目需要有效的 prefix 和 title'); if (projectByPrefix(prefix)) return error(res, 409, 'PROJECT_EXISTS', '项目 prefix 已存在');
-      const project = { id: id('prj'), prefix, title: String(input.title).trim(), visibility: input.visibility === 'private' ? 'private' : 'shared', owner: subject, created_at: now(), archived_at: null }; state.projects.push(project); state.next_numbers[prefix] = 0; state.memberships.push({ id: id('mem'), project_id: project.id, subject_id: subject, role: 'manager', status: 'active', created_at: now() }); await persist(); return writeResult(req, res, 201, { project, receipt: receipt(), request_id: res.requestId });
+      const project = { id: id('prj'), prefix, title: String(input.title).trim(), visibility: input.visibility === 'private' ? 'private' : 'shared', owner: subject, created_at: now(), archived_at: null }; const member = { id: id('mem'), project_id: project.id, subject_id: subject, role: 'manager', status: 'active', created_at: now() }; state.projects.push(project); state.next_numbers[prefix] = 0; state.memberships.push(member); const bodyValue = { project, receipt: receipt(), request_id: res.requestId }; commitWrite(req, res, 201, bodyValue, (uow) => { repository.insertProject(uow, project); repository.insertMembership(uow, member); }); return;
     }
     const projectMatch = /^\/api\/v1\/projects\/([^/]+)(?:\/(members|archive|restore))?$/.exec(pathname);
     if (projectMatch) {
@@ -778,18 +834,20 @@ async function route(req, res) {
         if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以归档项目');
         if (state.tasks.some((task) => task.project_prefix === project.prefix && task.state === 'in_progress')) return error(res, 409, 'PROJECT_HAS_ACTIVE_TASKS', '项目仍有进行中的任务，不能归档');
         project.archived_at = now();
-        await persist();
-        return writeResult(req, res, 200, { project, receipt: receipt(), request_id: res.requestId });
+        const bodyValue = { project, receipt: receipt(), request_id: res.requestId };
+        commitWrite(req, res, 200, bodyValue, (uow) => repository.updateProject(uow, project));
+        return;
       }
       if (projectMatch[2] === 'restore' && req.method === 'POST') {
         if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以恢复项目');
         project.archived_at = null;
-        await persist();
-        return writeResult(req, res, 200, { project, receipt: receipt(), request_id: res.requestId });
+        const bodyValue = { project, receipt: receipt(), request_id: res.requestId };
+        commitWrite(req, res, 200, bodyValue, (uow) => repository.updateProject(uow, project));
+        return;
       }
       if (projectMatch[2] === 'members' && req.method === 'GET') return send(res, 200, { items: state.memberships.filter((item) => item.project_id === project.id), request_id: res.requestId });
       if (projectMatch[2] === 'members' && req.method === 'POST') {
-        if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以管理成员'); const input = await body(req); const memberSubject = String(input.subject_id || '').trim(); const role = String(input.role || 'member'); if (!memberSubject || !['viewer', 'member', 'writer', 'manager', 'admin'].includes(role)) return error(res, 400, 'INVALID_MEMBER', '成员需要 subject_id 和有效 role'); const existing = membership(project.id, memberSubject); if (existing) { existing.role = role; existing.status = 'active'; } else state.memberships.push({ id: id('mem'), project_id: project.id, subject_id: memberSubject, role, status: 'active', created_at: now() }); await persist(); return writeResult(req, res, 201, { member: membership(project.id, memberSubject), receipt: receipt(), request_id: res.requestId });
+        if (!canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有项目管理者可以管理成员'); const input = await body(req); const memberSubject = String(input.subject_id || '').trim(); const role = String(input.role || 'member'); if (!memberSubject || !['viewer', 'member', 'writer', 'manager', 'admin'].includes(role)) return error(res, 400, 'INVALID_MEMBER', '成员需要 subject_id 和有效 role'); const existing = membership(project.id, memberSubject); const member = existing || { id: id('mem'), project_id: project.id, subject_id: memberSubject, role, status: 'active', created_at: now() }; if (existing) { existing.role = role; existing.status = 'active'; } else { member.role = role; state.memberships.push(member); } const bodyValue = { member: membership(project.id, memberSubject), receipt: receipt(), request_id: res.requestId }; commitWrite(req, res, 201, bodyValue, (uow) => { if (existing) repository.updateMembership(uow, existing); else repository.insertMembership(uow, member); }); return;
       }
     }
     if (pathname === '/api/v1/leases/claim' && req.method === 'POST') {
@@ -817,6 +875,7 @@ async function route(req, res) {
       if (!task) return send(res, 200, { task: null, lease: null, recovered, request_id: res.requestId });
       const timestamp = now();
       const from = task.state;
+      const expectedVersion = task.version;
       task.state = 'in_progress';
       task.version += 1;
       task.updated_at = timestamp;
@@ -825,8 +884,8 @@ async function route(req, res) {
       task.lease_heartbeat_at = timestamp;
       task.workspace = workspace;
       task.branch = branch;
-      addEvent(task, 'lease_acquired', req, `任务已由 ${subject} 领取`, { from_state: from, to_state: 'in_progress', context: { lease: leaseView(task) } });
-      await persist();
+      const event = addEvent(task, 'lease_acquired', req, `任务已由 ${subject} 领取`, { from_state: from, to_state: 'in_progress', context: { lease: leaseView(task) } });
+      runUow((uow) => { repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); });
       return writeResult(req, res, 200, { task: publicTask(task), lease: leaseView(task), recovered, receipt: receipt(), request_id: res.requestId });
     }
     if (pathname === '/api/v1/leases/mine' && req.method === 'GET') {
@@ -840,7 +899,7 @@ async function route(req, res) {
     }
     if (pathname === '/api/v1/tasks' && req.method === 'POST') {
       const input = await body(req); const prefix = String(input.project || '').toUpperCase(); const project = projectByPrefix(prefix); if (!project) return error(res, 404, 'PROJECT_NOT_FOUND', '项目不存在'); if (project.archived_at) return error(res, 409, 'PROJECT_ARCHIVED', '归档项目不能创建任务'); if (!checkWrite(res, project, subject)) return; if (!String(input.title || '').trim() || !String(input.step || '').trim()) return error(res, 400, 'INVALID_TASK', '工单需要 title 和 step'); if (input.due_at !== undefined && input.due_at !== null && !validDateTime(input.due_at)) return error(res, 400, 'INVALID_TASK', 'due_at 必须是 UTC ISO-8601 时间');
-      const number = (state.next_numbers[prefix] || 0) + 1; state.next_numbers[prefix] = number; const timestamp = now(); const task = { id: id('task'), ticket: `${prefix}-${number}`, project_prefix: prefix, project_id: project.id, project_number: number, record_kind: input.record_kind === 'knowledge' ? 'knowledge' : 'work', title: String(input.title).trim(), brief: String(input.brief || ''), dri: String(input.dri || subject), priority: ['low', 'normal', 'high', 'urgent'].includes(input.priority) ? input.priority : 'normal', due_at: input.due_at || null, current_step: String(input.step).trim(), state: 'ready', version: 1, created_at: timestamp, updated_at: timestamp, blocked_by: null, lease_owner: null, lease_expires_at: null, lease_heartbeat_at: null, workspace: null, branch: null, archived_at: null }; state.tasks.push(task); addEvent(task, 'add', req, `创建工单：${task.current_step}`, { from_state: null, to_state: 'ready' }); await persist(); return writeResult(req, res, 201, { task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
+       const number = (state.next_numbers[prefix] || 0) + 1; state.next_numbers[prefix] = number; const timestamp = now(); const task = { id: id('task'), ticket: `${prefix}-${number}`, project_prefix: prefix, project_id: project.id, project_number: number, record_kind: input.record_kind === 'knowledge' ? 'knowledge' : 'work', title: String(input.title).trim(), brief: String(input.brief || ''), dri: String(input.dri || subject), priority: ['low', 'normal', 'high', 'urgent'].includes(input.priority) ? input.priority : 'normal', due_at: input.due_at || null, current_step: String(input.step).trim(), state: 'ready', version: 1, created_at: timestamp, updated_at: timestamp, blocked_by: null, lease_owner: null, lease_expires_at: null, lease_heartbeat_at: null, workspace: null, branch: null, archived_at: null }; state.tasks.push(task); const event = addEvent(task, 'add', req, `创建工单：${task.current_step}`, { from_state: null, to_state: 'ready' }); runUow((uow) => { repository.insertTask(uow, task); repository.insertTaskEvent(uow, event); }); return writeResult(req, res, 201, { task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
     }
     const taskMatch = /^\/api\/v1\/tasks\/([^/]+)(?:\/(.*))?$/.exec(pathname);
     if (taskMatch) {
@@ -852,12 +911,13 @@ async function route(req, res) {
         if (task.state === 'in_progress' || leaseActive(task)) return error(res, 409, 'TASK_ACTIVE', '进行中或已领取的任务不能归档');
         if (state.tasks.some((item) => item.blocked_by === task.ticket && !['done', 'closed'].includes(item.state))) return error(res, 409, 'TASK_HAS_DEPENDENTS', '仍有任务依赖此任务，不能归档');
         const from = task.state;
+        const expectedVersion = task.version;
         task.archived_at = now();
         task.version += 1;
         task.updated_at = now();
         clearLease(task);
-        addEvent(task, 'archive', req, '任务已归档', { from_state: from, to_state: task.state });
-        await persist();
+        const event = addEvent(task, 'archive', req, '任务已归档', { from_state: from, to_state: task.state });
+        runUow((uow) => { repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); });
         return writeResult(req, res, 200, { task: publicTask(task), receipt: receipt(), request_id: res.requestId });
       }
       if (suffix === 'restore' && req.method === 'POST') {
@@ -865,11 +925,12 @@ async function route(req, res) {
         const input = await body(req);
         if (!checkExpected(res, task, input)) return;
         const from = task.state;
+        const expectedVersion = task.version;
         task.archived_at = null;
         task.version += 1;
         task.updated_at = now();
-        addEvent(task, 'restore', req, '任务已恢复', { from_state: from, to_state: task.state });
-        await persist();
+        const event = addEvent(task, 'restore', req, '任务已恢复', { from_state: from, to_state: task.state });
+        runUow((uow) => { repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); });
         return writeResult(req, res, 200, { task: publicTask(task), receipt: receipt(), request_id: res.requestId });
       }
       if (suffix === 'lease/heartbeat' && req.method === 'POST') {
@@ -880,9 +941,10 @@ async function route(req, res) {
         if (!leaseActive(task)) return error(res, 409, 'LEASE_EXPIRED', '任务租约已经过期，请重新领取');
         const ttlSeconds = input.ttl_seconds === undefined ? 120 : Number(input.ttl_seconds);
         if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 86400) return error(res, 400, 'INVALID_LEASE', 'ttl_seconds 必须是 1 到 86400 之间的整数');
+        const expectedVersion = task.version;
         task.lease_heartbeat_at = now();
         task.lease_expires_at = new Date(Date.now() + ttlSeconds * 1000).toISOString();
-        await persist();
+        runUow((uow) => repository.updateTask(uow, task, expectedVersion));
         return send(res, 200, { task: publicTask(task), lease: leaseView(task), request_id: res.requestId });
       }
       if (suffix === 'lease/release' && req.method === 'POST') {
@@ -891,12 +953,13 @@ async function route(req, res) {
         if (!checkExpected(res, task, input)) return;
         if (task.state !== 'in_progress' || task.lease_owner !== subject) return error(res, 409, 'LEASE_NOT_HELD', '当前主体未持有此任务的有效租约');
         const from = task.state;
+        const expectedVersion = task.version;
         task.state = 'ready';
         task.version += 1;
         task.updated_at = now();
         clearLease(task);
-        addEvent(task, 'lease_released', req, input.note ? String(input.note).trim() : '任务租约已释放', { from_state: from, to_state: 'ready' });
-        await persist();
+        const event = addEvent(task, 'lease_released', req, input.note ? String(input.note).trim() : '任务租约已释放', { from_state: from, to_state: 'ready' });
+        runUow((uow) => { repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); });
         return writeResult(req, res, 200, { task: publicTask(task), lease: null, receipt: receipt(), request_id: res.requestId });
       }
       if (!suffix && req.method === 'GET') return send(res, 200, { task: publicTask(task), request_id: res.requestId });
@@ -914,7 +977,7 @@ async function route(req, res) {
       if (suffix === 'events' && req.method === 'GET') return send(res, 200, { items: state.events.filter((event) => event.task_id === task.id).sort((a, b) => b.at.localeCompare(a.at)), request_id: res.requestId });
       if (suffix === 'activity' && req.method === 'POST') {
         if (!checkWrite(res, project, subject)) return; const input = await body(req); const action = String(input.action || 'log'); if (!ACTIVITY_ACTIONS.has(action) || !String(input.note || '').trim()) return error(res, 400, 'INVALID_ACTIVITY', '活动需要有效 action 和 note'); if (['done', 'closed'].includes(task.state)) return error(res, 409, 'TASK_LOCKED', '已完成工单需要先 reopen'); if (!checkExpected(res, task, input)) return;
-        const from = task.state; if (action === 'update' || action === 'handoff') { if (!String(input.next_step || '').trim()) return error(res, 400, 'INVALID_NEXT_STEP', 'update/handoff 需要 next_step'); task.current_step = String(input.next_step).trim(); } if (action === 'handoff' && input.new_dri) task.dri = String(input.new_dri).trim(); task.version++; task.updated_at = now(); const event = addEvent(task, action, req, String(input.note).trim(), { from_state: from, to_state: task.state, context: { details: input.details || '', links: input.links || [], next_step: input.next_step || null, new_dri: input.new_dri || null } }); await persist(); return writeResult(req, res, 201, { event, task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
+         const from = task.state; const expectedVersion = task.version; if (action === 'update' || action === 'handoff') { if (!String(input.next_step || '').trim()) return error(res, 400, 'INVALID_NEXT_STEP', 'update/handoff 需要 next_step'); task.current_step = String(input.next_step).trim(); } if (action === 'handoff' && input.new_dri) task.dri = String(input.new_dri).trim(); task.version++; task.updated_at = now(); const event = addEvent(task, action, req, String(input.note).trim(), { from_state: from, to_state: task.state, context: { details: input.details || '', links: input.links || [], next_step: input.next_step || null, new_dri: input.new_dri || null } }); runUow((uow) => { repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); }); return writeResult(req, res, 201, { event, task: publicTask(task), receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
       }
       if (suffix === 'transitions' && req.method === 'POST') {
         if (!checkWrite(res, project, subject)) return; const input = await body(req); const transition = TRANSITIONS[input.transition]; if (!transition) return error(res, 400, 'UNKNOWN_TRANSITION', '不支持的状态动作'); if (!checkExpected(res, task, input)) return; if (!transition.from.includes(task.state)) return error(res, 409, 'INVALID_TRANSITION', `当前状态 ${task.state} 不能执行 ${input.transition}`);
@@ -926,19 +989,19 @@ async function route(req, res) {
           if (['done', 'closed'].includes(dependency.state)) return error(res, 409, 'DEPENDENCY_ALREADY_RESOLVED', '阻塞依赖已经完成，无需进入等待');
           if (dependencyCycle(task, dependency)) return error(res, 409, 'DEPENDENCY_CYCLE', '阻塞依赖会形成循环');
         }
-        const from = task.state; task.state = transition.to; task.current_step = input.next_step ? String(input.next_step).trim() : task.current_step; if (input.transition === 'wait') task.blocked_by = input.blocked_by || null; if (input.transition === 'reopen' || input.transition === 'unpark') task.blocked_by = null; if (input.transition === 'transfer') task.dri = String(input.new_dri).trim(); if (task.state !== 'in_progress') clearLease(task); task.version++; task.updated_at = now(); const event = addEvent(task, input.transition, req, input.note || input.result || '', { from_state: from, to_state: task.state, context: { waiting_on: input.waiting_on || null, blocked_by: input.blocked_by || null, result: input.result || null, new_dri: input.new_dri || null } }); const resolved = [];
-        if (input.transition === 'done') for (const dependent of state.tasks.filter((item) => item.blocked_by === task.ticket && item.state === 'waiting')) { dependent.blocked_by = null; dependent.state = 'ready'; dependent.version++; dependent.updated_at = now(); resolved.push(dependent.ticket); addEvent(dependent, 'dependency_resolved', req, `依赖 ${task.ticket} 已完成，工单恢复就绪`, { from_state: 'waiting', to_state: 'ready', context: { dependency: task.ticket } }); }
-        await persist(); return writeResult(req, res, 200, { task: publicTask(task), event, resolved_dependents: resolved, receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
+        const from = task.state; const expectedVersion = task.version; task.state = transition.to; task.current_step = input.next_step ? String(input.next_step).trim() : task.current_step; if (input.transition === 'wait') task.blocked_by = input.blocked_by || null; if (input.transition === 'reopen' || input.transition === 'unpark') task.blocked_by = null; if (input.transition === 'transfer') task.dri = String(input.new_dri).trim(); if (task.state !== 'in_progress') clearLease(task); task.version++; task.updated_at = now(); const event = addEvent(task, input.transition, req, input.note || input.result || '', { from_state: from, to_state: task.state, context: { waiting_on: input.waiting_on || null, blocked_by: input.blocked_by || null, result: input.result || null, new_dri: input.new_dri || null } }); const resolvedTickets = []; const dependentWrites = [];
+        if (input.transition === 'done') for (const dependent of state.tasks.filter((item) => item.blocked_by === task.ticket && item.state === 'waiting')) { const depExpectedVersion = dependent.version; dependent.blocked_by = null; dependent.state = 'ready'; dependent.version++; dependent.updated_at = now(); resolvedTickets.push(dependent.ticket); const depEvent = addEvent(dependent, 'dependency_resolved', req, `依赖 ${task.ticket} 已完成，工单恢复就绪`, { from_state: 'waiting', to_state: 'ready', context: { dependency: task.ticket } }); dependentWrites.push({ task: dependent, event: depEvent, expectedVersion: depExpectedVersion }); }
+        runUow((uow) => { repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); for (const write of dependentWrites) { repository.updateTask(uow, write.task, write.expectedVersion); repository.insertTaskEvent(uow, write.event); } }); return writeResult(req, res, 200, { task: publicTask(task), event, resolved_dependents: resolvedTickets, receipt: receipt(), next_step: task.current_step, request_id: res.requestId });
       }
     }
     const askTaskMatch = /^\/api\/v1\/tasks\/([^/]+)\/peer-asks$/.exec(pathname);
     if (askTaskMatch && req.method === 'POST') {
       const task = taskByTicket(decodeURIComponent(askTaskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; if (!checkWrite(res, project, subject)) return; const input = await body(req); if (!checkExpected(res, task, input)) return; const type = String(input.request_type || 'question'); const recipient = String(input.recipient_id || '').trim(); const question = String(input.question || '').trim(); if (!['question', 'decision', 'fyi'].includes(type) || !recipient || !question) return error(res, 400, 'INVALID_ASK', '请求需要 request_type、recipient_id 和 question');
-      const ask = { id: id('ask'), task_id: task.id, request_type: type, recipient_id: recipient, question, options: Array.isArray(input.options) ? input.options : [], answer: null, status: 'open', created_by: subject, created_at: now(), answered_at: null }; state.asks.push(ask); task.version++; task.updated_at = now(); addEvent(task, type, req, question, { context: { ask_id: ask.id, recipient_id: recipient, options: ask.options } }); await persist(); return writeResult(req, res, 201, { ask, task: publicTask(task), receipt: receipt(), request_id: res.requestId });
+       const expectedVersion = task.version; const ask = { id: id('ask'), task_id: task.id, request_type: type, recipient_id: recipient, question, options: Array.isArray(input.options) ? input.options : [], answer: null, status: 'open', created_by: subject, created_at: now(), answered_at: null }; state.asks.push(ask); task.version++; task.updated_at = now(); const event = addEvent(task, type, req, question, { context: { ask_id: ask.id, recipient_id: recipient, options: ask.options } }); runUow((uow) => { repository.insertAsk(uow, ask); repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); }); return writeResult(req, res, 201, { ask, task: publicTask(task), receipt: receipt(), request_id: res.requestId });
     }
     const answerMatch = /^\/api\/v1\/peer-asks\/([^/]+)\/answer$/.exec(pathname);
     if (answerMatch && req.method === 'POST') {
-      const ask = state.asks.find((item) => item.id === decodeURIComponent(answerMatch[1])); if (!ask) return error(res, 404, 'NOT_FOUND', '请求不存在'); const task = state.tasks.find((item) => item.id === ask.task_id); const project = projectForTask(task); if (!canRead(project, subject)) return error(res, 404, 'NOT_FOUND', '请求不存在'); if (ask.recipient_id !== subject && !canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有指定接收者可以回答'); if (ask.status !== 'open') return error(res, 409, 'ASK_ALREADY_ANSWERED', '请求已经处理'); const input = await body(req); if (input.answer === undefined || input.answer === null || input.answer === '') return error(res, 400, 'ANSWER_REQUIRED', 'answer 不能为空'); ask.answer = { value: input.answer, note: input.note || '' }; ask.status = 'answered'; ask.answered_at = now(); task.version++; task.updated_at = now(); addEvent(task, 'answer', req, input.note || `已回答 ${ask.request_type}`, { context: { ask_id: ask.id, answer: ask.answer } }); await persist(); return writeResult(req, res, 200, { ask, task: publicTask(task), receipt: receipt(), request_id: res.requestId });
+       const ask = state.asks.find((item) => item.id === decodeURIComponent(answerMatch[1])); if (!ask) return error(res, 404, 'NOT_FOUND', '请求不存在'); const task = state.tasks.find((item) => item.id === ask.task_id); const project = projectForTask(task); if (!canRead(project, subject)) return error(res, 404, 'NOT_FOUND', '请求不存在'); if (ask.recipient_id !== subject && !canManage(project, subject)) return error(res, 403, 'FORBIDDEN', '只有指定接收者可以回答'); if (ask.status !== 'open') return error(res, 409, 'ASK_ALREADY_ANSWERED', '请求已经处理'); const input = await body(req); if (input.answer === undefined || input.answer === null || input.answer === '') return error(res, 400, 'ANSWER_REQUIRED', 'answer 不能为空'); const expectedVersion = task.version; ask.answer = { value: input.answer, note: input.note || '' }; ask.status = 'answered'; ask.answered_at = now(); task.version++; task.updated_at = now(); const event = addEvent(task, 'answer', req, input.note || `已回答 ${ask.request_type}`, { context: { ask_id: ask.id, answer: ask.answer } }); runUow((uow) => { repository.updateAsk(uow, ask); repository.updateTask(uow, task, expectedVersion); repository.insertTaskEvent(uow, event); }); return writeResult(req, res, 200, { ask, task: publicTask(task), receipt: receipt(), request_id: res.requestId });
     }
     if (pathname === '/api/v1/notifications/inbox' && req.method === 'GET') return send(res, 200, { items: state.asks.filter((ask) => ask.recipient_id === subject && ask.status === 'open').map((ask) => ({ ...ask, task: state.tasks.find((task) => task.id === ask.task_id)?.ticket || null })), request_id: res.requestId });
     if (pathname === '/api/v1/reports' && req.method === 'GET') { const tasks = visibleTasks(subject); return send(res, 200, { counts: Object.fromEntries([...STATES].map((key) => [key, tasks.filter((task) => task.state === key).length])), overdue: tasks.filter((task) => task.due_at && task.due_at < now() && !['done', 'closed'].includes(task.state)).map(publicTask), waiting: tasks.filter((task) => task.state === 'waiting').map(publicTask), active: tasks.filter((task) => task.state === 'in_progress').map(publicTask), recently_done: tasks.filter((task) => task.state === 'done').sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 20).map(publicTask), request_id: res.requestId }); }
