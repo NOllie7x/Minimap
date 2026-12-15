@@ -17,7 +17,8 @@ const tests = [
   ['MCP integration', 'tools/mcp-integration.mjs'],
   ['Security integration', 'tools/security-integration.mjs'],
   ['OIDC integration', 'tools/oidc-integration.mjs'],
-  ['Worker integration', 'tools/worker-integration.mjs']
+  ['Worker integration', 'tools/worker-integration.mjs'],
+  ['Mission repository', 'tools/mission-repository-test.mjs']
 ];
 
 for (const [name, script] of tests) {

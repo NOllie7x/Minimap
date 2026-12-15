@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { runMigrations } from './migrations.js';
 import { assertContextPackV2 } from './context-validator.js';
 import { createRepository } from './repository.js';
+import { canonicalJson } from './mission-domain.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.resolve(process.env.MINIMAP_DATA_DIR || path.join(ROOT, 'var'));
@@ -861,18 +862,6 @@ function receipt() { return id('rcpt'); }
 function checkRead(res, project, subject) { if (!canRead(project, subject)) { error(res, 404, 'NOT_FOUND', '资源不存在'); return false; } return true; }
 function checkWrite(res, project, subject) { if (!canWrite(project, subject)) { error(res, 403, 'FORBIDDEN', '当前主体无权修改此项目'); return false; } return true; }
 function checkExpected(res, task, input) { if (input.expected_version !== undefined && Number(input.expected_version) !== task.version) { error(res, 409, 'TASK_VERSION_CONFLICT', '工单已被其他人更新', { current_version: task.version, task: publicTask(task) }); return false; } return true; }
-function canonicalJson(value) {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (typeof value === 'object') {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
-  }
-  if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
-  throw new TypeError(`无法规范化 JSON 类型：${typeof value}`);
-}
-
 function requestFingerprint(req, pathname, url, input) {
   const query = new Map();
   for (const [key, value] of url.searchParams) {
