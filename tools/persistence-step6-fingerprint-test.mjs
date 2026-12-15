@@ -530,6 +530,37 @@ try {
           created_at TEXT NOT NULL,
           PRIMARY KEY(key, actor)
         );
+        CREATE TABLE task_steps (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id),
+          position INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_progress', 'done', 'skipped')),
+          started_at TEXT,
+          completed_at TEXT,
+          completed_by TEXT,
+          result TEXT,
+          UNIQUE(task_id, position)
+        );
+        CREATE TABLE task_goals (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id),
+          metric TEXT NOT NULL,
+          target_value TEXT NOT NULL,
+          target_at TEXT,
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'met', 'missed', 'cancelled')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE task_dependencies (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id),
+          blocked_by_task_id TEXT NOT NULL REFERENCES tasks(id),
+          condition TEXT NOT NULL DEFAULT 'done',
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          UNIQUE(task_id, blocked_by_task_id)
+        );
       `);
       const insertMigration = database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)');
       for (let version = 1; version <= 5; version += 1) insertMigration.run(version, '2026-12-14T00:00:00.000Z');
@@ -557,7 +588,7 @@ try {
       columns: database.prepare('PRAGMA table_info(idempotency_keys)').all().map((row) => row.name),
       row: database.prepare('SELECT request_hash, request_id FROM idempotency_keys WHERE actor = ? AND key = ?').get('owner', 'owner:legacy-key')
     }));
-    expect(JSON.stringify(migrated.versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8]), 'v5 database upgrades through migration 8');
+    expect(JSON.stringify(migrated.versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'v5 database upgrades through migration 9');
     expect(migrated.columns.includes('request_hash') && migrated.columns.includes('request_id'), 'Migration 6 adds both idempotency columns');
     expect(migrated.row.request_hash === null && migrated.row.request_id === null, 'Migration 6 preserves legacy rows without fabricating fingerprints');
 
@@ -582,7 +613,7 @@ try {
       runMigrations(database);
       const versions = database.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map((row) => row.version);
       const legacy = database.prepare('SELECT request_hash, request_id FROM idempotency_keys WHERE actor = ? AND key = ?').get('owner', 'owner:legacy-key');
-      expect(JSON.stringify(versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8]), 'Repeated migration execution is idempotent through migration 8');
+      expect(JSON.stringify(versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'Repeated migration execution is idempotent through migration 9');
       expect(legacy.request_hash === null && legacy.request_id === null, 'Repeated migration preserves legacy row data');
       expect(database.prepare('PRAGMA integrity_check').get().integrity_check === 'ok', 'Migrated v5 database passes integrity_check');
       expect(database.prepare('PRAGMA foreign_key_check').all().length === 0, 'Migrated v5 database passes foreign_key_check');

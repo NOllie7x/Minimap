@@ -10,10 +10,29 @@ const sourcePath = path.resolve(process.env.MINIMAP_DB_FILE || path.join(dataDir
 const temporaryDir = await mkdtemp(path.join(tmpdir(), 'minimap-restore-drill-'));
 const snapshotPath = path.join(temporaryDir, 'backup.sqlite');
 const restoredPath = path.join(temporaryDir, 'restored.sqlite');
-const tables = ['projects', 'tasks', 'task_events', 'memberships', 'peer_asks', 'idempotency_keys'];
+const tables = [
+  'projects',
+  'project_charters',
+  'agent_profiles',
+  'missions',
+  'mission_plans',
+  'human_decisions',
+  'tasks',
+  'task_dependencies',
+  'task_events',
+  'memberships',
+  'peer_asks',
+  'idempotency_keys'
+];
 const digestQueries = {
   projects: 'SELECT * FROM projects ORDER BY id',
+  project_charters: 'SELECT * FROM project_charters ORDER BY id',
+  agent_profiles: 'SELECT * FROM agent_profiles ORDER BY id',
+  missions: 'SELECT * FROM missions ORDER BY id',
+  mission_plans: 'SELECT * FROM mission_plans ORDER BY id',
+  human_decisions: 'SELECT * FROM human_decisions ORDER BY id',
   tasks: 'SELECT * FROM tasks ORDER BY id',
+  task_dependencies: 'SELECT * FROM task_dependencies ORDER BY id',
   task_events: 'SELECT * FROM task_events ORDER BY id',
   memberships: 'SELECT * FROM memberships ORDER BY id',
   peer_asks: 'SELECT * FROM peer_asks ORDER BY id',
@@ -33,6 +52,7 @@ const validate = (file) => {
     const foreignKeyViolations = database.prepare('PRAGMA foreign_key_check').all().length;
     if (foreignKeyViolations !== 0) throw new Error(`foreign_key_check failed with ${foreignKeyViolations} violation(s)`);
     const migrations = database.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version;
+    if (migrations < 9) throw new Error(`schema v9 is required for Mission restore drill; found v${migrations}`);
     const leaseGeneration = database.prepare(`
       SELECT
         COUNT(*) AS count,
@@ -50,6 +70,12 @@ const validate = (file) => {
         AND name IN ('tasks_lease_generation_integer_insert', 'tasks_lease_generation_integer_update')
       ORDER BY name
     `).all().map((row) => row.name);
+    const v9GuardTriggers = database.prepare(`
+      SELECT name FROM sqlite_master
+      WHERE type = 'trigger' AND name GLOB '*_v9_*'
+      ORDER BY name
+    `).all().map((row) => row.name);
+    if (v9GuardTriggers.length !== 30) throw new Error(`expected 30 v9 guard triggers, found ${v9GuardTriggers.length}`);
     return {
       integrity,
       foreign_key_violations: foreignKeyViolations,
@@ -57,6 +83,7 @@ const validate = (file) => {
       counts: counts(database),
       lease_generation: leaseGeneration,
       triggers,
+      v9_guard_triggers: v9GuardTriggers,
       digests: digests(database)
     };
   } finally {
@@ -78,6 +105,7 @@ try {
   if (JSON.stringify(backup.counts) !== JSON.stringify(restored.counts)) throw new Error('restored row counts differ from backup');
   if (JSON.stringify(backup.lease_generation) !== JSON.stringify(restored.lease_generation)) throw new Error('restored lease generation summary differs from backup');
   if (JSON.stringify(backup.triggers) !== JSON.stringify(restored.triggers)) throw new Error('restored migration triggers differ from backup');
+  if (JSON.stringify(backup.v9_guard_triggers) !== JSON.stringify(restored.v9_guard_triggers)) throw new Error('restored v9 guard triggers differ from backup');
   if (JSON.stringify(backup.digests) !== JSON.stringify(restored.digests)) throw new Error('restored table digests differ from backup');
   console.log(JSON.stringify({
     status: 'ok',
@@ -88,6 +116,7 @@ try {
     counts: restored.counts,
     lease_generation: restored.lease_generation,
     triggers: restored.triggers,
+    v9_guard_triggers: restored.v9_guard_triggers,
     digests_match: true,
     note: 'Drill used temporary files; the live database was not replaced.'
   }, null, 2));

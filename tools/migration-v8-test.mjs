@@ -110,7 +110,7 @@ try {
     const versions = migrated.map((row) => row.version);
     const triggers = database.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'tasks_lease_generation_integer_%' ORDER BY name").all().map((row) => row.name);
     const values = database.prepare('SELECT id, lease_generation FROM tasks ORDER BY id').all();
-    expect(JSON.stringify(versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8]), 'v7 database upgrades to migration 8');
+    expect(JSON.stringify(versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'v7 database upgrades through migration 9 with Migration 8 guards');
     expect(JSON.stringify(triggers) === JSON.stringify(['tasks_lease_generation_integer_insert', 'tasks_lease_generation_integer_update']), 'Migration 8 creates insert and update type triggers');
     expect(values.find((row) => row.id === 'task_zero').lease_generation === 0 && values.find((row) => row.id === 'task_seven').lease_generation === 7 && values.find((row) => row.id === 'task_max').lease_generation === MAX_GENERATION, 'Valid historical generations remain unchanged');
     const repeated = runMigrations(database);
@@ -177,7 +177,7 @@ try {
     database.exec(schema);
     const migrations = runMigrations(database);
     const triggers = database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'tasks_lease_generation_integer_%'").get().count;
-    expect(JSON.stringify(migrations.map((row) => row.version)) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8]), 'Fresh database initializes through migration 8');
+    expect(JSON.stringify(migrations.map((row) => row.version)) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'Fresh database initializes through migration 9 with Migration 8 guards');
     expect(triggers === 2, 'Fresh database has the same two generation type triggers');
   });
 
