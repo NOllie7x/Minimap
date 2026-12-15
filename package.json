@@ -10,6 +10,8 @@
     "backup": "node tools/backup.mjs",
     "restore": "node tools/restore.mjs",
     "restore:drill": "node tools/restore-drill.mjs",
+    "benchmark:hydrate": "node --expose-gc tools/hydrate-benchmark.mjs",
+    "verify:persistence": "node tools/persistence-final-drill.mjs",
     "test": "node tools/test-all.mjs",
     "tasks": "node tools/tasks.mjs",
     "integration": "node tools/integration.mjs",

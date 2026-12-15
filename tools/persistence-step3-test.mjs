@@ -205,7 +205,7 @@ try {
   fkDb.close();
 
   const mem = new DatabaseSync(':memory:');
-  mem.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL, record_kind TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, dri TEXT NOT NULL, priority TEXT NOT NULL, due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, lease_owner TEXT, lease_expires_at TEXT, lease_heartbeat_at TEXT, workspace TEXT, branch TEXT, archived_at TEXT)');
+  mem.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, project_prefix TEXT NOT NULL, project_number INTEGER NOT NULL, record_kind TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, dri TEXT NOT NULL, priority TEXT NOT NULL, due_at TEXT, current_step TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, blocked_by TEXT, lease_owner TEXT, lease_expires_at TEXT, lease_heartbeat_at TEXT, lease_generation INTEGER NOT NULL DEFAULT 0, workspace TEXT, branch TEXT, archived_at TEXT)');
   const repo = createRepository({ database: mem });
   const baseTask = { id: 't_v', project_id: 'p', project_prefix: 'P', project_number: 1, record_kind: 'work', title: 'T', brief: '', dri: 'owner', priority: 'normal', due_at: null, current_step: 's', state: 'ready', version: 1, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', blocked_by: null, lease_owner: null, lease_expires_at: null, lease_heartbeat_at: null, workspace: null, branch: null, archived_at: null };
   const insertUow = repo.begin();

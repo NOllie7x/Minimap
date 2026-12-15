@@ -117,5 +117,73 @@ export function runMigrations(db) {
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  if (!applied.has(6)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const columns = new Set(db.prepare('PRAGMA table_info(idempotency_keys)').all().map((row) => row.name));
+      if (!columns.has('request_hash')) db.exec('ALTER TABLE idempotency_keys ADD COLUMN request_hash TEXT');
+      if (!columns.has('request_id')) db.exec('ALTER TABLE idempotency_keys ADD COLUMN request_id TEXT');
+      mark(6);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
+  if (!applied.has(7)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const columns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map((row) => row.name));
+      if (!columns.has('lease_generation')) db.exec('ALTER TABLE tasks ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (lease_generation >= 0 AND lease_generation <= 9007199254740991)');
+      // Tasks without a lease remain at generation 0. Tasks with an active or
+      // expired-but-unrecovered lease (lease_owner retained) already completed
+      // one claim, so initialize their generation to 1 without changing state.
+      db.exec('UPDATE tasks SET lease_generation = 1 WHERE lease_owner IS NOT NULL AND lease_generation = 0');
+      mark(7);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
+  if (!applied.has(8)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const invalid = db.prepare(`
+        SELECT id, project_prefix, project_number, lease_generation, typeof(lease_generation) AS storage_type
+        FROM tasks
+        WHERE typeof(lease_generation) <> 'integer'
+           OR lease_generation < 0
+           OR lease_generation > 9007199254740991
+        ORDER BY id
+        LIMIT 10
+      `).all();
+      if (invalid.length) {
+        const details = invalid
+          .map((row) => `${row.project_prefix}-${row.project_number} [${row.storage_type}: ${row.lease_generation}]`)
+          .join(', ');
+        throw new Error(`数据库迁移 8 失败：tasks 存在非法 lease_generation：${details}`);
+      }
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS tasks_lease_generation_integer_insert
+        BEFORE INSERT ON tasks
+        WHEN typeof(NEW.lease_generation) <> 'integer'
+        BEGIN
+          SELECT RAISE(ABORT, 'lease_generation must be an integer');
+        END;
+        CREATE TRIGGER IF NOT EXISTS tasks_lease_generation_integer_update
+        BEFORE UPDATE OF lease_generation ON tasks
+        WHEN typeof(NEW.lease_generation) <> 'integer'
+        BEGIN
+          SELECT RAISE(ABORT, 'lease_generation must be an integer');
+        END;
+      `);
+      mark(8);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
   return db.prepare('SELECT version, applied_at FROM schema_migrations ORDER BY version').all();
 }

@@ -1,6 +1,6 @@
 # Tasks 写路径专项审计与第 3 步实施计划
 
-> 状态：第 3 步已完成，已于 2026-12-14 最终验收并正式关闭
+> 状态：第 3 步已完成；持久化重构阶段六最终审计完成，待最终确认关闭
 > 日期：2026-12-14
 > 范围：现有 Task / Lease / Peer Ask 数据模型的增量持久化迁移，不引入 Mission、Run 或 Outbox
 > 当前动作：暂停代码修改，等待下一阶段任务
@@ -111,3 +111,39 @@ GET 隐藏写路径：仅 `GET /api/v1/leases/mine`（[server/index.js](server/i
 2. 当前尚未验证多个独立服务端进程竞争同一 SQLite 数据库。
 3. `request_id` 的新行为需要继续保持回归覆盖。
 4. `hydrateState()` 全量重建内存的性能问题暂时接受。
+
+## 10. 阶段六最终复核（2026-12-15）
+
+Task 写路径专项审计的最终复核结论：
+
+1. **Tasks、Task Events、Peer Asks 写入边界**
+   - 所有 Task 状态、Lease、Peer Ask 和 Event 写入均通过 Repository 方法登记到 UnitOfWork。
+   - API 写路径统一经过 `commitWrite()` 或 `executeTransaction()`。
+   - `server/index.js` 运行时不存在直接 INSERT/UPDATE/DELETE 业务表的数据库语句。
+
+2. **Task 与 Event 事务一致性**
+   - 创建、归档、恢复、活动、状态转换、依赖释放、Lease 和 Peer Ask 写路径都把 Task 更新与 Event 写入放在同一事务。
+   - 条件更新或事件写入失败时整体回滚，并重新加载内存状态。
+
+3. **`persistLegacy()` 与全表重写**
+   - 运行时代码中不存在 `persistLegacy()`。
+   - 不存在针对 projects、tasks、task_events、peer_asks、idempotency_keys 的全表 DELETE + INSERT 重写。
+   - 旧 JSON 导入只在空库启动时通过单个 UnitOfWork 逐实体 INSERT。
+
+4. **原第 4 步独立验收**
+   - `task_events`：使用 `insertTaskEvent()` 逐条追加，不独立提交。
+   - `peer_asks`：创建使用 `insertAsk()`，回答使用带 `status='open'` 条件的 `updateAsk()`。
+   - API 与 MCP 集成测试覆盖事件、Ask 创建/回答及回滚。
+
+5. **原第 5 步独立验收**
+   - Lease claim、renew、release、recover 均使用字段级 Repository 条件更新。
+   - `recoverExpiredLeases()` 在 `GET /leases/mine` 和 claim 路径中通过 UnitOfWork 提交，并关联触发请求的 `request_id`。
+   - Worker、HTTP 和独立进程测试覆盖 claim、heartbeat、release、expire、reclaim 与 generation 竞争。
+
+6. **原第 7 步独立验收**
+   - 旧 `persist()`/`persistLegacy()` 全量重写实现已删除。
+   - 所有常规数据修改使用实体级 INSERT/UPDATE；唯一显式 DELETE 是成员删除 Repository 方法，不进行全表重写。
+
+7. **关联能力**
+   - 幂等请求指纹、权限感知回放、数据库唯一约束冲突兜底、request_id 追踪、Lease generation、Peer Ask 条件更新和状态恢复熔断均有持续回归覆盖。
+   - 完整证据见 `docs/persistence-refactor-final-report.md`。

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,15 +11,54 @@ const temporaryDir = await mkdtemp(path.join(tmpdir(), 'minimap-restore-drill-')
 const snapshotPath = path.join(temporaryDir, 'backup.sqlite');
 const restoredPath = path.join(temporaryDir, 'restored.sqlite');
 const tables = ['projects', 'tasks', 'task_events', 'memberships', 'peer_asks', 'idempotency_keys'];
+const digestQueries = {
+  projects: 'SELECT * FROM projects ORDER BY id',
+  tasks: 'SELECT * FROM tasks ORDER BY id',
+  task_events: 'SELECT * FROM task_events ORDER BY id',
+  memberships: 'SELECT * FROM memberships ORDER BY id',
+  peer_asks: 'SELECT * FROM peer_asks ORDER BY id',
+  idempotency_keys: 'SELECT * FROM idempotency_keys ORDER BY actor, key'
+};
 
 const counts = (database) => Object.fromEntries(tables.map((table) => [table, database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count]));
+const digests = (database) => Object.fromEntries(Object.entries(digestQueries).map(([table, sql]) => [
+  table,
+  crypto.createHash('sha256').update(JSON.stringify(database.prepare(sql).all()), 'utf8').digest('hex')
+]));
 const validate = (file) => {
   const database = new DatabaseSync(file, { readOnly: true });
   try {
     const integrity = database.prepare('PRAGMA integrity_check').get().integrity_check;
     if (integrity !== 'ok') throw new Error(`integrity_check failed: ${integrity}`);
+    const foreignKeyViolations = database.prepare('PRAGMA foreign_key_check').all().length;
+    if (foreignKeyViolations !== 0) throw new Error(`foreign_key_check failed with ${foreignKeyViolations} violation(s)`);
     const migrations = database.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version;
-    return { integrity, migrations, counts: counts(database) };
+    const leaseGeneration = database.prepare(`
+      SELECT
+        COUNT(*) AS count,
+        MIN(lease_generation) AS min,
+        MAX(lease_generation) AS max,
+        COALESCE(SUM(CASE WHEN typeof(lease_generation) <> 'integer'
+                  OR lease_generation < 0
+                  OR lease_generation > 9007199254740991 THEN 1 ELSE 0 END), 0) AS invalid
+      FROM tasks
+    `).get();
+    if (leaseGeneration.invalid !== 0) throw new Error(`invalid lease_generation values: ${leaseGeneration.invalid}`);
+    const triggers = database.prepare(`
+      SELECT name FROM sqlite_master
+      WHERE type = 'trigger'
+        AND name IN ('tasks_lease_generation_integer_insert', 'tasks_lease_generation_integer_update')
+      ORDER BY name
+    `).all().map((row) => row.name);
+    return {
+      integrity,
+      foreign_key_violations: foreignKeyViolations,
+      migrations,
+      counts: counts(database),
+      lease_generation: leaseGeneration,
+      triggers,
+      digests: digests(database)
+    };
   } finally {
     database.close();
   }
@@ -36,12 +76,19 @@ try {
   const backup = validate(snapshotPath);
   const restored = validate(restoredPath);
   if (JSON.stringify(backup.counts) !== JSON.stringify(restored.counts)) throw new Error('restored row counts differ from backup');
+  if (JSON.stringify(backup.lease_generation) !== JSON.stringify(restored.lease_generation)) throw new Error('restored lease generation summary differs from backup');
+  if (JSON.stringify(backup.triggers) !== JSON.stringify(restored.triggers)) throw new Error('restored migration triggers differ from backup');
+  if (JSON.stringify(backup.digests) !== JSON.stringify(restored.digests)) throw new Error('restored table digests differ from backup');
   console.log(JSON.stringify({
     status: 'ok',
     source: sourcePath,
     schema_version: restored.migrations,
     integrity: restored.integrity,
+    foreign_key_violations: restored.foreign_key_violations,
     counts: restored.counts,
+    lease_generation: restored.lease_generation,
+    triggers: restored.triggers,
+    digests_match: true,
     note: 'Drill used temporary files; the live database was not replaced.'
   }, null, 2));
 } finally {

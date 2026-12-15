@@ -44,7 +44,7 @@ async function api(pathName, options = {}) {
     headers: { 'content-type': 'application/json', 'x-minimap-actor': actor, ...headers }
   });
   const data = await response.json();
-  return { status: response.status, data };
+  return { status: response.status, data, headers: response.headers };
 }
 
 function expect(condition, message) {
@@ -74,9 +74,12 @@ try {
   const members = await api('/projects/P1');
   expect(members.data.members.length === 2, 'Project + owner membership cross-entity creation');
 
-  const idemFirst = await api('/projects', { method: 'POST', headers: { 'idempotency-key': 'proj-key-1' }, body: JSON.stringify({ prefix: 'P2', title: 'Project Two' }) });
-  const idemReplay = await api('/projects', { method: 'POST', headers: { 'idempotency-key': 'proj-key-1' }, body: JSON.stringify({ prefix: 'P2', title: 'Must Not Duplicate' }) });
-  expect(idemFirst.status === 201 && idemReplay.data.project.prefix === 'P2' && idemReplay.data.project.title === 'Project Two', 'Idempotent project create');
+  const idemBody = { prefix: 'P2', title: 'Project Two' };
+  const idemFirst = await api('/projects', { method: 'POST', headers: { 'idempotency-key': 'proj-key-1' }, body: JSON.stringify(idemBody) });
+  const idemReplay = await api('/projects', { method: 'POST', headers: { 'idempotency-key': 'proj-key-1' }, body: JSON.stringify({ title: 'Project Two', prefix: 'P2' }) });
+  expect(idemFirst.status === 201 && idemReplay.status === 201 && idemReplay.headers.get('x-idempotent-replay') === 'true' && idemReplay.data.project.prefix === 'P2' && idemReplay.data.project.title === 'Project Two', 'Idempotent project create');
+  const idemConflict = await api('/projects', { method: 'POST', headers: { 'idempotency-key': 'proj-key-1' }, body: JSON.stringify({ prefix: 'P2', title: 'Must Not Reuse Key' }) });
+  expect(idemConflict.status === 409 && idemConflict.data.error?.code === 'IDEMPOTENCY_KEY_CONFLICT', 'Reused idempotency key rejects different request content');
   const projectList = await api('/projects?include_archived=1');
   expect(projectList.data.items.filter((item) => item.prefix === 'P2').length === 1, 'Idempotent create kept single project');
 

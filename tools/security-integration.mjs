@@ -122,6 +122,23 @@ try {
   });
   if (created.response.status !== 201 || created.data.project?.owner !== 'alice') throw new Error('allowed-origin write failed');
 
+  const keyedHeaders = { ...signedHeaders('alice', { origin: allowedOrigin }), 'idempotency-key': 'security-replay-key' };
+  const keyedProjectBody = { prefix: 'SEC2', title: 'Security replay project', visibility: 'shared' };
+  const keyedCreated = await request('/projects', { method: 'POST', headers: keyedHeaders, body: keyedProjectBody });
+  if (keyedCreated.response.status !== 201) throw new Error('keyed allowed-origin write failed');
+  const replayWithoutCsrf = await request('/projects', {
+    method: 'POST',
+    headers: { ...signedHeaders('alice', { origin: 'https://evil.example.test' }), 'idempotency-key': 'security-replay-key' },
+    body: keyedProjectBody
+  });
+  if (replayWithoutCsrf.response.status !== 403 || replayWithoutCsrf.data.error?.code !== 'CSRF_ORIGIN_REJECTED' || replayWithoutCsrf.response.headers.get('x-idempotent-replay')) throw new Error('idempotent replay bypassed CSRF checks');
+  const replayWithoutAuth = await fetch(`${base}/api/v1/projects`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'idempotency-key': 'security-replay-key' },
+    body: JSON.stringify(keyedProjectBody)
+  });
+  if (replayWithoutAuth.status !== 401) throw new Error('idempotent replay bypassed authentication');
+
   const trustedClient = createClient({
     baseUrl: base,
     env: {

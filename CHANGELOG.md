@@ -2,6 +2,62 @@
 
 All notable changes to Minimap are documented here.
 
+## [Unreleased]
+
+### Changed
+
+- Task, Lease and Peer Ask business mutations now register their idempotency record in the same UnitOfWork and commit or roll back as one transaction.
+- Failed transaction registration or execution now restores in-memory state through one shared recovery path; Heartbeat keeps its existing non-idempotent renewal semantics.
+- Request idempotency now uses a canonical SHA-256 fingerprint over HTTP method, normalized path, query parameters and JSON body; property order is normalized while array order remains significant.
+- Reusing the same actor and idempotency key for a different request now returns `409 IDEMPOTENCY_KEY_CONFLICT`.
+- Idempotent replay still requires authentication, CSRF validation and current resource access authorization, but does not reapply Task version or state preconditions.
+- Idempotency races use a transaction guard and database unique constraint as the final authority; failed transactions are rolled back before reading the committed record to replay or return `409 IDEMPOTENCY_KEY_CONFLICT`.
+- Successful keyed no-op responses are recorded and replayed consistently.
+- Heartbeat explicitly bypasses idempotent replay and keeps non-idempotent lease renewal semantics.
+- `hydrateState()` failure now marks the service state unhealthy and blocks subsequent write requests with `503 STATE_RECOVERY_FAILED`.
+- After `hydrateState()` failure, state-dependent read APIs and permission-filtered responses are also blocked; `/readyz` returns `503 STATE_RECOVERY_FAILED` while `/healthz` remains a liveness probe.
+- Legacy idempotency records without `request_hash` now also verify current read access to the resources referenced by the saved response before replay.
+- HTTP-triggered `lease_expired` events now use the triggering HTTP `request_id`; non-HTTP system events use independent `sys_` identifiers.
+- Empty historical event `request_id` values use deterministic `legacy_<event_id>` hydration fallbacks without overwriting stored values or impersonating HTTP requests.
+- Lease claim, renewal, release and expiry recovery now use field-level conditional Repository updates with database checks for version, state, owner, expiry and expected expiry.
+- Task archive, restore, activity, transitions, dependency resolution and Peer Ask version bumps no longer rewrite unrelated Task fields from stale full-row snapshots.
+- Peer Ask answers require `status = 'open'` at the database update and validate one affected row; concurrent answers return `409 ASK_ALREADY_ANSWERED` without Task/event side effects.
+- Deterministic multi-process Repository tests now cover independent SQLite connections, Lease lifecycle races, Peer Ask answers, idempotency unique constraints, `busy_timeout` and cross-connection rollback.
+- HTTP concurrency regression tests cover single-instance claim/release/reclaim behavior, stale Lease operations and duplicate Peer Ask answers.
+- Lease claim/reclaim now atomically increment a non-negative safe-integer `lease_generation`; Heartbeat, Release, expiry recovery, ordinary Task updates, archive and restore never reset it.
+- Heartbeat now uses generation instead of Task version as its primary lease-fence condition, while explicit client `expected_version` remains enforced.
+- Same-generation Heartbeats use database monotonic expiry so late shorter TTL requests cannot shorten an already renewed Lease.
+- Claim, `/leases/mine` and Heartbeat responses expose `lease.lease_generation`; Heartbeat and Release accept optional `expected_lease_generation`; general Task responses keep the field hidden.
+- Worker Runner stores the immutable generation from claim or adoption, sends it on Heartbeat/Release, verifies idempotent Claim replay against current `/leases/mine`, and stops the Executor, heartbeat, failure writeback and release attempts after `LEASE_NOT_HELD` or `LEASE_EXPIRED`.
+- Worker CLI adds optional `--lease-generation` flags for Heartbeat and Release while keeping existing invocations compatible.
+- Added an independent hydration benchmark command (`npm run benchmark:hydrate`) with deterministic temporary databases, active-GC memory observation, repeated hydration and service startup measurements.
+- Exported the production `buildStateFromDatabase()` path for benchmarking while keeping normal server startup behavior unchanged unless `MINIMAP_PROFILE_HYDRATE=1` is set.
+- Recorded hydration baseline results for 100x10, 1,000x10, 5,000x10 and 1,000x100 Task/Event scales in `docs/hydrate-benchmark-report.md` and `docs/hydrate-benchmark-results.json`.
+- SQLite migration 8 validates historical `lease_generation` values before committing, and adds INSERT/UPDATE triggers that require `typeof(NEW.lease_generation) = 'integer'` without rebuilding `tasks`.
+- Restore drill now verifies foreign-key integrity, Migration 8 triggers, Lease generation summaries and row-level SHA-256 digests for all six business tables.
+- Added `npm run verify:persistence` for an isolated Schema v8 backup, restore and recovery drill.
+
+### Added
+
+- SQLite migration 6 adds nullable `request_hash` and `request_id` columns to `idempotency_keys`.
+- SQLite migration 7 adds `tasks.lease_generation`, initializes unleased history to 0 and retained active/expired-unrecovered history to 1 without changing legacy Lease state.
+- Request fingerprint, permission-aware replay, migration 6, legacy idempotency compatibility and UnitOfWork rollback responsibility test coverage.
+- Full `request_id` trace coverage across Task create/activity/transition, Lease claim/release/expire, `GET /leases/mine`, Peer Ask create/answer, idempotent replay and historical restart stability.
+- Independent-process concurrency coverage and Repository field-level update coverage.
+- Lease generation lifecycle, migration 7 compatibility, monotonic Heartbeat, idempotent Claim replay, Worker lease-loss and old/new client compatibility coverage.
+- Hydration timing, stage breakdown, heap/RSS observation, startup separation and SQLite constraint behavior baseline.
+- Migration 8 valid/invalid history, direct SQL INSERT/UPDATE type guard, v8 backup/restore and final architecture audit evidence.
+
+### Known compatibility limits
+
+- Clients that omit `expected_lease_generation` remain accepted but do not receive complete same-owner cross-generation Lease protection.
+- Lease generation covers Lease control operations only. Agent-originated activity, transition and peer-ask business writes remain protected by project permission and Task version until future Agent Run execution identity is designed.
+- The service remains single-instance; multiple server processes sharing one SQLite database are still unsupported.
+- SQLite `INTEGER` affinity may coerce integer-looking text to an integer before Migration 8 trigger validation; HTTP API input validation remains strict and rejects string values before SQL.
+- Historical idempotency records without `request_hash` cannot validate original request content.
+- The exact process-exit window after COMMIT but before HTTP response delivery remains outside reliable automated coverage.
+- Hydration benchmark results are environment-dependent and do not constitute universal absolute performance guarantees.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

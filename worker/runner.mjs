@@ -4,6 +4,25 @@ import path from 'node:path';
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+function validLeaseGeneration(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function leaseLostError(message, code = 'LEASE_NOT_HELD') {
+  return Object.assign(new Error(message), { code });
+}
+
+async function verifyCurrentLease(client, ticket, generation) {
+  const mine = await client.getJson('/api/v1/leases/mine');
+  const current = mine.items.find((item) => item.task?.ticket === ticket);
+  return Boolean(
+    current
+    && current.lease
+    && current.lease.owner === client.actor
+    && current.lease.lease_generation === generation
+  );
+}
+
 function failureDetails(stderr, stdout, fallback) {
   const text = `${stderr}\n${stdout}`.trim() || fallback;
   return text.slice(-4000);
@@ -45,12 +64,13 @@ async function latestTask(client, ticket) {
   }
 }
 
-async function releaseIfHeld(client, task, note) {
+async function releaseIfHeld(client, task, leaseGeneration, note) {
   if (!task || task.state !== 'in_progress' || !task.lease_owner) return null;
+  const payload = { expected_version: task.version, note };
+  if (validLeaseGeneration(leaseGeneration)) payload.expected_lease_generation = leaseGeneration;
   try {
     return await client.postJson(`/api/v1/tasks/${encodeURIComponent(task.ticket)}/lease/release`, {
-      expected_version: task.version,
-      note
+      ...payload
     });
   } catch (error) {
     if (['VERSION_CONFLICT', 'LEASE_NOT_HELD', 'LEASE_EXPIRED'].includes(error.code)) return null;
@@ -58,7 +78,7 @@ async function releaseIfHeld(client, task, note) {
   }
 }
 
-async function recordFailure(client, task, ticker, reason, details, emit) {
+async function recordFailure(client, task, ticker, reason, details, emit, leaseGeneration) {
   if (!task || task.state !== 'in_progress') return;
   const note = `Worker execution failed: ${reason}`;
   let current = task;
@@ -80,13 +100,16 @@ async function recordFailure(client, task, ticker, reason, details, emit) {
     emit('failed', { ticket: current.ticket, reason, state: waiting.task.state, version: waiting.task.version });
   } catch (error) {
     emit('failure_writeback_error', { ticket: task.ticket, code: error.code || 'WORKER_ERROR', message: error.message });
-    await releaseIfHeld(client, await latestTask(client, task.ticket), `Failure writeback failed: ${reason}`);
+    await releaseIfHeld(client, await latestTask(client, task.ticket), leaseGeneration, `Failure writeback failed: ${reason}`);
   }
 }
 
 async function executeTask(client, claim, options, emit) {
   let currentTask = claim.task;
   let lease = claim.lease;
+  const leaseGeneration = validLeaseGeneration(claim.leaseGeneration)
+    ? claim.leaseGeneration
+    : validLeaseGeneration(lease?.lease_generation) ? lease.lease_generation : null;
   const prompt = buildPrompt(currentTask, claim.context, options.workspace);
   const logDir = path.resolve(options.logDir || path.join(process.cwd(), 'var', 'worker'));
   await mkdir(logDir, { recursive: true });
@@ -96,6 +119,7 @@ async function executeTask(client, claim, options, emit) {
   const stderrChunks = [];
   let heartbeatError = null;
   let heartbeatInFlight = false;
+  let leaseLost = false;
   let child;
 
   const childEnv = {
@@ -121,18 +145,26 @@ async function executeTask(client, claim, options, emit) {
   child.stdin.end(prompt);
 
   const heartbeatTimer = setInterval(async () => {
-    if (heartbeatInFlight || options.control.stopping || heartbeatError || child.exitCode !== null) return;
+    if (heartbeatInFlight || options.control.stopping || heartbeatError || leaseLost || child.exitCode !== null) return;
     heartbeatInFlight = true;
     try {
-      const heartbeat = await client.postJson(`/api/v1/tasks/${encodeURIComponent(currentTask.ticket)}/lease/heartbeat`, {
-        ttl_seconds: options.ttlSeconds
-      });
+      const heartbeatPayload = { ttl_seconds: options.ttlSeconds };
+      if (leaseGeneration !== null) heartbeatPayload.expected_lease_generation = leaseGeneration;
+      const heartbeat = await client.postJson(`/api/v1/tasks/${encodeURIComponent(currentTask.ticket)}/lease/heartbeat`, heartbeatPayload);
+      if (leaseGeneration !== null && heartbeat.lease?.lease_generation !== leaseGeneration) {
+        throw leaseLostError('Heartbeat 返回的 lease_generation 与当前执行不一致');
+      }
       currentTask = heartbeat.task;
       lease = heartbeat.lease;
-      emit('heartbeat', { ticket: currentTask.ticket, version: currentTask.version, expires_at: lease.expires_at });
+      emit('heartbeat', { ticket: currentTask.ticket, version: currentTask.version, expires_at: lease.expires_at, lease_generation: leaseGeneration });
     } catch (error) {
       heartbeatError = error;
       emit('heartbeat_error', { ticket: currentTask.ticket, code: error.code || 'WORKER_ERROR', message: error.message });
+      if (error.code === 'LEASE_NOT_HELD' || error.code === 'LEASE_EXPIRED') {
+        leaseLost = true;
+        clearInterval(heartbeatTimer);
+        await terminateProcessTree(child);
+      }
     } finally {
       heartbeatInFlight = false;
     }
@@ -158,26 +190,24 @@ async function executeTask(client, claim, options, emit) {
   await writeFile(logPath, `# ticket ${currentTask.ticket}\n# executor ${options.executor}\n# exit ${JSON.stringify(exit)}\n\n## stdout\n${stdout}\n\n## stderr\n${stderr}`, 'utf8');
 
   const finalTask = await latestTask(client, currentTask.ticket);
+  if (leaseLost) {
+    emit('lease_lost', { ticket: currentTask.ticket, code: heartbeatError.code });
+    return { ok: false, task: finalTask, logPath, leaseLost: true };
+  }
   if (finalTask && ['done', 'waiting', 'parked'].includes(finalTask.state)) {
     emit('completed', { ticket: finalTask.ticket, state: finalTask.state, version: finalTask.version, log_path: logPath });
     return { ok: true, task: finalTask, logPath };
   }
 
   if (options.control.stopping) {
-    await releaseIfHeld(client, finalTask, 'Worker interrupted; lease released');
+    await releaseIfHeld(client, finalTask, leaseGeneration, 'Worker interrupted; lease released');
     emit('stopped', { ticket: currentTask.ticket, log_path: logPath });
     return { ok: false, stopped: true, task: finalTask, logPath };
   }
 
   let reason = timedOut ? `timeout after ${options.taskTimeoutSeconds}s` : `executor exited ${exit.code ?? exit.signal}`;
   if (heartbeatError) reason = `heartbeat failed: ${heartbeatError.message}`;
-  if (heartbeatError) {
-    if (heartbeatError.code === 'LEASE_NOT_HELD' || heartbeatError.code === 'LEASE_EXPIRED') {
-      emit('lease_lost', { ticket: currentTask.ticket, code: heartbeatError.code });
-      return { ok: false, task: finalTask, logPath };
-    }
-  }
-  await recordFailure(client, finalTask, currentTask.ticket, reason, failureDetails(stderr, stdout, exit.error?.message || 'no executor output'), emit);
+  await recordFailure(client, finalTask, currentTask.ticket, reason, failureDetails(stderr, stdout, exit.error?.message || 'no executor output'), emit, leaseGeneration);
   return { ok: false, task: await latestTask(client, currentTask.ticket), logPath, reason };
 }
 
@@ -185,29 +215,63 @@ async function acquire(client, options) {
   const mine = await client.getJson('/api/v1/leases/mine');
   const existing = mine.items.find((item) => item.task.project_prefix === options.project) || mine.items[0];
   if (existing) {
+    const rawGeneration = existing.lease?.lease_generation;
+    if (rawGeneration !== undefined && !validLeaseGeneration(rawGeneration)) {
+      throw leaseLostError('当前 Lease 包含非法 lease_generation');
+    }
     const context = (await client.getJson(`/api/v1/tasks/${encodeURIComponent(existing.task.ticket)}/context-pack`, {
       version: 2,
       activity_limit: 10,
       request_limit: 20,
       dependency_depth: 1
     })).context;
-    return { task: existing.task, lease: existing.lease, context, adopted: true };
+    return {
+      task: existing.task,
+      lease: existing.lease,
+      context,
+      adopted: true,
+      leaseGeneration: rawGeneration ?? null,
+      replayed: false
+    };
   }
-  const claim = await client.postJson('/api/v1/leases/claim', {
+  const claimPayload = {
     project: options.project || undefined,
     ticket: options.ticket || undefined,
     workspace: options.workspace,
     branch: options.branch,
     ttl_seconds: options.ttlSeconds
-  });
+  };
+  let claim;
+  let replayed = false;
+  if (typeof client.postJsonWithMeta === 'function') {
+    const result = await client.postJsonWithMeta('/api/v1/leases/claim', claimPayload);
+    claim = result.data;
+    replayed = String(result.headers?.get?.('x-idempotent-replay') || '').toLowerCase() === 'true';
+  } else {
+    claim = await client.postJson('/api/v1/leases/claim', claimPayload);
+  }
   if (!claim.task) return null;
+  if (!claim.lease) throw leaseLostError('Claim 响应缺少有效 Lease');
+  const rawGeneration = claim.lease.lease_generation;
+  if (rawGeneration !== undefined && !validLeaseGeneration(rawGeneration)) {
+    throw leaseLostError('Claim 返回了非法 lease_generation');
+  }
+  const leaseGeneration = rawGeneration ?? null;
+  if (replayed) {
+    if (leaseGeneration === null) {
+      throw leaseLostError('历史幂等 Claim 响应缺少 lease_generation，拒绝启动执行器');
+    }
+    if (!(await verifyCurrentLease(client, claim.task.ticket, leaseGeneration))) {
+      throw leaseLostError('幂等 Claim 对应的 Lease 当前已不再有效');
+    }
+  }
   const context = (await client.getJson(`/api/v1/tasks/${encodeURIComponent(claim.task.ticket)}/context-pack`, {
     version: 2,
     activity_limit: 10,
     request_limit: 20,
     dependency_depth: 1
   })).context;
-  return { ...claim, context, adopted: false };
+  return { ...claim, context, adopted: false, leaseGeneration, replayed };
 }
 
 export async function runWorker(client, options, emit = (action, data) => console.log(JSON.stringify({ action, ...data }))) {
@@ -228,11 +292,14 @@ export async function runWorker(client, options, emit = (action, data) => consol
         await sleep(options.pollSeconds * 1000);
         continue;
       }
-      emit('claimed', { ticket: claim.task.ticket, version: claim.task.version, adopted: claim.adopted, lease_expires_at: claim.lease.expires_at });
+      if (claim.leaseGeneration === null) {
+        emit('lease_generation_unavailable', { ticket: claim.task.ticket, adopted: claim.adopted });
+      }
+      emit('claimed', { ticket: claim.task.ticket, version: claim.task.version, adopted: claim.adopted, lease_expires_at: claim.lease.expires_at, lease_generation: claim.leaseGeneration });
       const result = await executeTask(client, claim, { ...options, control }, emit);
       processed += 1;
       if (options.once) return { processed, result };
-      if (!result.ok && result.task?.state === 'in_progress') await releaseIfHeld(client, result.task, 'Worker stopping after failure');
+      if (!result.ok && !result.leaseLost && result.task?.state === 'in_progress') await releaseIfHeld(client, result.task, claim.leaseGeneration, 'Worker stopping after failure');
       if (!control.stopping) await sleep(options.pollSeconds * 1000);
     }
     return { processed, stopped: control.stopping };

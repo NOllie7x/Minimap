@@ -10,8 +10,8 @@ function usage() {
 
   node worker/index.mjs status
   node worker/index.mjs claim [--project PREFIX] [--ticket PREFIX-1] [--workspace PATH] [--branch NAME] [--ttl SECONDS]
-  node worker/index.mjs heartbeat TICKET EXPECTED_VERSION [--ttl SECONDS]
-  node worker/index.mjs release TICKET EXPECTED_VERSION [--note TEXT]
+  node worker/index.mjs heartbeat TICKET EXPECTED_VERSION [--lease-generation N] [--ttl SECONDS]
+  node worker/index.mjs release TICKET EXPECTED_VERSION [--lease-generation N] [--note TEXT]
   node worker/index.mjs run --workspace PATH --executor COMMAND [options]
 
 Environment:
@@ -114,19 +114,29 @@ try {
     const ticket = positional[0];
     const expectedVersion = integerOption(positional[1], 'EXPECTED_VERSION', undefined, 1, Number.MAX_SAFE_INTEGER);
     if (!ticket) throw new Error('heartbeat 需要 TICKET');
-    const result = await client.postJson(`/api/v1/tasks/${encodeURIComponent(ticket.toUpperCase())}/lease/heartbeat`, {
+    const expectedLeaseGeneration = options.lease_generation === undefined
+      ? undefined
+      : integerOption(options.lease_generation, '--lease-generation', 0, 0, Number.MAX_SAFE_INTEGER);
+    const payload = {
       expected_version: expectedVersion,
       ttl_seconds: integerOption(options.ttl, '--ttl', 120, 1, 86400)
-    });
+    };
+    if (expectedLeaseGeneration !== undefined) payload.expected_lease_generation = expectedLeaseGeneration;
+    const result = await client.postJson(`/api/v1/tasks/${encodeURIComponent(ticket.toUpperCase())}/lease/heartbeat`, payload);
     print({ action: 'heartbeat', ...result });
   } else if (command === 'release') {
     const ticket = positional[0];
     const expectedVersion = integerOption(positional[1], 'EXPECTED_VERSION', undefined, 1, Number.MAX_SAFE_INTEGER);
     if (!ticket) throw new Error('release 需要 TICKET');
-    const result = await client.postJson(`/api/v1/tasks/${encodeURIComponent(ticket.toUpperCase())}/lease/release`, {
+    const expectedLeaseGeneration = options.lease_generation === undefined
+      ? undefined
+      : integerOption(options.lease_generation, '--lease-generation', 0, 0, Number.MAX_SAFE_INTEGER);
+    const payload = {
       expected_version: expectedVersion,
       note: options.note ? String(options.note) : 'Worker 主动释放租约'
-    });
+    };
+    if (expectedLeaseGeneration !== undefined) payload.expected_lease_generation = expectedLeaseGeneration;
+    const result = await client.postJson(`/api/v1/tasks/${encodeURIComponent(ticket.toUpperCase())}/lease/release`, payload);
     print({ action: 'release', ...result });
   } else if (command === 'run') {
     const workspace = workspacePath(options.workspace);

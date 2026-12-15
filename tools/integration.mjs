@@ -34,9 +34,11 @@ const assertV2Shape = (payload) => {
 try {
   await waitForServer();
   const project = await request('/projects', { method: 'POST', body: JSON.stringify({ prefix: 'OPS', title: 'Operations', visibility: 'private' }), headers: { 'content-type': 'application/json', 'x-minimap-actor': 'integration' } });
-  const created = await request('/tasks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-minimap-actor': 'integration', 'idempotency-key': 'create-1' }, body: JSON.stringify({ project: 'OPS', title: 'Dependency task', step: 'collect evidence', priority: 'high' }) });
-  const replay = await request('/tasks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-minimap-actor': 'integration', 'idempotency-key': 'create-1' }, body: JSON.stringify({ project: 'OPS', title: 'must not duplicate', step: 'no-op' }) });
+  const createBody = { project: 'OPS', title: 'Dependency task', step: 'collect evidence', priority: 'high' };
+  const created = await request('/tasks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-minimap-actor': 'integration', 'idempotency-key': 'create-1' }, body: JSON.stringify(createBody) });
+  const replay = await request('/tasks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-minimap-actor': 'integration', 'idempotency-key': 'create-1' }, body: JSON.stringify({ priority: 'high', step: 'collect evidence', title: 'Dependency task', project: 'OPS' }) });
   if (replay.task.ticket !== created.task.ticket) throw new Error('idempotency replay mismatch');
+  await expectError('/tasks', 'IDEMPOTENCY_KEY_CONFLICT', { method: 'POST', headers: { 'content-type': 'application/json', 'x-minimap-actor': 'integration', 'idempotency-key': 'create-1' }, body: JSON.stringify({ ...createBody, title: 'must not reuse key' }) });
   await request(`/tasks/${created.task.ticket}/transitions`, { method: 'POST', body: JSON.stringify({ transition: 'start', note: 'started' }) });
   const dependent = await request('/tasks', { method: 'POST', body: JSON.stringify({ project: 'OPS', title: 'Dependent task', step: 'wait for dependency' }) });
   await request(`/tasks/${dependent.task.ticket}/transitions`, { method: 'POST', body: JSON.stringify({ transition: 'start', note: 'started' }) });

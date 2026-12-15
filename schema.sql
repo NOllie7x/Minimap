@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   lease_owner TEXT,
   lease_expires_at TEXT,
   lease_heartbeat_at TEXT,
+  lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (lease_generation >= 0 AND lease_generation <= 9007199254740991),
   workspace TEXT,
   branch TEXT,
   archived_at TEXT,
@@ -78,6 +79,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   status INTEGER NOT NULL,
   body_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
+  request_hash TEXT,
+  request_id TEXT,
   PRIMARY KEY(key, actor)
 );
 
@@ -85,3 +88,17 @@ CREATE INDEX IF NOT EXISTS idx_task_events_task_at ON task_events(task_id, at DE
 CREATE INDEX IF NOT EXISTS idx_tasks_project_state ON tasks(project_prefix, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_lease_expiry ON tasks(state, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_peer_asks_recipient_status ON peer_asks(recipient_id, status);
+
+CREATE TRIGGER IF NOT EXISTS tasks_lease_generation_integer_insert
+BEFORE INSERT ON tasks
+WHEN typeof(NEW.lease_generation) <> 'integer'
+BEGIN
+  SELECT RAISE(ABORT, 'lease_generation must be an integer');
+END;
+
+CREATE TRIGGER IF NOT EXISTS tasks_lease_generation_integer_update
+BEFORE UPDATE OF lease_generation ON tasks
+WHEN typeof(NEW.lease_generation) <> 'integer'
+BEGIN
+  SELECT RAISE(ABORT, 'lease_generation must be an integer');
+END;

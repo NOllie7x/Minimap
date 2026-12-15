@@ -55,7 +55,7 @@ export function createClient(options = {}) {
     baseUrl,
     actor,
     authMode,
-    async requestJson(method, pathName, options = {}) {
+    async requestJsonWithMeta(method, pathName, options = {}) {
       const url = new URL(`${baseUrl}${pathName}`);
       for (const [key, value] of Object.entries(options.query || {})) {
         if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
@@ -86,7 +86,7 @@ export function createClient(options = {}) {
           });
         }
         if (!response.ok) throw mapHttpError(pathName, response.status, payload);
-        return payload;
+        return { data: payload, status: response.status, headers: response.headers };
       } catch (error) {
         if (error instanceof MinimapMcpError) throw error;
         throw unavailableError(error);
@@ -94,11 +94,17 @@ export function createClient(options = {}) {
         clearTimeout(timer);
       }
     },
+    async requestJson(method, pathName, options = {}) {
+      return (await this.requestJsonWithMeta(method, pathName, options)).data;
+    },
     getJson(pathName, query = {}) {
       return this.requestJson('GET', pathName, { query });
     },
     postJson(pathName, bodyValue, options = {}) {
       return this.requestJson('POST', pathName, { ...options, body: bodyValue });
+    },
+    postJsonWithMeta(pathName, bodyValue, options = {}) {
+      return this.requestJsonWithMeta('POST', pathName, { ...options, body: bodyValue });
     }
   };
 }

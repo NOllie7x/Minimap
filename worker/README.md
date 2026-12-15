@@ -27,13 +27,13 @@ node worker/index.mjs claim --ticket MCPLIVE-2 --workspace C:\work\repo --ttl 30
 延长租约：
 
 ```powershell
-node worker/index.mjs heartbeat MCPLIVE-2 <expected-version> --ttl 300
+node worker/index.mjs heartbeat MCPLIVE-2 <expected-version> --lease-generation 1 --ttl 300
 ```
 
 主动释放并让任务回到 `ready`：
 
 ```powershell
-node worker/index.mjs release MCPLIVE-2 <expected-version>
+node worker/index.mjs release MCPLIVE-2 <expected-version> --lease-generation 1
 ```
 
 ## 自动执行
@@ -86,13 +86,23 @@ MINIMAP_WORKER_TASK_VERSION
 ## 恢复规则
 
 - 领取操作原子地把任务从 `ready` 转为 `in_progress`，并记录租约持有人、工作目录、分支、心跳和到期时间。
+- 每次成功 Claim/Reclaim 原子递增 `lease_generation`；Heartbeat、Release、Expire 和普通 Task 版本变化不会改变该值。
+- Claim 与 `status`/`/leases/mine` 返回 `lease.lease_generation`。`--lease-generation` 是可选 CLI 参数，不传时保持旧调用兼容。
 - 同一任务已有有效租约时，其他 worker 无法再次领取。
 - 同一 worker 重试指定任务领取时，会拿回自己仍然有效的租约。
 - worker 重启后先执行 `status`，可以恢复自己尚未过期的任务。
 - 租约过期后，下一次领取会先把任务恢复为 `ready`，增加任务版本，并写入 `lease_expired` 活动。
+- 迟到 Heartbeat 只能保持或延长数据库当前到期时间，不能缩短已续期租约。
+- `run` 会保存领取或接管时获得的不可变 generation；后续 Heartbeat 和 Release 始终回传该值，不从最新 Task、Heartbeat 响应或新租约中替换。
+- Heartbeat 收到 `LEASE_NOT_HELD` 或 `LEASE_EXPIRED` 后，会立即终止 Executor、停止心跳、跳过失败 checkpoint/wait 回写，也不会尝试释放新一代 Lease。
+- 幂等 Claim 重放只有在 `/leases/mine` 证明同一 owner 和 generation 的 Lease 当前仍有效时才会启动 Executor；历史响应缺少 generation 时拒绝启动，不会自动绑定当前 generation。
 - `done`、`wait`、`park`、`transfer` 等结束进行中状态的操作会清理租约。
 - 持续运行时，执行器退出但任务仍为 `in_progress` 会被视为失败，而不是留给下一个 worker 盲目重试。
 - `SIGINT`/`SIGTERM` 会终止执行器并释放仍由当前 worker 持有的租约。
+
+租约 generation 只保护 Lease 控制面。Executor 通过 MCP/HTTP 执行的 activity、transition、peer-ask 等普通 Task 写入仍使用项目权限与 Task version 校验；完整执行身份保护留给后续 Agent Run 架构。
+
+不携带 `expected_lease_generation` 的旧客户端仍可使用，但无法获得完整的同 owner 跨代际保护。Minimap 服务端继续维持单实例部署，不支持多个服务端进程共享同一 SQLite 数据库。
 
 ## 身份
 

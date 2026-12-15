@@ -67,12 +67,12 @@ Worker CLI 负责任务领取，不直接执行代码：
 ```powershell
 node worker/index.mjs status
 node worker/index.mjs claim --project MCPLIVE --workspace C:\work\repo --ttl 300
-node worker/index.mjs heartbeat MCPLIVE-2 <expected-version> --ttl 300
-node worker/index.mjs release MCPLIVE-2 <expected-version>
+node worker/index.mjs heartbeat MCPLIVE-2 <expected-version> --lease-generation 1 --ttl 300
+node worker/index.mjs release MCPLIVE-2 <expected-version> --lease-generation 1
 node worker/index.mjs run --project MCPLIVE --workspace C:\work\repo --executor <codex.exe> --once
 ```
 
-租约包含主体、工作目录、分支、心跳和到期时间。有效租约阻止其他 worker 重复领取；过期租约在下次领取时恢复为 `ready`。详细说明见 [worker/README.md](worker/README.md)。
+租约包含主体、工作目录、分支、心跳、到期时间和单调递增的 `lease_generation`。Claim 与 `/leases/mine` 在 `lease.lease_generation` 返回代际；Heartbeat 和 Release 可携带可选的 `expected_lease_generation`。`--lease-generation` 是可选 CLI 参数，旧调用仍兼容。有效租约阻止其他 worker 重复领取；过期租约在下次领取时恢复为 `ready`。详细说明见 [worker/README.md](worker/README.md)。
 
 ## 共享部署
 
@@ -112,15 +112,21 @@ API 前缀为 `/api/v1`。常用路由：
 | POST | `/api/v1/tasks/{ticket}/activity` | 追加检查点或更新 |
 | POST | `/api/v1/tasks/{ticket}/transitions` | 执行状态流转 |
 | POST | `/api/v1/tasks/{ticket}/peer-asks` | 发起协作请求 |
-| POST | `/api/v1/leases/claim` | 原子领取可写项目中的就绪任务 |
-| GET | `/api/v1/leases/mine` | 读取当前主体持有的有效租约 |
-| POST | `/api/v1/tasks/{ticket}/lease/heartbeat` | 延长任务租约 |
-| POST | `/api/v1/tasks/{ticket}/lease/release` | 释放租约并恢复任务为就绪 |
+| POST | `/api/v1/leases/claim` | 原子领取可写项目中的就绪任务，响应中的 `lease.lease_generation` 标识租约代际 |
+| GET | `/api/v1/leases/mine` | 读取当前主体持有的有效租约及其 `lease_generation` |
+| POST | `/api/v1/tasks/{ticket}/lease/heartbeat` | 按可选 `expected_lease_generation` 单调延长任务租约 |
+| POST | `/api/v1/tasks/{ticket}/lease/release` | 按可选 `expected_lease_generation` 释放租约并恢复任务为就绪 |
 | GET | `/api/v1/notifications/inbox` | 读取当前主体的待回复请求 |
 | GET | `/api/v1/reports` | 获取任务状态汇总 |
 
 本地开发版用 `x-minimap-actor` 请求头区分主体，`local-dev` 是开发管理员。该身份机制不提供登录或可信身份校验；不要直接暴露到公网或共享网络。正式多人部署前必须接入 OIDC/可信网关身份、CSRF 与速率限制，并完成权限和部署审查。
 
+Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项目权限、owner、state 或过期检查。普通 Task 响应不暴露该内部字段。未携带 `expected_lease_generation` 的旧客户端仍可使用，但无法获得完整的新旧租约代际隔离；内置 Worker Runner 在新服务端上始终保存并回传领取或接管时的 generation。
+
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 API、MCP、安全、OIDC 和 Worker 测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC 和 Worker 测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+
+`npm run benchmark:hydrate` 使用独立临时数据库运行 `hydrateState()` 性能基线，不纳入默认 `npm test`；报告见 `docs/hydrate-benchmark-report.md`。
+
+`npm run verify:persistence` 在独立 Schema v8 临时数据库上执行备份、恢复和摘要校验。持久化重构最终验收报告见 `docs/persistence-refactor-final-report.md`，当前等待用户确认正式关闭。
