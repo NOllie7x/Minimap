@@ -1,6 +1,6 @@
 # ADR-0002：现有数据模型的增量持久化重构
 
-> 状态：已接受；阶段一至阶段六实施与验收材料完成，待用户确认正式关闭
+> 状态：已接受；阶段一至阶段六、独立审计补充验收及项目负责人最终验收全部通过，正式关闭（2026-12-15）
 > 日期：2026-12-14
 > 更新：2026-12-15
 > 关联：`multi-agent-mission-migration.md` D-09；`Minimap-v0.3-MVP-开发清单-完整实施版` 阶段 1/2.3
@@ -36,7 +36,9 @@
 >
 > 阶段五实现说明：新增独立 hydration 基准脚本与原始结果。5,000 Task × 50,000 Event 的重复重建中位约 226.6 ms、完整启动约 342.4 ms；1,000 Task × 100,000 Event 重复重建中位约 578.2 ms、完整启动约 623.5 ms。当前数据量下保留全量重建机制，不实施局部恢复。另确认 Migration 7 的范围 CHECK 不拒绝 SQLite REAL `1.5`，应用层已拒绝；最小修复建议为 Migration 8 增加 integer 类型触发器，本轮未实施。
 >
-> 阶段六实现说明：Migration 8 在事务内检查历史 `lease_generation` 的类型和范围，发现非法值时中止迁移且不改写数据；为 INSERT/UPDATE 创建 integer 类型触发器，不重建 tasks 表、不新增字段。最终架构审计确认无运行时全量重写，原第 4/5/7 步验收条件逐项满足。Schema v8 备份、恢复、摘要校验与完整回归通过。最终报告见 `docs/persistence-refactor-final-report.md`；正式关闭状态等待用户确认。
+> 阶段六实现说明：Migration 8 在事务内检查历史 `lease_generation` 的类型和范围，发现非法值时中止迁移且不改写数据；为 INSERT/UPDATE 创建 integer 类型触发器，不重建 tasks 表、不新增字段。最终架构审计确认无运行时全量重写，原第 4/5/7 步验收条件逐项满足。Schema v8 备份、恢复、摘要校验与完整回归通过。最终报告见 `docs/persistence-refactor-final-report.md`。
+>
+> 最终关闭记录：独立审计基准 Commit 为 `2b77a232c12f963a69bab20c477db4f014b4686a`。原生 GPT 独立审计原始结论为 `CONDITIONAL PASS`，未发现 P0/P1 缺陷，报告正文与原始结论保留于 `docs/minimap-persistence-independent-audit.md`。DeepSeek 已完成两项 P2 的补充验收：修正 hydration 报告中的过期 Migration 8 描述，并在具备本机回环 TCP 权限的环境中完成完整 `npm test`（16/16 套件通过，退出码 0，总耗时 48,812 ms）。补充复测数据保存于 `docs/hydrate-benchmark-followup-results.json`，Schema v8 备份恢复与 `verify:persistence` 通过；详见 `docs/persistence-audit-followup-report.md`。项目负责人已正式批准关闭本轮 Minimap v0.3 持久化增量重构；已知架构限制与未来性能复查条件继续保留。
 
 ## 理由
 

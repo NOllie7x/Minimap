@@ -1,7 +1,7 @@
 # Minimap 持久化重构最终验收报告
 
 > 日期：2026-12-15
-> 状态：阶段六实施与验收材料完成，等待用户最终确认正式关闭持久化重构
+> 状态：正式验收通过并由项目负责人批准关闭（2026-12-15）
 > 范围：现有数据模型增量持久化重构、Task 写路径、幂等、并发安全、Lease 代际和性能基线
 
 ## 1. 结论摘要
@@ -16,6 +16,7 @@
 - `hydrateState()` 失败时安全熔断，读写和就绪检查不会继续使用未经确认的状态。
 - Migration 8 已补齐 `lease_generation` 的数据库整数类型约束。
 - 完整回归、Schema v8 备份与恢复演练均通过。
+- 原生 GPT 独立审计基准 Commit 为 `2b77a232c12f963a69bab20c477db4f014b4686a`，原始结论为 `CONDITIONAL PASS`，未发现 P0/P1 缺陷；DeepSeek 已完成两项 P2 补充验收，项目负责人已正式批准关闭本轮重构。
 
 ## 2. 重构前后架构对比
 
@@ -46,7 +47,16 @@
 | 第 6 步阶段四 | 字段级 Repository 更新、Lease/Peer Ask 并发保护、独立进程 IPC 竞争测试、单实例边界 | 完成并验收 |
 | 第 6 步阶段 4.1 | `lease_generation`、Migration 7、单调 Heartbeat、Worker 不可变 generation、幂等 Claim 安全验证 | 完成并验收 |
 | 第 6 步阶段五 | `hydrateState()` 性能基线、原始数据与未来优化触发条件 | 完成并验收 |
-| 第 6 步阶段六 | Migration 8、最终架构审计、v8 备份恢复演练、文档关闭 | 实施完成，待用户确认正式关闭 |
+| 第 6 步阶段六 | Migration 8、最终架构审计、v8 备份恢复演练、独立审计补充验收、文档关闭 | 完成、验收通过并正式关闭 |
+
+### 最终关闭与独立审计证据
+
+- 独立审计基准 Commit：`2b77a232c12f963a69bab20c477db4f014b4686a`。
+- 原生 GPT 独立审计原始报告：`docs/minimap-persistence-independent-audit.md`；原始正文与 `CONDITIONAL PASS` 结论保持，未发现 P0 或 P1 缺陷，报告未被覆盖或删除。
+- DeepSeek 补充验收报告：`docs/persistence-audit-followup-report.md`。
+- `AUDIT-P2-001` 已关闭：`docs/hydrate-benchmark-report.md` 保留阶段五历史发现，并明确 Migration 8 已通过 INSERT/UPDATE 类型触发器修复数据库整数约束缺口。
+- `AUDIT-P2-002` 已关闭：在具备本机回环 TCP 权限的环境中执行完整 `npm test`，16/16 套件通过，退出码 0，总耗时 48,812 ms。
+- 项目负责人已正式批准关闭本轮 Minimap v0.3 持久化增量重构。
 
 ## 4. 原第 4、5、7 步独立验收
 
@@ -119,7 +129,7 @@ Migration 8 实测：
 
 ### 完整测试
 
-`npm test` 通过，包含：
+在具备本机回环 TCP 权限的环境中执行 `npm test`：16/16 套件通过，退出码 0，总耗时 48,812 ms，无环境警告或异常；保留 `tools/test-all.mjs` 原有 Fail-fast 机制。包含：
 
 - API MCP、Security、OIDC、Worker 集成。
 - 持久化 step 2/3、阶段一至阶段六各专项。
@@ -156,14 +166,19 @@ Migration 8 实测：
 
 - 脚本：`tools/hydrate-benchmark.mjs`
 - 原始数据：`docs/hydrate-benchmark-results.json`
+- 完整复测数据：`docs/hydrate-benchmark-followup-results.json`
 - 报告：`docs/hydrate-benchmark-report.md`
+- 补充验收报告：`docs/persistence-audit-followup-report.md`
 - 5,000 Task × 50,000 Event 重复重建中位约 226.6 ms，完整服务启动约 342.4 ms。
 - 1,000 Task × 100,000 Event 重复重建中位约 578.2 ms，完整服务启动约 623.5 ms。
+- 本次完整复测未覆盖原始结果；100×10、1,000×10、5,000×10 重复重建中位分别为 3.283 ms、43.134 ms、223.538 ms，1,000×100 为 914.731 ms。1,000×100 的同连接重复样本受瞬时环境波动影响，但独立启动阶段仍与原基线接近；本轮不据此进行优化。
+- GPT 独立 warm hydration 复测使用独立内存 SQLite 和简化 workload，不能与完整文件数据库基准直接等同；不同实验条件已在补充验收报告中分别记录。
 
 ### Git 检查
 
 - `git diff --check` 无空白错误，仅有 LF/CRLF 提示。
-- 未执行 Git Commit 或 Git Push。
+- 独立审计基准 Commit 为 `2b77a232c12f963a69bab20c477db4f014b4686a`。
+- 本轮最终验收材料建立为独立本地 Git Commit；未执行 Git Push。
 
 ## 9. 可供 Mission 数据层复用的基础设施
 
@@ -179,7 +194,7 @@ Migration 8 实测：
 
 ## 10. Git 工作区状态与修改文件
 
-持久化重构阶段二至阶段六及文档变更当前均未提交；本轮未执行 Commit/Push。工作区无数据库、备份或真实运行数据文件。
+独立审计基准 Commit `2b77a232c12f963a69bab20c477db4f014b4686a` 已固定持久化业务实现、Migration、Schema、自动化测试及此前验收文档。基准提交中的实现与测试变更包括：
 
 已修改文件：
 
@@ -221,8 +236,20 @@ Migration 8 实测：
 - `tools/persistence-step6-test.mjs`
 - `tools/worker-generation-test.mjs`
 
+独立审计补充验收及最终关闭提交仅包含文档与性能证据，不包含业务源码、测试断言、Migration、Schema、敏感凭证、真实数据库、备份或无关文件：
+
+- 修改：`docs/adr/0002-incremental-persistence.md`
+- 修改：`docs/hydrate-benchmark-report.md`
+- 修改：`docs/persistence-incremental-refactor-plan.md`
+- 修改：`docs/persistence-refactor-final-report.md`
+- 新增：`docs/hydrate-benchmark-followup-results.json`
+- 新增：`docs/minimap-persistence-independent-audit.md`
+- 新增：`docs/persistence-audit-followup-report.md`
+
+原始独立审计报告、原始性能数据、补充性能数据和补充验收报告均完整保留。
+
 ## 11. 关闭状态
 
-持久化重构的技术实施、测试、迁移、备份恢复和验收材料已完成。
+持久化重构的技术实施、测试、迁移、备份恢复、独立审计补充验收和验收材料均已完成。
 
-当前等待用户最终确认后，再将持久化重构标记为正式关闭。
+项目负责人已正式验收通过并批准关闭 Minimap v0.3 本轮持久化增量重构。原始 GPT 独立审计报告的 `CONDITIONAL PASS` 结论保持原样；正式关闭决定由项目负责人作出。本文档中列出的已知架构限制与未来性能复查条件继续有效，不因本轮关闭而视为已经解决。

@@ -92,16 +92,24 @@ Heap 随数据规模稳定增长；RSS 受 SQLite/page cache、V8 分配和操�
 
 届时优先评估读模型增量维护、按需加载 Event 或局部恢复；是否采用需另立 ADR。
 
-## 7. lease_generation CHECK 约束检查
+## 7. lease_generation 整数约束：阶段五发现与阶段六修复
 
-实测结果：
+阶段五实验时发现的缺口保留如下，作为历史基准记录：
 
-| 输入 | 数据库是否拒绝 |
+| 阶段五输入 | 当时数据库是否拒绝 |
 | --- | --- |
 | `-1` | 是 |
 | `9007199254740992` | 是 |
 | `1.5` | **否** |
 
-原因：SQLite `INTEGER` 亲和性允许不能无损转成整数的 REAL 值继续以 REAL 存储，现有 CHECK 只约束范围，没有约束 `typeof(lease_generation) = 'integer'`。Repository 与 API 当前已在应用层拒绝非整数，但直接 SQL 仍可写入 `1.5`。
+当时原因：SQLite `INTEGER` 亲和性允许不能无损转成整数的 REAL 值继续以 REAL 存储；Migration 7 的 CHECK 只约束范围，没有约束 `typeof(lease_generation) = 'integer'`。Repository 与 HTTP API 已在应用层拒绝非整数，但直接 SQL 当时仍可写入 `1.5`。
 
-建议的最小修复需要单独批准：新增 Migration 8，为 `tasks` 增加 INSERT/UPDATE 触发器，拒绝 `typeof(NEW.lease_generation) <> 'integer'`，同时保留现有范围检查。该方案不需要重建 tasks 表；未在本轮实施，以免扩大阶段五范围。
+阶段六已通过 Migration 8 修复该问题：
+
+- Migration 8 在事务内先检查所有历史 `lease_generation` 的类型和非负安全整数范围；发现非法值会中止迁移并报告，不取整、不重置、不删除。
+- 为 `tasks` 增加 INSERT/UPDATE 触发器，要求 `typeof(NEW.lease_generation) = 'integer'`，同时保留 Migration 7 的范围 CHECK。
+- 不重建 `tasks` 表，不新增业务字段，不改变 API、MCP 或 Worker 契约。
+- 当前 v8 数据库会拒绝直接 SQL 写入 `-1`、`1.5`、超出安全整数上限和 `NULL`；SQLite 对整数形式文本的亲和性转换会得到实际整数存储，HTTP API 则在进入 SQL 前严格拒绝字符串输入。
+- 专项证据见 `tools/migration-v8-test.mjs`、`server/migrations.js` 和 `schema.sql`；独立审计报告 `docs/minimap-persistence-independent-audit.md` 的 `AUDIT-P2-001` 记录了本段过期问题，当前契约以 Migration 8 实施结果为准。
+
+本节的阶段五原始测量数据未修改；修复结果属于阶段六及独立审计后的文档收尾。

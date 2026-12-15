@@ -1,9 +1,9 @@
 # 现有数据模型增量持久化重构：审计与实施计划
 
 > 配套 ADR：`adr/0002-incremental-persistence.md`
-> 状态：阶段六实施与验收材料完成，待用户确认正式关闭持久化重构（2026-12-15）
+> 状态：正式验收通过并关闭（2026-12-15）；独立审计基准 Commit：`2b77a232c12f963a69bab20c477db4f014b4686a`
 > 日期：2026-12-14
-> 当前动作：最终验收报告已提交，暂停等待用户确认正式关闭
+> 当前动作：项目负责人已正式批准关闭本轮持久化重构；停止本轮开发操作
 
 ## 补充约束（用户已确认）
 
@@ -184,14 +184,14 @@ COMMIT
 
 ## 10. 验收清单
 
-- [ ] 完整 `npm test` 通过。
-- [ ] 数据库完整性检查通过（`PRAGMA integrity_check`）。
-- [ ] 外键约束生效：删除有任务的项目被拒绝。
-- [ ] 软删除行为不变：归档不丢失数据。
-- [ ] 事务回滚：人为制造写入失败后，数据库与内存状态一致。
-- [ ] 服务重启后数据一致：重启前后项目、任务、事件、成员、Ask、幂等键无变化。
-- [ ] 幂等键与业务写入原子：同一请求崩溃窗口内不会出现「业务已提交、幂等未提交」。
-- [ ] 备份与恢复演练通过。
+- [x] 完整 `npm test` 通过。
+- [x] 数据库完整性检查通过（`PRAGMA integrity_check`）。
+- [x] 外键约束生效：删除有任务的项目被拒绝。
+- [x] 软删除行为不变：归档不丢失数据。
+- [x] 事务回滚：人为制造写入失败后，数据库与内存状态一致。
+- [x] 服务重启后数据一致：重启前后项目、任务、事件、成员、Ask、幂等键无变化。
+- [x] 幂等键与业务写入原子：同一请求崩溃窗口内不会出现「业务已提交、幂等未提交」。
+- [x] 备份与恢复演练通过。
 
 ## 11. 当前实施进度
 
@@ -249,11 +249,16 @@ COMMIT
 - 最终架构审计确认不存在 `persistLegacy()`、旧 `persist()` 或运行时全表重写；所有业务写入经 Repository 与 UnitOfWork；原第 4、5、7 步验收条件已独立逐项复核。
 - Schema v8 独立数据库备份、恢复和恢复演练通过：完整性、外键、六表行数、全表 SHA-256 摘要、事件 request_id、幂等记录和 Lease generation 全部一致。
 - 最终验收报告：`docs/persistence-refactor-final-report.md`。
+- 独立审计基准 Commit 固定为 `2b77a232c12f963a69bab20c477db4f014b4686a`；原生 GPT 独立审计原始报告 `docs/minimap-persistence-independent-audit.md` 保留原结论 `CONDITIONAL PASS`（P0：0、P1：0、P2：2、P3：0）。
+- DeepSeek 完成两项 P2 的补充验收：`docs/hydrate-benchmark-report.md` 已明确 Migration 8 已修复数据库整数类型约束；在具备本机回环 TCP 权限的环境中执行完整 `npm test`，16/16 套件通过、退出码 0、总耗时 48,812 ms，HTTP、MCP、Security、OIDC 和 Worker 集成均实际通过。
+- 完整 hydration 复测使用独立输出 `docs/hydrate-benchmark-followup-results.json`，未覆盖 `docs/hydrate-benchmark-results.json`；Schema v8 备份恢复与 `npm run verify:persistence` 通过。
+- 补充验收报告：`docs/persistence-audit-followup-report.md`。
+- 项目负责人认可完整回归、性能复测、Schema v8 备份恢复及两项 P2 处理结果，正式批准关闭 Minimap v0.3 本轮持久化增量重构。
 
-阶段六后剩余事项：
+阶段六后剩余事项（均不阻塞本轮正式关闭）：
 
-1. 等待用户确认正式关闭持久化重构。
-2. Mission 数据层阶段再决定悬空表处理、Run/Outbox 和完整 Agent 执行身份隔离。
+1. Mission 数据层阶段再决定悬空表处理、Run/Outbox 和完整 Agent 执行身份隔离。
+2. 继续保留下方单实例部署、旧客户端 generation 兼容、历史无指纹幂等记录、COMMIT 后响应发送前崩溃测试缺口及性能环境依赖等已知限制；性能复查触发条件出现时再评估增量恢复。
 
 ## 12. 多进程并发与部署边界（阶段四）
 
