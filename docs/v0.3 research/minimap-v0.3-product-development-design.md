@@ -6,8 +6,11 @@
 > 文档状态：权威产品方向基线  
 > 日期：2026-12-14  
 > 适用对象：产品、前端、后端、Worker、MCP、测试与后续参与 Minimap 开发的 Agent  
-> 关联约束：[ADR-0001：Mission 模式的四项核心决策](./adr/0001-mission-core-decisions.md)  
-> 技术迁移参考：[多 Agent Mission 技术迁移清单](./multi-agent-mission-migration.md)
+> 关联约束：[ADR-0001：Mission 模式的四项核心决策](../adr/0001-mission-core-decisions.md)
+>
+> 技术迁移参考：[多 Agent Mission 技术迁移清单](../multi-agent-mission-migration.md)
+>
+> 正式前端设计：[2026-12-26 确认的八页基线](../design/v0.3/README.md)
 
 本文档定义 Minimap 新的产品主体、用户角色、核心问题、系统边界和实施方向。此前以普通任务看板或 Mission 为最高层对象的表述，以本文档为准。
 
@@ -349,6 +352,8 @@ Agent = Model + Role + Tools + Workspace + Permissions + Budget + Runtime
 ---
 
 ## 8. 控制台信息架构
+
+以下各节列出需要提供的信息。v0.3 的界面以[逐页布局与交互](../design/v0.3/interactions.md)为准。项目首页使用“今天”，按待核实、待决定、待验收、执行进展与新目标安排首屏。团队放在“我的团队”，目标详情分为讨论、计划、任务板和成果。单次执行从任务详情展开，验收从“成果”进入。无需把所有指标并列在首页。
 
 ### 8.1 项目首页：Project Command Center
 
