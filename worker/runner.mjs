@@ -64,6 +64,17 @@ async function latestTask(client, ticket) {
   }
 }
 
+// A successful transition clears the lease before the executor process exits.
+// Match the transition to this exact acquisition, never just the owner's name.
+function finishedUnderLease(task, actor, generation) {
+  if (!generation || task?.lease_owner || !['done', 'waiting', 'parked'].includes(task?.state)) return false;
+  const changes = task.events?.filter(event => event.from_state !== event.to_state) ?? [];
+  const [finish, claim] = changes;
+  return finish?.actor === actor && finish.from_state === 'in_progress' && finish.to_state === task.state
+    && claim?.action === 'lease_acquired' && claim.actor === actor
+    && claim.context?.lease?.lease_generation === generation;
+}
+
 async function releaseIfHeld(client, task, leaseGeneration, note) {
   if (!task || task.state !== 'in_progress' || !task.lease_owner) return null;
   const payload = { expected_version: task.version, note };
@@ -118,7 +129,7 @@ async function executeTask(client, claim, options, emit) {
   const stdoutChunks = [];
   const stderrChunks = [];
   let heartbeatError = null;
-  let heartbeatInFlight = false;
+  let heartbeatInFlight = null;
   let leaseLost = false;
   let child;
 
@@ -144,9 +155,7 @@ async function executeTask(client, claim, options, emit) {
   options.control.child = child;
   child.stdin.end(prompt);
 
-  const heartbeatTimer = setInterval(async () => {
-    if (heartbeatInFlight || options.control.stopping || heartbeatError || leaseLost || child.exitCode !== null) return;
-    heartbeatInFlight = true;
+  async function heartbeatOnce() {
     try {
       const heartbeatPayload = { ttl_seconds: options.ttlSeconds };
       if (leaseGeneration !== null) heartbeatPayload.expected_lease_generation = leaseGeneration;
@@ -159,15 +168,18 @@ async function executeTask(client, claim, options, emit) {
       emit('heartbeat', { ticket: currentTask.ticket, version: currentTask.version, expires_at: lease.expires_at, lease_generation: leaseGeneration });
     } catch (error) {
       heartbeatError = error;
-      emit('heartbeat_error', { ticket: currentTask.ticket, code: error.code || 'WORKER_ERROR', message: error.message });
       if (error.code === 'LEASE_NOT_HELD' || error.code === 'LEASE_EXPIRED') {
         leaseLost = true;
         clearInterval(heartbeatTimer);
         await terminateProcessTree(child);
+      } else {
+        emit('heartbeat_error', { ticket: currentTask.ticket, code: error.code || 'WORKER_ERROR', message: error.message });
       }
-    } finally {
-      heartbeatInFlight = false;
     }
+  }
+  const heartbeatTimer = setInterval(() => {
+    if (heartbeatInFlight || options.control.stopping || heartbeatError || leaseLost || child.exitCode !== null) return;
+    heartbeatInFlight = heartbeatOnce().finally(() => { heartbeatInFlight = null; });
   }, options.heartbeatSeconds * 1000);
 
   let timedOut = false;
@@ -184,13 +196,15 @@ async function executeTask(client, claim, options, emit) {
   clearTimeout(timeout);
   clearInterval(heartbeatTimer);
   options.control.child = null;
+  await heartbeatInFlight;
 
   const stdout = stdoutChunks.join('');
   const stderr = stderrChunks.join('');
   await writeFile(logPath, `# ticket ${currentTask.ticket}\n# executor ${options.executor}\n# exit ${JSON.stringify(exit)}\n\n## stdout\n${stdout}\n\n## stderr\n${stderr}`, 'utf8');
 
   const finalTask = await latestTask(client, currentTask.ticket);
-  if (leaseLost) {
+  if (leaseLost && !(heartbeatError.code === 'LEASE_NOT_HELD' && finishedUnderLease(finalTask, client.actor, leaseGeneration))) {
+    emit('heartbeat_error', { ticket: currentTask.ticket, code: heartbeatError.code, message: heartbeatError.message });
     emit('lease_lost', { ticket: currentTask.ticket, code: heartbeatError.code });
     return { ok: false, task: finalTask, logPath, leaseLost: true };
   }

@@ -41,3 +41,5 @@ await request(`/tasks/${ticket}/transitions`, {
   note: 'Worker runner integration complete.'
 });
 console.log('fixture executor completed');
+// Keep the process alive until the next heartbeat observes the cleared lease.
+if (process.argv.includes('--hold-after-done')) await new Promise(resolve => setTimeout(resolve, 5000));

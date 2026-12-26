@@ -180,6 +180,17 @@ try {
     return response.data.task;
   }
 
+  const finishedTask = await newTask('Executor reports done before its process exits');
+  const finishedBus = createEventBus();
+  const finishedClient = recordingClient('worker-runner');
+  const finishedRun = await runWorker(finishedClient, workerOptions(finishedTask.ticket, {
+    executorArgs: ['tools/worker-executor-fixture.mjs', '--hold-after-done']
+  }), finishedBus.emit);
+  expect(finishedClient.recorded.post.some(item => item.pathName.endsWith('/lease/heartbeat'))
+    && finishedRun.result?.ok && finishedRun.result.task.state === 'done'
+    && !finishedBus.events.some(event => ['lease_lost','heartbeat_error'].includes(event.action)),
+    'A heartbeat after this generation completed does not turn success into lease loss');
+
   const freshTask = await newTask('Runner fresh claim');
   const freshBus = createEventBus();
   const freshClient = recordingClient('worker-runner');
