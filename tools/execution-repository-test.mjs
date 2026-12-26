@@ -68,7 +68,9 @@ function mainCases(db, repo) {
   assert.throws(() => repo.appendRunEvent({ ...event, payload:{s:'x'.repeat(65536)} }),{code:invalid});
   const missionEvent = repo.appendRunEvent({ ...scope, type:'mission.note', summary:'Note', source:'server' });
   assert.equal(missionEvent.sequence, e.sequence+1);
-  assert.deepEqual(repo.listRunEventsAfterCursor({ ...scope, runId:null }), [missionEvent]);
+  const missionEvents = repo.listRunEventsAfterCursor({ ...scope, runId:null });
+  assert.deepEqual(missionEvents.map(item => item.type), ['human_decision.requested', 'human_decision.resolved', 'mission.note']);
+  assert.deepEqual(missionEvents.at(-1), missionEvent);
   assert.deepEqual(repo.listRunEventsAfterCursor({ ...scope, cursor:e.sequence-1, runId:'r1' }),[e]);
   assert.throws(() => repo.listRunEventsAfterCursor({ ...scope, limit:201 }), {code:invalid});
   assert.throws(() => repo.appendRunEvent({ ...other, id:e.id, type:'mission.note', summary:'Note', source:'server' }),{code:'EVENT_ID_CONFLICT'});

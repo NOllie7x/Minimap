@@ -449,6 +449,8 @@ function workerInvoke(repository, method, args) {
       return repository.createMissionPlan(args);
     case 'updateAgentProfile':
       return repository.updateAgentProfile(args.projectId, args.profileId, args.patch);
+    case 'createHumanDecision':
+      return repository.createHumanDecision(args);
     case 'resolveHumanDecision':
       return repository.resolveHumanDecision(args);
     case 'resolvePlanApprovalDecision':
@@ -2006,6 +2008,7 @@ function runCommitPhaseDeferredForeignKeyFaultTest() {
       END;
     `);
 
+    const beforeEvents = database.prepare('SELECT COUNT(*) AS n FROM run_events').get().n;
     const observed = observeDatabase(database);
     const observedRepository = createRepository({
       database: observed.database,
@@ -2034,6 +2037,9 @@ function runCommitPhaseDeferredForeignKeyFaultTest() {
     const newPlanWriteIndex = events.findIndex(
       (event) => event.phase === 'run:ok' && event.sql.includes("SET status = 'approved'")
     );
+    const eventWriteIndex = events.findIndex(
+      (event) => event.phase === 'run:ok' && /^INSERT INTO run_events/.test(event.sql)
+    );
     const commitStartIndex = events.findIndex(
       (event, index) => index > newPlanWriteIndex && event.phase === 'exec:start' && event.sql === 'COMMIT'
     );
@@ -2045,8 +2051,8 @@ function runCommitPhaseDeferredForeignKeyFaultTest() {
     );
 
     expect(
-      successfulWrites.length === 3 && successfulWrites.every((event) => event.changes === 1),
-      'Decision, old Plan supersede, and new Plan approval UPDATEs all return changes=1'
+      successfulWrites.length === 4 && successfulWrites.every((event) => event.changes === 1),
+      'Decision, old Plan, new Plan and event each affect exactly one row'
     );
     expect(
       beginOkIndex >= 0
@@ -2054,11 +2060,14 @@ function runCommitPhaseDeferredForeignKeyFaultTest() {
         && decisionWriteIndex >= 0
         && decisionWriteIndex < oldPlanWriteIndex
         && oldPlanWriteIndex < newPlanWriteIndex
-        && newPlanWriteIndex < commitStartIndex
+        && newPlanWriteIndex < eventWriteIndex
+        && eventWriteIndex < commitStartIndex
         && commitStartIndex < commitErrorIndex
         && commitErrorIndex < rollbackOkIndex,
-      'Observed SQL order is BEGIN IMMEDIATE, Decision UPDATE, old Plan UPDATE, new Plan UPDATE, COMMIT failure, then ROLLBACK'
+      'Decision and both Plan updates precede event insertion, COMMIT failure and ROLLBACK'
     );
+    expect(database.prepare('SELECT COUNT(*) AS n FROM run_events').get().n === beforeEvents,
+      'COMMIT rollback leaves no approval event');
     expect(
       events.filter((event) => event.phase === 'run:error').length === 0,
       'Deferred foreign-key violation does not fail any UPDATE statement'
@@ -2235,6 +2244,14 @@ async function runConcurrencyTests() {
     workerB = new WorkerClient(databaseFile);
     await Promise.all([workerA.ready, workerB.ready]);
 
+    const question = { projectId: mission.projectId, missionId: mission.id,
+      requestedBy: 'owner', type: 'clarification', title: 'Concurrent retry',
+      question: 'Proceed?', idempotencyKey: 'same-question' };
+    const retries = await Promise.all([workerA, workerB].map(worker =>
+      worker.invoke('createHumanDecision', question)));
+    expect(retries.every(reply => reply.ok) && retries[0].result.id === retries[1].result.id,
+      'Independent connections receive the same Decision on retry');
+
     const charterOutcomes = await Promise.all([
       workerA.invoke('createProjectCharterVersion', {
         id: 'concurrent_charter_worker_a',
@@ -2393,6 +2410,9 @@ async function runConcurrencyTests() {
           .get('concurrent_generic_decision').status === 'approved',
         'Concurrent Decision resolution commits exactly one terminal outcome'
       );
+      expect(inspector.prepare(`SELECT count(*) AS n FROM run_events
+        WHERE type='human_decision.requested' AND json_extract(payload_json,'$.decisionId')=?`)
+        .get(retries[0].result.id).n === 1, 'Concurrent retry writes one Decision event');
       const approvedRows = inspector.prepare(`
         SELECT id FROM mission_plans
         WHERE project_id = ? AND mission_id = ? AND status = 'approved'

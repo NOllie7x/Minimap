@@ -1,3 +1,4 @@
+import { persistenceSnapshot } from './persistence-snapshot.mjs';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -13,60 +14,8 @@ const backupPath = path.join(directory, 'backup.sqlite');
 const restoredPath = path.join(directory, 'restored.db');
 const baseTime = '2026-01-01T00:00:00.000Z';
 const future = new Date(Date.now() + 3_600_000).toISOString();
-const tables = [
-  'projects',
-  'project_charters',
-  'agent_profiles',
-  'missions',
-  'mission_plans',
-  'human_decisions',
-  'agent_runs',
-  'run_events',
-  'artifacts',
-  'run_dispatches',
-  'execution_commands',
-  'tasks',
-  'task_dependencies',
-  'task_events',
-  'memberships',
-  'peer_asks',
-  'idempotency_keys'
-];
-
 function expect(condition, message) {
   if (!condition) throw new Error(message);
-}
-
-function tableCounts(database) {
-  return Object.fromEntries(tables.map((table) => [
-    table,
-    database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count
-  ]));
-}
-
-function tableDigests(database) {
-  return Object.fromEntries([
-    ['projects', 'SELECT * FROM projects ORDER BY id'],
-    ['project_charters', 'SELECT * FROM project_charters ORDER BY id'],
-    ['agent_profiles', 'SELECT * FROM agent_profiles ORDER BY id'],
-    ['missions', 'SELECT * FROM missions ORDER BY id'],
-    ['mission_plans', 'SELECT * FROM mission_plans ORDER BY id'],
-    ['human_decisions', 'SELECT * FROM human_decisions ORDER BY id'],
-    ['agent_runs', 'SELECT * FROM agent_runs ORDER BY id'],
-    ['run_events', 'SELECT * FROM run_events ORDER BY mission_id, sequence'],
-    ['run_dispatches', 'SELECT * FROM run_dispatches ORDER BY run_id'],
-    ['execution_commands', 'SELECT * FROM execution_commands ORDER BY project_id, mission_id, actor, command_key'],
-    ['artifacts', 'SELECT * FROM artifacts ORDER BY id'],
-    ['tasks', 'SELECT * FROM tasks ORDER BY id'],
-    ['task_dependencies', 'SELECT * FROM task_dependencies ORDER BY id'],
-    ['task_events', 'SELECT * FROM task_events ORDER BY id'],
-    ['memberships', 'SELECT * FROM memberships ORDER BY id'],
-    ['peer_asks', 'SELECT * FROM peer_asks ORDER BY id'],
-    ['idempotency_keys', 'SELECT * FROM idempotency_keys ORDER BY actor, key']
-  ].map(([table, sql]) => [
-    table,
-    crypto.createHash('sha256').update(JSON.stringify(database.prepare(sql).all()), 'utf8').digest('hex')
-  ]));
 }
 
 let openSourceDatabase = null;
@@ -155,6 +104,10 @@ try {
       ) VALUES (?, 'prj_final', 'FIN', ?, 'work', ?, '', 'owner', 'normal', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
     `);
     insertTask.run('task_final_0', 1, 'Ready task', 'ready', 'ready', 1, baseTime, baseTime, null, null, null, 0, null, null, null);
+    database.prepare("INSERT INTO task_steps(id,task_id,position,text) VALUES ('s','task_final_0',1,?)")
+      .run('Verify legacy data');
+    database.prepare(`INSERT INTO task_goals(id,task_id,metric,target_value,created_at,updated_at)
+      VALUES ('g','task_final_0','lost rows','0',?,?)`).run(baseTime, baseTime);
     insertTask.run('task_final_lease', 2, 'Leased task', 'leased', 'in_progress', 4, baseTime, baseTime, 'worker-a', future, baseTime, 3, '/workspace/final', 'final', null);
     insertTask.run('task_final_archive', 3, 'Archived task', 'archived', 'done', 2, baseTime, baseTime, null, null, null, 7, null, null, baseTime);
 
@@ -281,7 +234,7 @@ try {
     throw error;
   }
   database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-  const sourceCounts = tableCounts(database);
+  const { counts: sourceCounts, digests: sourceDigests } = persistenceSnapshot(database);
   expect(
     sourceCounts.projects === 1
       && sourceCounts.project_charters === 1
@@ -295,6 +248,9 @@ try {
      && sourceCounts.run_dispatches === 1
      && sourceCounts.execution_commands === 1
       && sourceCounts.tasks === 5
+      && sourceCounts.task_steps === 1
+      && sourceCounts.task_goals === 1
+      && sourceCounts.schema_migrations === 11
       && sourceCounts.task_dependencies === 1
       && sourceCounts.task_events === 4
       && sourceCounts.memberships === 1
@@ -302,7 +258,7 @@ try {
       && sourceCounts.idempotency_keys === 1,
     'source database contains representative legacy, v9 Mission, v10 execution and v11 dispatch data'
   );
-  const sourceDigests = tableDigests(database);
+
   database.close();
   openSourceDatabase = null;
 
@@ -328,11 +284,12 @@ try {
   const drillOutput = runTool('tools/restore-drill.mjs', [], { ...childEnv, MINIMAP_DB_FILE: restoredPath });
   const drill = JSON.parse(drillOutput);
   expect(drill.status === 'ok' && drill.schema_version === 11 && drill.digests_match === true, 'restore drill reports schema v11 and matching digests');
+  expect(JSON.stringify(drill.counts) === JSON.stringify(sourceCounts), 'drill covers all source tables');
 
   const restored = new DatabaseSync(restoredPath, { readOnly: true });
   try {
-    const restoredCounts = tableCounts(restored);
-    const restoredDigests = tableDigests(restored);
+    const { counts: restoredCounts, digests: restoredDigests } = persistenceSnapshot(restored);
+
     const restoredMigrations = restored.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map((row) => row.version);
     const restoredTriggers = restored.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'tasks_lease_generation_integer_%' ORDER BY name").all().map((row) => row.name);
     const restoredV9Triggers = restored.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '*_v9_*' ORDER BY name").all().map((row) => row.name);

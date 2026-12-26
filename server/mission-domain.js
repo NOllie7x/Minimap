@@ -121,6 +121,35 @@ function cloneJsonObject(value, label) {
   return JSON.parse(canonicalJson(value));
 }
 
+// These are JSON-normalized objects. Credential references belong only in
+// credential_ref, never in nested provider options copied into Run history.
+export function validateProfileConfig(capabilities, permissionScope, budget) {
+  const pending = [capabilities, permissionScope, budget];
+  while (pending.length) {
+    for (const [key, value] of Object.entries(pending.pop())) {
+      const name = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (/(apikey|accesskey|accesstoken|refreshtoken|password|authorization|privatekey|clientsecret)$/.test(name)
+          || ['secret', 'token', 'credentials', 'credentialref'].includes(name)) {
+        throw domainError('INVALID_CREDENTIAL_REFERENCE', '配置中禁止嵌套凭据，请使用 credentialRef');
+      }
+      if (value && typeof value === 'object') pending.push(value);
+    }
+  }
+  const version = capabilities.runtime_capability_version;
+  if (version != null && (typeof version !== 'string' || !version.trim())) {
+    throw domainError('INVALID_PROFILE', 'runtime_capability_version 必须是非空版本字符串或 null');
+  }
+  for (const field of ['tools', 'read', 'write']) {
+    const values = permissionScope[field];
+    if (values !== undefined && (!Array.isArray(values) || values.some(item => typeof item !== 'string' || !item.trim()))) {
+      throw domainError('INVALID_PROFILE', 'permissionScope.' + field + ' 必须是非空字符串组成的数组');
+    }
+  }
+  if (budget.tokens !== undefined && (!Number.isSafeInteger(budget.tokens) || budget.tokens < 0)) {
+    throw domainError('INVALID_PROFILE', 'budget.tokens 必须是非负安全整数');
+  }
+}
+
 export function buildAgentProfileSnapshot(profile) {
   if (!isJsonObject(profile)) {
     throw domainError('INVALID_PROFILE_SNAPSHOT', 'profile must be a JSON object');
@@ -137,7 +166,7 @@ export function buildAgentProfileSnapshot(profile) {
   const rawCapabilities = pick(profile, 'capabilities', 'capabilities');
   const rawPermissionScope = pick(profile, 'permissionScope', 'permission_scope');
   const rawBudget = pick(profile, 'budget', 'budget');
-  return {
+  const snapshot = {
     snapshot_schema_version: 1,
     profile_id: profileId,
     profile_version: profileVersion,
@@ -155,4 +184,6 @@ export function buildAgentProfileSnapshot(profile) {
     budget: cloneJsonObject(rawBudget === undefined ? {} : rawBudget, 'profile.budget'),
     credential_ref: credentialRef
   };
+  validateProfileConfig(snapshot.capabilities, snapshot.permission_scope, snapshot.budget);
+  return snapshot;
 }

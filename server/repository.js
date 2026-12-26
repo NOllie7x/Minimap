@@ -11,7 +11,7 @@
 //   uncommitted state to another request. On failure the caller reloads the
 //   in-memory state from the database.
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createExecutionRepository } from './execution-repository.js';
 import {
   canonicalJson,
@@ -19,7 +19,8 @@ import {
   hashProjectCharter,
   buildAgentProfileSnapshot as createProfileSnapshot,
   isJsonObject,
-  isValidCredentialReference
+  isValidCredentialReference,
+  validateProfileConfig
 } from './mission-domain.js';
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -921,6 +922,11 @@ export function createRepository({ database, clock = () => new Date() }) {
     `).all(projectId).map(mapProjectCharterRow);
   }
 
+  function checkProfileConfig(capabilities, permissionScope, budget) {
+    try { validateProfileConfig(capabilities, permissionScope, budget); }
+    catch (error) { throw invalidArgument(error.code, error.message); }
+  }
+
   function createAgentProfile(input) {
     requireInputObject(input);
     const id = generatedId('agent', input.id);
@@ -942,6 +948,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       'INVALID_PROFILE'
     );
     const budget = normalizeJsonObjectInput(input.budget ?? {}, 'budget', 'INVALID_PROFILE');
+    checkProfileConfig(capabilities, permissionScope, budget);
     const credentialRef = input.credentialRef ?? null;
     if (!isValidCredentialReference(credentialRef)) {
       throw invalidArgument(
@@ -1077,6 +1084,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       }
       const nextVersion = current.version + 1;
       const updatedAt = currentTime();
+      checkProfileConfig(next.capabilities, next.permissionScope, next.budget);
       const capabilitiesJson = canonicalJson(next.capabilities);
       const permissionScopeJson = canonicalJson(next.permissionScope);
       const budgetJson = canonicalJson(next.budget);
@@ -1565,6 +1573,69 @@ export function createRepository({ database, clock = () => new Date() }) {
     });
   }
 
+  // Decision events join the Mission cursor after the queued state changes.
+  // Project-only decisions have no Mission stream. Never copy free-form answers into events.
+  function addDecisionEvent(uow, decision, requestId) {
+    if (decision.missionId === null) return;
+    const pending = decision.status === 'pending';
+    const payload = {
+      decisionId: decision.id, type: decision.type, status: decision.status,
+      planId: decision.planId, planHash: decision.planBinding?.planHash ?? null,
+      actor: pending ? decision.requestedBy : decision.resolvedBy
+    };
+    uow.add(
+      `INSERT INTO run_events
+         (id, project_id, mission_id, run_id, type, sequence, source, summary, payload_json, created_at, request_id)
+       SELECT ?, ?, ?, ?, ?, last_sequence + 1, 'server', ?, ?, ?, ?
+       FROM (SELECT COALESCE(MAX(sequence), 0) AS last_sequence FROM run_events WHERE mission_id = ?)
+       WHERE last_sequence < 9007199254740991`,
+      [generatedId('event'), decision.projectId, decision.missionId, decision.runId,
+        pending ? 'human_decision.requested' : 'human_decision.resolved',
+        pending ? '已提出人工决策请求' : '已记录决策处理结果', canonicalJson(payload),
+        pending ? decision.requestedAt : decision.resolvedAt, requestId, decision.missionId],
+      { assertChanges: 1, assertError: () => repositoryError(409, 'EVENT_SEQUENCE_EXHAUSTED', '无法分配决策事件序号') }
+    );
+  }
+
+  function decisionTransaction(operation, input, actor, work) {
+    const { idempotencyKey, requestId = null, ...body } = input;
+    if (requestId !== null) requireNonEmptyString(requestId, 'requestId', 'INVALID_DECISION');
+    let key, hash;
+    if (idempotencyKey !== undefined) {
+      requireNonEmptyString(actor, 'actor', 'INVALID_DECISION');
+      requireNonEmptyString(idempotencyKey, 'idempotencyKey', 'INVALID_DECISION');
+      if (idempotencyKey.length > 256) throw invalidArgument('INVALID_DECISION', 'idempotencyKey 超过 256 字符');
+      const digest = value => createHash('sha256').update(canonicalJson(value)).digest('hex');
+      // HTTP keys always contain an actor:key separator. This namespace cannot overlap them.
+      key = 'decision-v1-' + digest([input.projectId, input.missionId ?? null, idempotencyKey]);
+      try { hash = digest({ operation, body }); }
+      catch { throw invalidArgument('INVALID_DECISION', '幂等决策请求必须是合法 JSON'); }
+    }
+    return runTransaction(uow => {
+      if (key) {
+        const prior = database.prepare('SELECT request_hash, body_json FROM idempotency_keys WHERE key=? AND actor=?')
+          .get(key, actor);
+        if (prior) {
+          if (prior.request_hash !== hash) {
+            throw repositoryError(409, 'IDEMPOTENCY_KEY_CONFLICT', '相同决策请求键已用于其他操作或内容');
+          }
+          return JSON.parse(prior.body_json);
+        }
+      }
+      const result = work(uow);
+      addDecisionEvent(uow, result.decision ?? result, requestId);
+      if (key) {
+        uow.add(
+          `INSERT INTO idempotency_keys (key, actor, status, body_json, created_at, request_hash, request_id)
+           VALUES (?, ?, 200, ?, ?, ?, ?)`,
+          [key, actor, canonicalJson(result), currentTime(), hash, requestId],
+          { assertChanges: 1 }
+        );
+      }
+      return result;
+    });
+  }
+
   function createHumanDecision(input) {
     requireInputObject(input);
     const id = generatedId('decision', input.id);
@@ -1573,7 +1644,7 @@ export function createRepository({ database, clock = () => new Date() }) {
     }
     const common = decisionCommonValidation(input, GENERIC_DECISION_TYPES);
 
-    return runTransaction((uow) => {
+    return decisionTransaction('create', input, common.requestedBy, uow => {
       validateDecisionRelations(common);
       if (database.prepare('SELECT 1 AS found FROM human_decisions WHERE id = ?').get(id)) {
         throw repositoryError(409, 'DECISION_ID_CONFLICT', 'Human Decision ID 已存在', { id });
@@ -1592,7 +1663,8 @@ export function createRepository({ database, clock = () => new Date() }) {
           common.relatedPeerAskId, common.type, common.title, common.question,
           contextJson, optionsJson, common.riskLevel, common.requestedBy,
           requestedAt, common.expiresAt
-        ]
+        ],
+        { assertChanges: 1 }
       );
       return mapHumanDecisionRow({
         id,
@@ -1698,7 +1770,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       }
     }
 
-    return runTransaction((uow) => {
+    return decisionTransaction('resolve', input, resolvedBy, uow => {
       requireProject(projectId);
       if (missionId) requireMission(projectId, missionId);
       const row = decisionRow(projectId, missionId, decisionId);
@@ -1789,7 +1861,7 @@ export function createRepository({ database, clock = () => new Date() }) {
     );
     const expectedPlanHash = requirePlanHash(input.expectedPlanHash, 'expectedPlanHash');
 
-    return runTransaction((uow) => {
+    return decisionTransaction('requestApproval', input, common.requestedBy, uow => {
       requireProject(common.projectId);
       requireMission(common.projectId, common.missionId);
       const planRowValue = missionPlanRow(common.projectId, common.missionId, common.planId);
@@ -1841,7 +1913,8 @@ export function createRepository({ database, clock = () => new Date() }) {
           id, common.projectId, common.missionId, common.planId,
           common.title, common.question, contextJson, optionsJson, common.riskLevel,
           common.requestedBy, requestedAt, common.expiresAt
-        ]
+        ],
+        { assertChanges: 1 }
       );
       return mapHumanDecisionRow({
         id,
@@ -1903,7 +1976,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       }
     }
 
-    return runTransaction((uow) => {
+    return decisionTransaction('resolveApproval', input, resolvedBy, uow => {
       requireProject(projectId);
       requireMission(projectId, missionId);
       const decisionRowValue = decisionRow(projectId, missionId, decisionId);
@@ -2215,7 +2288,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       // and tests. Server write paths use field-specific conditional updates so
       // a stale snapshot cannot overwrite non-versioned Heartbeat fields.
       return uow.add(
-        'UPDATE tasks SET project_id = ?, project_prefix = ?, project_number = ?, record_kind = ?, title = ?, brief = ?, dri = ?, priority = ?, due_at = ?, current_step = ?, state = ?, version = ?, created_at = ?, updated_at = ?, blocked_by = ?, lease_owner = ?, lease_expires_at = ?, lease_heartbeat_at = ?, workspace = ?, branch = ?, archived_at = ? WHERE id = ? AND version = ?',
+        'UPDATE tasks SET project_id = ?, project_prefix = ?, project_number = ?, record_kind = ?, title = ?, brief = ?, dri = ?, priority = ?, due_at = ?, current_step = ?, state = ?, version = ?, created_at = ?, updated_at = ?, blocked_by = ?, lease_owner = ?, lease_expires_at = ?, lease_heartbeat_at = ?, workspace = ?, branch = ?, archived_at = ? WHERE id = ? AND mission_id IS NULL AND version = ?',
         [
           task.project_id, task.project_prefix, task.project_number, task.record_kind,
           task.title, task.brief, task.dri, task.priority, nullable(task.due_at),
@@ -2233,7 +2306,7 @@ export function createRepository({ database, clock = () => new Date() }) {
 
     archiveTask(uow, task, expectedVersion) {
       return uow.add(
-        'UPDATE tasks SET archived_at = ?, version = version + 1, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL WHERE id = ? AND version = ?',
+        'UPDATE tasks SET archived_at = ?, version = version + 1, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL WHERE id = ? AND mission_id IS NULL AND version = ?',
         [nullable(task.archived_at), task.updated_at, task.id, expectedVersion],
         {
           assertChanges: 1,
@@ -2248,7 +2321,7 @@ export function createRepository({ database, clock = () => new Date() }) {
 
     restoreTask(uow, task, expectedVersion) {
       return uow.add(
-        'UPDATE tasks SET archived_at = NULL, version = version + 1, updated_at = ? WHERE id = ? AND version = ?',
+        'UPDATE tasks SET archived_at = NULL, version = version + 1, updated_at = ? WHERE id = ? AND mission_id IS NULL AND version = ?',
         [task.updated_at, task.id, expectedVersion],
         {
           assertChanges: 1,
@@ -2263,7 +2336,7 @@ export function createRepository({ database, clock = () => new Date() }) {
 
     updateTaskActivity(uow, task, expectedVersion) {
       return uow.add(
-        'UPDATE tasks SET current_step = ?, dri = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?',
+        'UPDATE tasks SET current_step = ?, dri = ?, version = version + 1, updated_at = ? WHERE id = ? AND mission_id IS NULL AND version = ?',
         [task.current_step, task.dri, task.updated_at, task.id, expectedVersion],
         {
           assertChanges: 1,
@@ -2281,7 +2354,7 @@ export function createRepository({ database, clock = () => new Date() }) {
         ? ', lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL'
         : '';
       return uow.add(
-        `UPDATE tasks SET state = ?, current_step = ?, dri = ?, blocked_by = ?, version = version + 1, updated_at = ?${leaseAssignments} WHERE id = ? AND version = ?`,
+        `UPDATE tasks SET state = ?, current_step = ?, dri = ?, blocked_by = ?, version = version + 1, updated_at = ?${leaseAssignments} WHERE id = ? AND mission_id IS NULL AND version = ?`,
         [task.state, task.current_step, task.dri, nullable(task.blocked_by), task.updated_at, task.id, expectedVersion],
         {
           assertChanges: 1,
@@ -2296,7 +2369,7 @@ export function createRepository({ database, clock = () => new Date() }) {
 
     resolveDependentTask(uow, task, expectedVersion) {
       return uow.add(
-        "UPDATE tasks SET state = 'ready', blocked_by = NULL, version = version + 1, updated_at = ? WHERE id = ? AND version = ?",
+        "UPDATE tasks SET state = 'ready', blocked_by = NULL, version = version + 1, updated_at = ? WHERE id = ? AND mission_id IS NULL AND version = ?",
         [task.updated_at, task.id, expectedVersion],
         {
           assertChanges: 1,

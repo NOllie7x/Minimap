@@ -188,6 +188,11 @@ function executeCases() {
     const uow=repo.begin();
     repo.claimLease(uow,{id:'t',updated_at:now,lease_owner:'legacy',lease_expires_at:now,lease_heartbeat_at:now},1,0);
     assert.throws(()=>uow.run(),{code:'TASK_VERSION_CONFLICT'});
+    for (const method of ['archiveTask','restoreTask','updateTaskActivity','updateTaskTransition','resolveDependentTask']) {
+      const write = repo.begin();
+      repo[method](write, db.prepare("SELECT * FROM tasks WHERE id='t'").get(), 1);
+      assert.throws(() => write.run(), {code:'TASK_VERSION_CONFLICT'});
+    }
     for (const [id,code] of [['failed',3],['clean',0]]) {
       const run=repo.createAgentRun({...scope,id,agentProfileId:'agent',expectedProfileVersion:1,runType:'execution',taskId:'t'});
       assert.throws(()=>repo.enqueueRunDispatch(queue(id)),{code:'WORKSPACE_REQUIRED'});
@@ -280,6 +285,12 @@ async function startupCases(directory) {
       assert.equal(repo.findTaskLease('old').workspace,'/legacy');
       const transition=await post('/tasks/p-1/transitions',{transition:'start',expected_version:1});
       assert.equal(transition.status,409);
+      for (const action of ['archive','restore']) {
+        const response = await post('/tasks/p-1/'+action, {expected_version:1});
+        assert.equal(response.status,409);
+        assert.equal((await response.json()).error.code,'MISSION_RUN_REQUIRED');
+      }
+      assert.equal(db.prepare("SELECT version FROM tasks WHERE id='t'").get().version,1);
       console.log('ok: service boots with recovered queue and isolates legacy HTTP Worker');
     } finally {
       if (child.exitCode===null) child.kill();

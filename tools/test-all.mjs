@@ -21,7 +21,8 @@ const tests = [
   ['Worker integration', 'tools/worker-integration.mjs'],
   ['Mission repository', 'tools/mission-repository-test.mjs'],
   ['Execution repository', 'tools/execution-repository-test.mjs'],
-  ['Dispatch consistency', 'tools/dispatch-consistency-test.mjs']
+  ['Dispatch consistency', 'tools/dispatch-consistency-test.mjs'],
+  ['Data layer acceptance', 'tools/data-layer-acceptance-test.mjs']
 ];
 
 for (const [name, script] of tests) {

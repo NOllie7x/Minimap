@@ -508,7 +508,9 @@ export function buildStateFromDatabase(db, { profile = false } = {}) {
   const eventRows = db.prepare('SELECT * FROM task_events ORDER BY at').all();
   const membershipRows = db.prepare('SELECT * FROM memberships ORDER BY created_at').all();
   const askRows = db.prepare('SELECT * FROM peer_asks ORDER BY created_at').all();
-  const idemRows = db.prepare('SELECT * FROM idempotency_keys ORDER BY created_at').all();
+  // Decision receipts are read on demand and never participate in legacy HTTP replay.
+  const idemRows = db.prepare(`SELECT * FROM idempotency_keys
+    WHERE NOT (key GLOB 'decision-v1-*' AND instr(key, ':') = 0) ORDER BY created_at`).all();
   const queryDone = profile ? process.hrtime.bigint() : 0n;
 
   const eventContexts = eventRows.map((event) => JSON.parse(event.context_json || '{}'));
@@ -1252,7 +1254,7 @@ async function route(req, res) {
     if (taskMatch) {
       const task = taskByTicket(decodeURIComponent(taskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; const suffix = taskMatch[2] || '';
       if (task.mission_id != null && req.method === 'POST' &&
-          ['lease/heartbeat', 'lease/release', 'transitions', 'activity'].includes(suffix)) {
+          ['lease/heartbeat', 'lease/release', 'transitions', 'activity', 'archive', 'restore'].includes(suffix)) {
         return error(res, 409, 'MISSION_RUN_REQUIRED', 'Mission 工作流必须通过 Run 执行入口更新');
       }
       if (suffix === 'archive' && req.method === 'POST') {
