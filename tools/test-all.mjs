@@ -13,6 +13,7 @@ const tests = [
   ['Worker lease generation', 'tools/worker-generation-test.mjs'],
   ['Migration 8', 'tools/migration-v8-test.mjs'],
   ['Migration 9', 'tools/migration-v9-test.mjs'],
+  ['Migration 10', 'tools/migration-v10-test.mjs'],
   ['API integration', 'tools/integration.mjs'],
   ['MCP integration', 'tools/mcp-integration.mjs'],
   ['Security integration', 'tools/security-integration.mjs'],

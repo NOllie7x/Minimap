@@ -697,11 +697,16 @@ function expectReplacePreserves(database, table, id, label, operation, includes 
 // A. Migration correctness and independently usable v9 schema.
 withDb((database) => {
   const runtimeVersions = createRuntimeFreshDb(database);
-  expect(runtimeVersions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9', 'Runtime base schema migrates through v9');
+  expect(runtimeVersions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10', 'Runtime base schema migrates through v10 while preserving v9');
   assertForeignKeysResolvable(database);
   const runtimeSnapshot = schemaSnapshot(database);
-  expect(Object.keys(runtimeSnapshot.tables).some((name) => name === 'agent_runs') === false, 'v9 does not create agent_runs');
-  expect(Object.keys(runtimeSnapshot.tables).some((name) => name === 'agent_run_attempts') === false, 'v9 does not create agent_run_attempts');
+  expect(
+    Object.keys(runtimeSnapshot.tables).includes('agent_runs')
+      && Object.keys(runtimeSnapshot.tables).includes('run_events')
+      && Object.keys(runtimeSnapshot.tables).includes('artifacts'),
+    'full migration reaches v10 and establishes execution tables after v9'
+  );
+  expect(Object.keys(runtimeSnapshot.tables).some((name) => name === 'agent_run_attempts') === false, 'execution attempts remain in agent_runs without a redundant agent_run_attempts table');
   expect(V9_TRIGGERS.every((name) => runtimeSnapshot.triggers.some((trigger) => trigger.name === name)), 'Runtime migration installs all v9 triggers');
   const domain = seedValidDomain(database);
   expect(database.prepare('SELECT COUNT(*) AS count FROM project_charters').get().count === 1, 'v9 DML inserts project_charters');
@@ -715,7 +720,7 @@ withDb((database) => {
   schemaDb.exec('PRAGMA foreign_keys = ON');
   try {
     const schemaVersions = createSchemaPathDb(schemaDb);
-    expect(schemaVersions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9', 'schema.sql build path migrates through v9');
+    expect(schemaVersions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10', 'schema.sql build path migrates through v10 while preserving v9');
     assertForeignKeysResolvable(schemaDb);
     assertSchemaEquivalent(schemaSnapshot(schemaDb), runtimeSnapshot, 'schema.sql path and runtime migration chain have equivalent v9 Schema');
   } finally {
@@ -727,7 +732,7 @@ withDb((database) => {
   try {
     createV8Db(upgraded);
     const upgradedVersions = runMigrations(upgraded);
-    expect(upgradedVersions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9', 'v8 database upgrades to v9');
+    expect(upgradedVersions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10', 'v8 database upgrades through v9 and v10');
     assertForeignKeysResolvable(upgraded);
     assertSchemaEquivalent(schemaSnapshot(upgraded), runtimeSnapshot, 'v8 upgrade and runtime migration chain have equivalent v9 Schema');
   } finally {
@@ -744,7 +749,7 @@ withDb((database) => {
   addLegacyTask(database, { id: 'task_backfill_b', projectId: 'prj_backfill', prefix: 'BK', number: 2, state: 'waiting', blockedBy: 'BK-1' });
   addLegacyTask(database, { id: 'task_backfill_c', projectId: 'prj_backfill', prefix: 'BK', number: 3 });
   const migrations = runMigrations(database);
-  expect(migrations.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9', 'schema.sql + full Migration chain completes through v9');
+  expect(migrations.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10', 'schema.sql + full Migration chain completes through v10');
   const backfilled = database.prepare(`
     SELECT id, task_id, blocked_by_task_id, condition, resolved_at
     FROM task_dependencies WHERE id = ?
@@ -823,7 +828,7 @@ withDb((database) => {
 
   const firstSchema = schemaSnapshot(database);
   const migratedAgain = runMigrations(database);
-  expect(migratedAgain.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9', 'Repeated v9 migration keeps one version record per migration');
+  expect(migratedAgain.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10', 'Repeated migration keeps one version record per migration through v10');
   assertSchemaEquivalent(schemaSnapshot(database), firstSchema, 'Repeated v9 migration leaves Schema unchanged');
   expect(JSON.stringify(legacyBusinessSnapshot(database)) === JSON.stringify(after), 'Repeated v9 migration leaves historical data unchanged');
 
@@ -907,7 +912,10 @@ withDb((database) => {
   expect(Boolean(database.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'idx_human_decisions_mission_status'").get()), 'Fault-injected migration keeps pre-existing sentinel object');
   database.exec('DROP TABLE idx_human_decisions_mission_status');
   const retried = runMigrations(database);
-  expect(retried.at(-1).version === 9, 'v9 migration succeeds after removing injected conflict');
+  expect(
+    retried.some((row) => row.version === 9) && retried.at(-1).version === 10,
+    'v9 and v10 migrations succeed after removing the injected conflict'
+  );
   assertForeignKeysResolvable(database);
 });
 

@@ -1,6 +1,763 @@
 // Versioned SQLite migrations. Each migration is idempotent and records its
 // completion in schema_migrations. Legacy databases are validated before the
 // dependency backfill is committed.
+const V10_AGENT_RUNS_DDL = `CREATE TABLE IF NOT EXISTS agent_runs (
+  id TEXT NOT NULL PRIMARY KEY CHECK (length(trim(id)) > 0),
+  project_id TEXT NOT NULL CHECK (length(trim(project_id)) > 0),
+  mission_id TEXT NOT NULL CHECK (length(trim(mission_id)) > 0),
+  task_id TEXT CHECK (task_id IS NULL OR length(trim(task_id)) > 0),
+  plan_id TEXT CHECK (plan_id IS NULL OR length(trim(plan_id)) > 0),
+  agent_profile_id TEXT NOT NULL CHECK (length(trim(agent_profile_id)) > 0),
+  run_type TEXT NOT NULL CHECK (
+    run_type IN ('planner', 'reviewer', 'execution', 'synthesis', 'integration', 'verification')
+  ),
+  attempt INTEGER NOT NULL CHECK (
+    typeof(attempt) = 'integer' AND attempt >= 1 AND attempt <= 9007199254740991
+  ),
+  logical_run_key TEXT NOT NULL CHECK (
+    length(trim(logical_run_key)) > 0 AND length(logical_run_key) <= 256
+  ),
+  provider TEXT NOT NULL CHECK (length(trim(provider)) > 0),
+  executor_type TEXT NOT NULL CHECK (length(trim(executor_type)) > 0),
+  model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+  reasoning_level TEXT CHECK (reasoning_level IS NULL OR length(trim(reasoning_level)) > 0),
+  agent_profile_version INTEGER NOT NULL CHECK (
+    typeof(agent_profile_version) = 'integer'
+    AND agent_profile_version >= 1
+    AND agent_profile_version <= 9007199254740991
+  ),
+  profile_snapshot_json TEXT NOT NULL CHECK (
+    CASE
+      WHEN json_valid(profile_snapshot_json) THEN
+        json_type(profile_snapshot_json) = 'object'
+        AND length(CAST(profile_snapshot_json AS BLOB)) <= 65536
+      ELSE 0
+    END
+  ),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (
+    state IN (
+      'pending', 'dispatching', 'running', 'waiting_input', 'blocked',
+      'completed', 'failed', 'cancelled'
+    )
+  ),
+  version INTEGER NOT NULL DEFAULT 1 CHECK (
+    typeof(version) = 'integer' AND version >= 1 AND version <= 9007199254740991
+  ),
+  created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+  updated_at TEXT NOT NULL CHECK (length(trim(updated_at)) > 0),
+  started_at TEXT CHECK (started_at IS NULL OR length(trim(started_at)) > 0),
+  ended_at TEXT CHECK (ended_at IS NULL OR length(trim(ended_at)) > 0),
+  last_heartbeat_at TEXT CHECK (
+    last_heartbeat_at IS NULL OR length(trim(last_heartbeat_at)) > 0
+  ),
+  exit_code INTEGER CHECK (
+    exit_code IS NULL
+    OR (
+      typeof(exit_code) = 'integer'
+      AND exit_code BETWEEN -9007199254740991 AND 9007199254740991
+    )
+  ),
+  failure_code TEXT CHECK (failure_code IS NULL OR length(trim(failure_code)) > 0),
+  failure_summary TEXT CHECK (
+    failure_summary IS NULL OR length(trim(failure_summary)) > 0
+  ),
+  executor_session_id TEXT CHECK (
+    executor_session_id IS NULL OR length(trim(executor_session_id)) > 0
+  ),
+  process_id INTEGER CHECK (
+    process_id IS NULL
+    OR (
+      typeof(process_id) = 'integer'
+      AND process_id >= 1
+      AND process_id <= 9007199254740991
+    )
+  ),
+  worker_id TEXT CHECK (worker_id IS NULL OR length(trim(worker_id)) > 0),
+  lease_owner TEXT CHECK (lease_owner IS NULL OR length(trim(lease_owner)) > 0),
+  lease_expires_at TEXT CHECK (
+    lease_expires_at IS NULL OR length(trim(lease_expires_at)) > 0
+  ),
+  lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (
+    typeof(lease_generation) = 'integer'
+    AND lease_generation >= 0
+    AND lease_generation <= 9007199254740991
+  ),
+  workspace_mode TEXT NOT NULL CHECK (
+    workspace_mode IN ('read_only', 'write', 'integration')
+  ),
+  worktree_path TEXT CHECK (worktree_path IS NULL OR length(trim(worktree_path)) > 0),
+  branch TEXT CHECK (branch IS NULL OR length(trim(branch)) > 0),
+  base_commit TEXT CHECK (base_commit IS NULL OR length(trim(base_commit)) > 0),
+  head_commit TEXT CHECK (head_commit IS NULL OR length(trim(head_commit)) > 0),
+  workspace_summary_json TEXT NOT NULL DEFAULT '{}' CHECK (
+    CASE
+      WHEN json_valid(workspace_summary_json) THEN
+        json_type(workspace_summary_json) = 'object'
+        AND length(CAST(workspace_summary_json AS BLOB)) <= 65536
+      ELSE 0
+    END
+  ),
+  execution_log_ref TEXT CHECK (
+    execution_log_ref IS NULL OR length(trim(execution_log_ref)) > 0
+  ),
+  FOREIGN KEY (project_id, mission_id)
+    REFERENCES missions(project_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (project_id, agent_profile_id)
+    REFERENCES agent_profiles(project_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (project_id, mission_id, task_id)
+    REFERENCES tasks(project_id, mission_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (project_id, mission_id, plan_id)
+    REFERENCES mission_plans(project_id, mission_id, id) ON DELETE RESTRICT,
+  UNIQUE (project_id, mission_id, id),
+  UNIQUE (mission_id, logical_run_key, attempt),
+  CHECK (
+    (state = 'pending' AND started_at IS NULL)
+    OR state <> 'pending'
+  ),
+  CHECK (
+    state NOT IN ('running', 'waiting_input', 'completed')
+    OR started_at IS NOT NULL
+  ),
+  CHECK (
+    (state IN ('completed', 'failed', 'cancelled') AND ended_at IS NOT NULL)
+    OR (
+      state NOT IN ('completed', 'failed', 'cancelled')
+      AND ended_at IS NULL
+    )
+  ),
+  CHECK (
+    state NOT IN ('completed', 'failed', 'cancelled')
+    OR (lease_owner IS NULL AND lease_expires_at IS NULL)
+  ),
+  CHECK (
+    (lease_owner IS NULL AND lease_expires_at IS NULL)
+    OR (
+      lease_owner IS NOT NULL
+      AND lease_expires_at IS NOT NULL
+      AND lease_generation >= 1
+    )
+  ),
+  CHECK (
+    state <> 'completed'
+    OR (failure_code IS NULL AND failure_summary IS NULL)
+  ),
+  CHECK (state <> 'failed' OR failure_code IS NOT NULL),
+  CHECK (
+    state IN ('completed', 'failed', 'cancelled')
+    OR exit_code IS NULL
+  ),
+  CHECK (branch IS NULL OR worktree_path IS NOT NULL),
+  CHECK (head_commit IS NULL OR worktree_path IS NOT NULL),
+  CHECK (worktree_path IS NULL OR base_commit IS NOT NULL),
+  CHECK (
+    workspace_mode NOT IN ('write', 'integration')
+    OR worktree_path IS NULL
+    OR branch IS NOT NULL
+  )
+) WITHOUT ROWID`;
+
+const V10_RUN_EVENTS_DDL = `CREATE TABLE IF NOT EXISTS run_events (
+  id TEXT NOT NULL PRIMARY KEY CHECK (length(trim(id)) > 0),
+  project_id TEXT NOT NULL CHECK (length(trim(project_id)) > 0),
+  mission_id TEXT NOT NULL CHECK (length(trim(mission_id)) > 0),
+  run_id TEXT CHECK (run_id IS NULL OR length(trim(run_id)) > 0),
+  runtime_agent_id TEXT CHECK (
+    runtime_agent_id IS NULL OR length(trim(runtime_agent_id)) > 0
+  ),
+  type TEXT NOT NULL CHECK (
+    length(trim(type)) > 0 AND length(type) <= 128
+  ),
+  sequence INTEGER NOT NULL CHECK (
+    typeof(sequence) = 'integer' AND sequence >= 1 AND sequence <= 9007199254740991
+  ),
+  source TEXT NOT NULL CHECK (
+    length(trim(source)) > 0 AND length(source) <= 64
+  ),
+  source_runtime TEXT CHECK (
+    source_runtime IS NULL
+    OR (length(trim(source_runtime)) > 0 AND length(source_runtime) <= 128)
+  ),
+  summary TEXT NOT NULL CHECK (
+    length(trim(summary)) > 0 AND length(CAST(summary AS BLOB)) <= 4096
+  ),
+  payload_json TEXT NOT NULL DEFAULT '{}' CHECK (
+    CASE
+      WHEN json_valid(payload_json) THEN
+        json_type(payload_json) = 'object'
+        AND length(CAST(payload_json AS BLOB)) <= 65536
+      ELSE 0
+    END
+  ),
+  created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+  request_id TEXT CHECK (request_id IS NULL OR length(trim(request_id)) > 0),
+  FOREIGN KEY (project_id, mission_id)
+    REFERENCES missions(project_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (project_id, mission_id, run_id)
+    REFERENCES agent_runs(project_id, mission_id, id) ON DELETE RESTRICT,
+  UNIQUE (mission_id, sequence)
+) WITHOUT ROWID`;
+
+const V10_ARTIFACTS_DDL = `CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT NOT NULL PRIMARY KEY CHECK (length(trim(id)) > 0),
+  project_id TEXT NOT NULL CHECK (length(trim(project_id)) > 0),
+  mission_id TEXT NOT NULL CHECK (length(trim(mission_id)) > 0),
+  run_id TEXT CHECK (run_id IS NULL OR length(trim(run_id)) > 0),
+  artifact_type TEXT NOT NULL CHECK (
+    length(trim(artifact_type)) > 0 AND length(artifact_type) <= 64
+  ),
+  name TEXT NOT NULL CHECK (
+    length(trim(name)) > 0 AND length(name) <= 256
+  ),
+  storage_kind TEXT NOT NULL DEFAULT 'relative_path' CHECK (
+    storage_kind IN ('relative_path', 'opaque_ref')
+  ),
+  storage_ref TEXT NOT NULL CHECK (
+    length(trim(storage_ref)) > 0
+    AND instr(storage_ref, char(0)) = 0
+    AND length(storage_ref) <= 2048
+  ),
+  checksum_algorithm TEXT NOT NULL DEFAULT 'sha256' CHECK (
+    checksum_algorithm = 'sha256'
+  ),
+  checksum TEXT NOT NULL CHECK (
+    typeof(checksum) = 'text' AND length(CAST(checksum AS BLOB)) = 64
+    AND length(checksum) = 64 AND checksum NOT GLOB '*[^0-9a-f]*'
+  ),
+  size_bytes INTEGER NOT NULL CHECK (
+    typeof(size_bytes) = 'integer'
+    AND size_bytes >= 0
+    AND size_bytes <= 9007199254740991
+  ),
+  mime_type TEXT CHECK (mime_type IS NULL OR length(trim(mime_type)) > 0),
+  commit_id TEXT CHECK (commit_id IS NULL OR length(trim(commit_id)) > 0),
+  metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (
+    CASE
+      WHEN json_valid(metadata_json) THEN
+        json_type(metadata_json) = 'object'
+        AND length(CAST(metadata_json AS BLOB)) <= 65536
+      ELSE 0
+    END
+  ),
+  verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (
+    verification_status IN ('pending', 'verified', 'failed')
+  ),
+  verification_result_json TEXT CHECK (
+    verification_result_json IS NULL
+    OR (
+      CASE
+        WHEN json_valid(verification_result_json) THEN
+          json_type(verification_result_json) = 'object'
+          AND length(CAST(verification_result_json AS BLOB)) <= 65536
+        ELSE 0
+      END
+    )
+  ),
+  verified_at TEXT CHECK (verified_at IS NULL OR length(trim(verified_at)) > 0),
+  created_by TEXT NOT NULL CHECK (length(trim(created_by)) > 0),
+  created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+  FOREIGN KEY (project_id, mission_id)
+    REFERENCES missions(project_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (project_id, mission_id, run_id)
+    REFERENCES agent_runs(project_id, mission_id, id) ON DELETE RESTRICT,
+  CHECK (
+    (verification_status = 'pending' AND verified_at IS NULL AND verification_result_json IS NULL)
+    OR (
+      verification_status IN ('verified', 'failed')
+      AND verified_at IS NOT NULL
+      AND verification_result_json IS NOT NULL
+    )
+  )
+) WITHOUT ROWID`;
+
+const V10_INDEX_DDL = [
+  `CREATE INDEX IF NOT EXISTS idx_agent_runs_mission_state
+  ON agent_runs(mission_id, state)`,
+  `CREATE INDEX IF NOT EXISTS idx_agent_runs_mission_task
+  ON agent_runs(mission_id, task_id)
+  WHERE task_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_agent_runs_agent_profile
+  ON agent_runs(project_id, agent_profile_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_agent_runs_lease_expiry
+  ON agent_runs(state, lease_expires_at)
+  WHERE lease_expires_at IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_worktree_path
+  ON agent_runs(worktree_path)
+  WHERE worktree_path IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_branch
+  ON agent_runs(branch)
+  WHERE branch IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_agent_runs_plan
+  ON agent_runs(project_id, mission_id, plan_id)
+  WHERE plan_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_run_events_run_sequence
+  ON run_events(run_id, sequence)
+  WHERE run_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_run_events_mission_type_sequence
+  ON run_events(mission_id, type, sequence)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifacts_mission_created
+  ON artifacts(mission_id, created_at, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifacts_run_created
+  ON artifacts(run_id, created_at, id)
+  WHERE run_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_artifacts_mission_type_created
+  ON artifacts(mission_id, artifact_type, created_at, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifacts_verification
+  ON artifacts(mission_id, verification_status, created_at)`
+];
+
+const V10_AGENT_RUN_TRIGGER_DDL = [
+  `CREATE TRIGGER IF NOT EXISTS agent_runs_v10_no_replace_insert
+BEFORE INSERT ON agent_runs
+WHEN NEW.id IS NULL
+  OR length(trim(NEW.id)) = 0
+  OR EXISTS (
+    SELECT 1 FROM agent_runs
+    WHERE id = NEW.id
+       OR (
+         mission_id = NEW.mission_id
+         AND logical_run_key = NEW.logical_run_key
+         AND attempt = NEW.attempt
+       )
+       OR (NEW.worktree_path IS NOT NULL AND worktree_path = NEW.worktree_path)
+       OR (NEW.branch IS NOT NULL AND branch = NEW.branch)
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'agent run identity or workspace already exists');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS agent_runs_v10_identity_insert
+BEFORE INSERT ON agent_runs
+WHEN (
+  NEW.run_type = 'execution' AND (
+    NEW.task_id IS NULL
+    OR NEW.plan_id IS NULL
+    OR NEW.logical_run_key <> ('workstream:' || NEW.task_id)
+    OR NOT EXISTS (
+      SELECT 1
+      FROM tasks t
+      JOIN mission_plans p
+        ON p.id = t.source_plan_id
+       AND p.project_id = t.project_id
+       AND p.mission_id = t.mission_id
+      WHERE t.id = NEW.task_id
+        AND t.project_id = NEW.project_id
+        AND t.mission_id = NEW.mission_id
+        AND t.mission_id IS NOT NULL
+        AND t.source_plan_id = NEW.plan_id
+        AND p.status = 'approved'
+    )
+  )
+) OR (
+  NEW.run_type <> 'execution' AND (
+    substr(NEW.logical_run_key, 1, length(NEW.run_type) + 1)
+      <> (NEW.run_type || ':')
+    OR length(trim(substr(NEW.logical_run_key, length(NEW.run_type) + 2))) = 0
+    OR (
+      NEW.task_id IS NOT NULL AND (
+        NEW.plan_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM tasks t
+          WHERE t.id = NEW.task_id
+            AND t.project_id = NEW.project_id
+            AND t.mission_id = NEW.mission_id
+            AND t.source_plan_id = NEW.plan_id
+        )
+      )
+    )
+  )
+)
+BEGIN
+  SELECT RAISE(ABORT, 'agent run type, logical identity, task, or plan is invalid');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS agent_runs_v10_profile_snapshot_insert
+BEFORE INSERT ON agent_runs
+WHEN NEW.profile_snapshot_json IS NULL
+  OR (
+    CASE
+      WHEN json_valid(NEW.profile_snapshot_json)
+        AND json_type(NEW.profile_snapshot_json) = 'object'
+      THEN
+        CASE
+          WHEN EXISTS (
+              SELECT 1 FROM json_tree(NEW.profile_snapshot_json)
+              WHERE key IS NOT NULL GROUP BY parent, key HAVING count(*) > 1
+            )
+            OR json_type(NEW.profile_snapshot_json, '$.snapshot_schema_version') IS NOT 'integer'
+            OR json_extract(NEW.profile_snapshot_json, '$.snapshot_schema_version') < 1
+            OR json_extract(NEW.profile_snapshot_json, '$.snapshot_schema_version') > 9007199254740991
+            OR json_type(NEW.profile_snapshot_json, '$.profile_id') IS NOT 'text'
+            OR json_type(NEW.profile_snapshot_json, '$.profile_version') IS NOT 'integer'
+            OR json_extract(NEW.profile_snapshot_json, '$.profile_version') IS NOT NEW.agent_profile_version
+            OR json_extract(NEW.profile_snapshot_json, '$.profile_id') IS NOT NEW.agent_profile_id
+            OR json_type(NEW.profile_snapshot_json, '$.name') IS NOT 'text'
+            OR length(trim(json_extract(NEW.profile_snapshot_json, '$.name'))) = 0
+            OR json_type(NEW.profile_snapshot_json, '$.role') IS NOT 'text'
+            OR length(trim(json_extract(NEW.profile_snapshot_json, '$.role'))) = 0
+            OR json_type(NEW.profile_snapshot_json, '$.provider') IS NOT 'text'
+            OR json_extract(NEW.profile_snapshot_json, '$.provider') IS NOT NEW.provider
+            OR json_type(NEW.profile_snapshot_json, '$.executor_type') IS NOT 'text'
+            OR json_extract(NEW.profile_snapshot_json, '$.executor_type') IS NOT NEW.executor_type
+            OR json_type(NEW.profile_snapshot_json, '$.model') IS NOT 'text'
+            OR json_extract(NEW.profile_snapshot_json, '$.model') IS NOT NEW.model
+            OR (
+              NEW.reasoning_level IS NULL
+              AND json_type(NEW.profile_snapshot_json, '$.reasoning_level') IS NOT 'null'
+            )
+            OR (
+              NEW.reasoning_level IS NOT NULL
+              AND (
+                json_type(NEW.profile_snapshot_json, '$.reasoning_level') IS NOT 'text'
+                OR json_extract(NEW.profile_snapshot_json, '$.reasoning_level')
+                  IS NOT NEW.reasoning_level
+              )
+            )
+            OR json_type(NEW.profile_snapshot_json, '$.capabilities') IS NOT 'object'
+            OR json_type(NEW.profile_snapshot_json, '$.permission_scope') IS NOT 'object'
+            OR json_type(NEW.profile_snapshot_json, '$.budget') IS NOT 'object'
+            OR NOT (
+              COALESCE(json_type(NEW.profile_snapshot_json, '$.credential_ref'), 'null') = 'null'
+              OR (
+                json_type(NEW.profile_snapshot_json, '$.credential_ref') = 'text'
+                AND (
+                  json_extract(NEW.profile_snapshot_json, '$.credential_ref') GLOB 'env:*'
+                  OR json_extract(NEW.profile_snapshot_json, '$.credential_ref') GLOB 'keychain:*'
+                  OR json_extract(NEW.profile_snapshot_json, '$.credential_ref') GLOB 'secret:*'
+                  OR json_extract(NEW.profile_snapshot_json, '$.credential_ref') GLOB 'vault:*'
+                )
+              )
+            )
+            OR NOT EXISTS (
+              SELECT 1 FROM agent_profiles ap
+              WHERE ap.id = NEW.agent_profile_id
+                AND ap.project_id = NEW.project_id
+                AND ap.version = NEW.agent_profile_version
+                AND ap.provider = NEW.provider
+                AND ap.executor_type = NEW.executor_type
+                AND ap.model = NEW.model
+                AND ap.reasoning_level IS NEW.reasoning_level
+                AND ap.name IS json_extract(NEW.profile_snapshot_json, '$.name')
+                AND ap.role IS json_extract(NEW.profile_snapshot_json, '$.role')
+                AND ap.credential_ref IS json_extract(NEW.profile_snapshot_json, '$.credential_ref')
+                AND NOT EXISTS (
+                  -- Compare typed paths, preserving array order but ignoring object key order.
+                  SELECT 1 FROM (
+                    SELECT fullkey, type, atom, 1 AS delta FROM json_tree(json_object(
+                      'capabilities', json(ap.capabilities_json),
+                      'permission_scope', json(ap.permission_scope_json),
+                      'budget', json(ap.budget_json)
+                    ))
+                    UNION ALL
+                    SELECT fullkey, type, atom, -1 FROM json_tree(json_object(
+                      'capabilities', NEW.profile_snapshot_json -> '$.capabilities',
+                      'permission_scope', NEW.profile_snapshot_json -> '$.permission_scope',
+                      'budget', NEW.profile_snapshot_json -> '$.budget'
+                    ))
+                  ) GROUP BY fullkey, type, atom HAVING sum(delta) <> 0
+                )
+            )
+          THEN 1
+          ELSE 0
+        END
+      ELSE 1
+    END
+  ) = 1
+BEGIN
+  SELECT RAISE(ABORT, 'agent run profile snapshot is invalid or inconsistent');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS agent_runs_v10_identity_immutable_update
+BEFORE UPDATE OF
+  id, project_id, mission_id, task_id, plan_id, agent_profile_id, run_type,
+  attempt, logical_run_key, provider, executor_type, model, reasoning_level,
+  agent_profile_version, profile_snapshot_json, workspace_mode, created_at
+ON agent_runs
+WHEN NEW.id IS NOT OLD.id
+  OR NEW.project_id IS NOT OLD.project_id
+  OR NEW.mission_id IS NOT OLD.mission_id
+  OR NEW.task_id IS NOT OLD.task_id
+  OR NEW.plan_id IS NOT OLD.plan_id
+  OR NEW.agent_profile_id IS NOT OLD.agent_profile_id
+  OR NEW.run_type IS NOT OLD.run_type
+  OR NEW.attempt IS NOT OLD.attempt
+  OR NEW.logical_run_key IS NOT OLD.logical_run_key
+  OR NEW.provider IS NOT OLD.provider
+  OR NEW.executor_type IS NOT OLD.executor_type
+  OR NEW.model IS NOT OLD.model
+  OR NEW.reasoning_level IS NOT OLD.reasoning_level
+  OR NEW.agent_profile_version IS NOT OLD.agent_profile_version
+  OR NEW.profile_snapshot_json IS NOT OLD.profile_snapshot_json
+  OR NEW.workspace_mode IS NOT OLD.workspace_mode
+  OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+  SELECT RAISE(ABORT, 'agent run identity, configuration, and creation time are immutable');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS agent_runs_v10_workspace_identity_immutable_update
+BEFORE UPDATE OF worktree_path, branch, base_commit, head_commit ON agent_runs
+WHEN (OLD.worktree_path IS NOT NULL AND NEW.worktree_path IS NOT OLD.worktree_path)
+  OR (OLD.branch IS NOT NULL AND NEW.branch IS NOT OLD.branch)
+  OR (OLD.base_commit IS NOT NULL AND NEW.base_commit IS NOT OLD.base_commit)
+  OR (OLD.head_commit IS NOT NULL AND NEW.head_commit IS NOT OLD.head_commit)
+  OR EXISTS (
+    SELECT 1 FROM agent_runs
+    WHERE id <> OLD.id AND (worktree_path = NEW.worktree_path OR branch = NEW.branch)
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'agent run workspace identity is immutable once assigned');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS agent_runs_v10_no_delete
+BEFORE DELETE ON agent_runs
+BEGIN
+  SELECT RAISE(ABORT, 'agent runs cannot be deleted');
+END`
+];
+
+const V10_RUN_EVENT_TRIGGER_DDL = [
+  `CREATE TRIGGER IF NOT EXISTS run_events_v10_no_replace_insert
+BEFORE INSERT ON run_events
+WHEN NEW.id IS NULL
+  OR length(trim(NEW.id)) = 0
+  OR EXISTS (
+    SELECT 1 FROM run_events
+    WHERE id = NEW.id
+       OR (mission_id = NEW.mission_id AND sequence = NEW.sequence)
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'run event identity or mission sequence already exists');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS run_events_v10_runtime_relation_insert
+BEFORE INSERT ON run_events
+WHEN NEW.runtime_agent_id IS NOT NULL AND NEW.run_id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'runtime subagent events require a parent run');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS run_events_v10_no_update
+BEFORE UPDATE ON run_events
+BEGIN
+  SELECT RAISE(ABORT, 'run events are append-only');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS run_events_v10_no_delete
+BEFORE DELETE ON run_events
+BEGIN
+  SELECT RAISE(ABORT, 'run events are append-only');
+END`
+];
+
+const V10_ARTIFACT_TRIGGER_DDL = [
+  `CREATE TRIGGER IF NOT EXISTS artifacts_v10_no_replace_insert
+BEFORE INSERT ON artifacts
+WHEN NEW.id IS NULL
+  OR length(trim(NEW.id)) = 0
+  OR EXISTS (SELECT 1 FROM artifacts WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'artifact identity already exists');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS artifacts_v10_storage_ref_insert
+BEFORE INSERT ON artifacts
+WHEN NEW.storage_kind = 'relative_path' AND (
+  instr(NEW.storage_ref, char(0)) > 0
+  OR substr(replace(NEW.storage_ref, char(92), '/'), 1, 1) = '/'
+  OR substr(replace(NEW.storage_ref, char(92), '/'), 2, 1) = ':'
+  OR replace(NEW.storage_ref, char(92), '/') = '..'
+  OR replace(NEW.storage_ref, char(92), '/') LIKE '../%'
+  OR replace(NEW.storage_ref, char(92), '/') LIKE '%/../%'
+  OR replace(NEW.storage_ref, char(92), '/') LIKE '%/..'
+)
+BEGIN
+  SELECT RAISE(ABORT, 'artifact relative path escapes the managed storage root');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS artifacts_v10_content_immutable_update
+BEFORE UPDATE OF
+  id, project_id, mission_id, run_id, artifact_type, name, storage_kind,
+  storage_ref, checksum_algorithm, checksum, size_bytes, mime_type, commit_id,
+  metadata_json, created_by, created_at
+ON artifacts
+WHEN NEW.id IS NOT OLD.id
+  OR NEW.project_id IS NOT OLD.project_id
+  OR NEW.mission_id IS NOT OLD.mission_id
+  OR NEW.run_id IS NOT OLD.run_id
+  OR NEW.artifact_type IS NOT OLD.artifact_type
+  OR NEW.name IS NOT OLD.name
+  OR NEW.storage_kind IS NOT OLD.storage_kind
+  OR NEW.storage_ref IS NOT OLD.storage_ref
+  OR NEW.checksum_algorithm IS NOT OLD.checksum_algorithm
+  OR NEW.checksum IS NOT OLD.checksum
+  OR NEW.size_bytes IS NOT OLD.size_bytes
+  OR NEW.mime_type IS NOT OLD.mime_type
+  OR NEW.commit_id IS NOT OLD.commit_id
+  OR NEW.metadata_json IS NOT OLD.metadata_json
+  OR NEW.created_by IS NOT OLD.created_by
+  OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+  SELECT RAISE(ABORT, 'artifact content identity is immutable');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS artifacts_v10_no_delete
+BEFORE DELETE ON artifacts
+BEGIN
+  SELECT RAISE(ABORT, 'artifacts cannot be deleted');
+END`
+];
+
+const V10_HUMAN_DECISION_TRIGGER_DDL = [
+  `CREATE TRIGGER IF NOT EXISTS human_decisions_v10_run_relation_insert
+BEFORE INSERT ON human_decisions
+WHEN EXISTS (SELECT 1 FROM human_decisions WHERE rowid = NEW.rowid AND run_id IS NOT NULL)
+  OR (NEW.type = 'run_recovery' AND NEW.run_id IS NULL)
+  OR (
+    NEW.run_id IS NOT NULL AND (
+      NEW.mission_id IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM agent_runs r
+        WHERE r.id = NEW.run_id
+          AND r.project_id = NEW.project_id
+          AND r.mission_id = NEW.mission_id
+          AND (NEW.type <> 'run_recovery' OR (
+            (NEW.task_id IS NULL OR NEW.task_id IS r.task_id)
+            AND (NEW.plan_id IS NULL OR NEW.plan_id IS r.plan_id)
+          ))
+      )
+    )
+)
+BEGIN
+  SELECT RAISE(ABORT, 'human decision run relation is inconsistent');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS human_decisions_v10_run_immutable_update
+BEFORE UPDATE ON human_decisions
+WHEN NEW.run_id IS NOT OLD.run_id OR NEW.rowid IS NOT OLD.rowid
+  OR (NEW.type = 'plan_approval' AND NEW.status = 'approved' AND EXISTS (
+    SELECT 1 FROM human_decisions d WHERE d.plan_id = NEW.plan_id
+      AND d.type = 'plan_approval' AND d.status = 'approved' AND d.id <> OLD.id
+      AND d.run_id IS NOT NULL
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'human decision run identity is immutable');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS human_decisions_v10_run_delete_guard
+BEFORE DELETE ON human_decisions
+WHEN OLD.run_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'human decisions linked to runs cannot be deleted');
+END`
+];
+
+const V10_HUMAN_RUN_COLUMN_DDL = `ALTER TABLE human_decisions ADD COLUMN run_id TEXT
+  REFERENCES agent_runs(id) ON DELETE RESTRICT
+  CHECK (run_id IS NULL OR length(trim(run_id)) > 0)`;
+
+const V10_HUMAN_INDEX_DDL = `CREATE INDEX IF NOT EXISTS idx_human_decisions_run_status
+  ON human_decisions(run_id, status)
+  WHERE run_id IS NOT NULL`;
+
+const V10_CORE_DDL = [
+  V10_AGENT_RUNS_DDL,
+  V10_RUN_EVENTS_DDL,
+  V10_ARTIFACTS_DDL,
+  ...V10_INDEX_DDL,
+  ...V10_AGENT_RUN_TRIGGER_DDL,
+  ...V10_RUN_EVENT_TRIGGER_DDL,
+  ...V10_ARTIFACT_TRIGGER_DDL
+].join(';\n\n');
+
+const V10_HUMAN_POST_COLUMN_DDL = [
+  V10_HUMAN_INDEX_DDL,
+  ...V10_HUMAN_DECISION_TRIGGER_DDL
+].join(';\n\n');
+
+const V10_EXPECTED_OBJECTS = [
+  { type: 'table', name: 'agent_runs', table: 'agent_runs', sql: V10_AGENT_RUNS_DDL },
+  { type: 'table', name: 'run_events', table: 'run_events', sql: V10_RUN_EVENTS_DDL },
+  { type: 'table', name: 'artifacts', table: 'artifacts', sql: V10_ARTIFACTS_DDL },
+  ...V10_INDEX_DDL.map((sql) => ({
+    type: 'index',
+    name: /INDEX IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(sql)?.[1],
+    table: /ON\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(sql)?.[1],
+    sql
+  })),
+  {
+    type: 'index',
+    name: 'idx_human_decisions_run_status',
+    table: 'human_decisions',
+    sql: V10_HUMAN_INDEX_DDL
+  },
+  ...[...V10_AGENT_RUN_TRIGGER_DDL, ...V10_RUN_EVENT_TRIGGER_DDL, ...V10_ARTIFACT_TRIGGER_DDL]
+    .map((sql) => ({
+      type: 'trigger',
+      name: /TRIGGER IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(sql)?.[1],
+      table: /(?:\r?\n|^)(?:BEFORE|AFTER)\s+(?:INSERT|UPDATE|DELETE)(?:\s+OF[\s\S]*?)?\s+ON\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(sql)?.[1],
+      sql
+    })),
+  ...V10_HUMAN_DECISION_TRIGGER_DDL.map((sql) => ({
+    type: 'trigger',
+    name: /TRIGGER IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(sql)?.[1],
+    table: /(?:\r?\n|^)(?:BEFORE|AFTER)\s+(?:INSERT|UPDATE|DELETE)(?:\s+OF[\s\S]*?)?\s+ON\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(sql)?.[1],
+    sql
+  }))
+];
+if (V10_EXPECTED_OBJECTS.some((object) => !object.name || !object.table)) {
+  throw new Error('Migration 10 internal object metadata is incomplete');
+}
+
+function normalizeSchemaSql(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/;$/, '')
+    .replace(/\s+IF NOT EXISTS\b/i, '');
+}
+
+function validateExistingV10Objects(db, { requireAll = false } = {}) {
+  for (const expected of V10_EXPECTED_OBJECTS) {
+    const rows = db.prepare(`
+      SELECT type, name, tbl_name, sql
+      FROM sqlite_master
+      WHERE name = ? COLLATE NOCASE
+    `).all(expected.name);
+    if (!rows.length) {
+      if (requireAll) throw new Error('数据库迁移 10 后置校验失败：缺少 ' + expected.name);
+      continue;
+    }
+    const row = rows[0];
+    if (
+      rows.length !== 1
+      || row.type !== expected.type
+      || row.tbl_name !== expected.table
+      || normalizeSchemaSql(row.sql) !== normalizeSchemaSql(expected.sql)
+    ) {
+      throw new Error(
+        `数据库迁移 10 前置校验失败：${expected.type} ${expected.name} 已存在但类型或结构与预期不兼容`
+      );
+    }
+  }
+}
+
+function validateHumanDecisionRunColumn(db, { requireForeignKeys = true } = {}) {
+  const columns = db.prepare('PRAGMA table_info(human_decisions)').all();
+  const column = columns.find((item) => item.name === 'run_id');
+  if (!column) return false;
+  if (column.type !== 'TEXT' || Number(column.notnull) !== 0 || column.dflt_value !== null) {
+    throw new Error('数据库迁移 10 前置校验失败：human_decisions.run_id 类型或可空语义不兼容');
+  }
+  const tableSql = db.prepare(`
+    SELECT sql FROM sqlite_master
+    WHERE type = 'table' AND name = 'human_decisions'
+  `).get()?.sql;
+  const requiredDefinition = 'run_id TEXT REFERENCES agent_runs(id) ON DELETE RESTRICT CHECK (run_id IS NULL OR length(trim(run_id)) > 0)';
+  if (!normalizeSchemaSql(tableSql).includes(requiredDefinition)) {
+    throw new Error('数据库迁移 10 前置校验失败：human_decisions.run_id 的非空 CHECK 约束不兼容');
+  }
+  if (requireForeignKeys) {
+    const foreignKeys = db.prepare('PRAGMA foreign_key_list(human_decisions)').all()
+      .filter((item) => item.from === 'run_id');
+    if (
+      foreignKeys.length !== 1
+      || foreignKeys[0].table !== 'agent_runs'
+      || foreignKeys[0].to !== 'id'
+      || foreignKeys[0].on_delete !== 'RESTRICT'
+    ) {
+      throw new Error('数据库迁移 10 前置校验失败：human_decisions.run_id 外键不兼容');
+    }
+  }
+  return true;
+}
+
 export function runMigrations(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`);
   const applied = new Set(db.prepare('SELECT version FROM schema_migrations').all().map((row) => Number(row.version)));
@@ -903,6 +1660,49 @@ export function runMigrations(db) {
         throw new Error(`数据库迁移 9 后置校验失败：缺少表 [${missingTables.join(', ')}]，缺少 tasks 列 [${missingTaskColumns.join(', ')}]`);
       }
       mark(9);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
+  if (!applied.has(10)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const humanTable = db.prepare(`
+        SELECT 1 AS found
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'human_decisions'
+      `).get();
+      if (!humanTable) {
+        throw new Error('数据库迁移 10 前置校验失败：缺少 Migration 9 的 human_decisions 表');
+      }
+      validateExistingV10Objects(db);
+      const hasHumanRunColumn = validateHumanDecisionRunColumn(db);
+
+      db.exec(V10_CORE_DDL);
+      if (!hasHumanRunColumn) db.exec(V10_HUMAN_RUN_COLUMN_DDL);
+      db.exec(V10_HUMAN_POST_COLUMN_DDL);
+
+      validateExistingV10Objects(db, { requireAll: true });
+      if (!validateHumanDecisionRunColumn(db)) {
+        throw new Error('数据库迁移 10 后置校验失败：缺少 human_decisions.run_id');
+      }
+      const integrityRows = db.prepare('PRAGMA integrity_check').all();
+      if (integrityRows.length !== 1 || integrityRows[0].integrity_check !== 'ok') {
+        throw new Error(
+          `数据库迁移 10 后置校验失败：integrity_check = ${integrityRows.map((row) => row.integrity_check).join(', ')}`
+        );
+      }
+      const foreignKeyViolations = db.prepare('PRAGMA foreign_key_check').all();
+      if (foreignKeyViolations.length) {
+        const details = foreignKeyViolations
+          .slice(0, 10)
+          .map((row) => `${row.table}#${row.rowid}->${row.parent}`)
+          .join(', ');
+        throw new Error(`数据库迁移 10 后置校验失败：foreign_key_check 发现违规 ${details}`);
+      }
+      mark(10);
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }

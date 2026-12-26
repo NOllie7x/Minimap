@@ -17,6 +17,9 @@ const tables = [
   'missions',
   'mission_plans',
   'human_decisions',
+  'agent_runs',
+  'run_events',
+  'artifacts',
   'tasks',
   'task_dependencies',
   'task_events',
@@ -31,6 +34,9 @@ const digestQueries = {
   missions: 'SELECT * FROM missions ORDER BY id',
   mission_plans: 'SELECT * FROM mission_plans ORDER BY id',
   human_decisions: 'SELECT * FROM human_decisions ORDER BY id',
+  agent_runs: 'SELECT * FROM agent_runs ORDER BY id',
+  run_events: 'SELECT * FROM run_events ORDER BY mission_id, sequence',
+  artifacts: 'SELECT * FROM artifacts ORDER BY id',
   tasks: 'SELECT * FROM tasks ORDER BY id',
   task_dependencies: 'SELECT * FROM task_dependencies ORDER BY id',
   task_events: 'SELECT * FROM task_events ORDER BY id',
@@ -52,7 +58,7 @@ const validate = (file) => {
     const foreignKeyViolations = database.prepare('PRAGMA foreign_key_check').all().length;
     if (foreignKeyViolations !== 0) throw new Error(`foreign_key_check failed with ${foreignKeyViolations} violation(s)`);
     const migrations = database.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version;
-    if (migrations < 9) throw new Error(`schema v9 is required for Mission restore drill; found v${migrations}`);
+    if (migrations < 10) throw new Error(`schema v10 is required for execution restore drill; found v${migrations}`);
     const leaseGeneration = database.prepare(`
       SELECT
         COUNT(*) AS count,
@@ -76,6 +82,12 @@ const validate = (file) => {
       ORDER BY name
     `).all().map((row) => row.name);
     if (v9GuardTriggers.length !== 30) throw new Error(`expected 30 v9 guard triggers, found ${v9GuardTriggers.length}`);
+    const v10GuardTriggers = database.prepare(`
+      SELECT name FROM sqlite_master
+      WHERE type = 'trigger' AND name GLOB '*_v10_*'
+      ORDER BY name
+    `).all().map((row) => row.name);
+    if (v10GuardTriggers.length !== 17) throw new Error(`expected 17 v10 guard triggers, found ${v10GuardTriggers.length}`);
     return {
       integrity,
       foreign_key_violations: foreignKeyViolations,
@@ -84,6 +96,7 @@ const validate = (file) => {
       lease_generation: leaseGeneration,
       triggers,
       v9_guard_triggers: v9GuardTriggers,
+      v10_guard_triggers: v10GuardTriggers,
       digests: digests(database)
     };
   } finally {
@@ -106,6 +119,7 @@ try {
   if (JSON.stringify(backup.lease_generation) !== JSON.stringify(restored.lease_generation)) throw new Error('restored lease generation summary differs from backup');
   if (JSON.stringify(backup.triggers) !== JSON.stringify(restored.triggers)) throw new Error('restored migration triggers differ from backup');
   if (JSON.stringify(backup.v9_guard_triggers) !== JSON.stringify(restored.v9_guard_triggers)) throw new Error('restored v9 guard triggers differ from backup');
+  if (JSON.stringify(backup.v10_guard_triggers) !== JSON.stringify(restored.v10_guard_triggers)) throw new Error('restored v10 guard triggers differ from backup');
   if (JSON.stringify(backup.digests) !== JSON.stringify(restored.digests)) throw new Error('restored table digests differ from backup');
   console.log(JSON.stringify({
     status: 'ok',
@@ -117,6 +131,7 @@ try {
     lease_generation: restored.lease_generation,
     triggers: restored.triggers,
     v9_guard_triggers: restored.v9_guard_triggers,
+    v10_guard_triggers: restored.v10_guard_triggers,
     digests_match: true,
     note: 'Drill used temporary files; the live database was not replaced.'
   }, null, 2));

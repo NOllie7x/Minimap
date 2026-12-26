@@ -588,7 +588,7 @@ try {
       columns: database.prepare('PRAGMA table_info(idempotency_keys)').all().map((row) => row.name),
       row: database.prepare('SELECT request_hash, request_id FROM idempotency_keys WHERE actor = ? AND key = ?').get('owner', 'owner:legacy-key')
     }));
-    expect(JSON.stringify(migrated.versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'v5 database upgrades through migration 9');
+    expect(JSON.stringify(migrated.versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 'v5 database upgrades through migration 10');
     expect(migrated.columns.includes('request_hash') && migrated.columns.includes('request_id'), 'Migration 6 adds both idempotency columns');
     expect(migrated.row.request_hash === null && migrated.row.request_id === null, 'Migration 6 preserves legacy rows without fabricating fingerprints');
 
@@ -613,7 +613,7 @@ try {
       runMigrations(database);
       const versions = database.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map((row) => row.version);
       const legacy = database.prepare('SELECT request_hash, request_id FROM idempotency_keys WHERE actor = ? AND key = ?').get('owner', 'owner:legacy-key');
-      expect(JSON.stringify(versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'Repeated migration execution is idempotent through migration 9');
+      expect(JSON.stringify(versions) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 'Repeated migration execution is idempotent through migration 10');
       expect(legacy.request_hash === null && legacy.request_id === null, 'Repeated migration preserves legacy row data');
       expect(database.prepare('PRAGMA integrity_check').get().integrity_check === 'ok', 'Migrated v5 database passes integrity_check');
       expect(database.prepare('PRAGMA foreign_key_check').all().length === 0, 'Migrated v5 database passes foreign_key_check');

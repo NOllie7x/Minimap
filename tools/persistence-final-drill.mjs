@@ -20,6 +20,9 @@ const tables = [
   'missions',
   'mission_plans',
   'human_decisions',
+  'agent_runs',
+  'run_events',
+  'artifacts',
   'tasks',
   'task_dependencies',
   'task_events',
@@ -47,6 +50,9 @@ function tableDigests(database) {
     ['missions', 'SELECT * FROM missions ORDER BY id'],
     ['mission_plans', 'SELECT * FROM mission_plans ORDER BY id'],
     ['human_decisions', 'SELECT * FROM human_decisions ORDER BY id'],
+    ['agent_runs', 'SELECT * FROM agent_runs ORDER BY id'],
+    ['run_events', 'SELECT * FROM run_events ORDER BY mission_id, sequence'],
+    ['artifacts', 'SELECT * FROM artifacts ORDER BY id'],
     ['tasks', 'SELECT * FROM tasks ORDER BY id'],
     ['task_dependencies', 'SELECT * FROM task_dependencies ORDER BY id'],
     ['task_events', 'SELECT * FROM task_events ORDER BY id'],
@@ -59,12 +65,14 @@ function tableDigests(database) {
   ]));
 }
 
+let openSourceDatabase = null;
 try {
   const database = new DatabaseSync(sourcePath);
+  openSourceDatabase = database;
   database.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
   database.exec(schema);
   const migrations = runMigrations(database);
-  expect(migrations.at(-1)?.version === 9, 'source database must be schema v9');
+  expect(migrations.at(-1)?.version === 10, 'source database must be schema v10');
 
   database.exec('BEGIN IMMEDIATE');
   try {
@@ -160,6 +168,80 @@ try {
       INSERT INTO task_dependencies(id, task_id, blocked_by_task_id, condition, created_at, resolved_at)
       VALUES (?, ?, ?, 'done', ?, NULL)
     `).run('dep_final', 'task_mission_b', 'task_mission_a', baseTime);
+    const profileSnapshot = {
+      snapshot_schema_version: 1,
+      profile_id: 'agent_final',
+      profile_version: 1,
+      name: 'Final Agent',
+      role: 'developer',
+      provider: 'deepseek',
+      executor_type: 'cli',
+      model: 'model-final',
+      reasoning_level: 'high',
+      capabilities: { native_subagents: 'unknown' },
+      permission_scope: { write: ['src/**'] },
+      budget: { tokens: 1000 },
+      credential_ref: 'env:FINAL_AGENT_KEY'
+    };
+    database.prepare(`
+      INSERT INTO agent_runs(
+        id, project_id, mission_id, task_id, plan_id, agent_profile_id, run_type,
+        attempt, logical_run_key, provider, executor_type, model, reasoning_level,
+        agent_profile_version, profile_snapshot_json, state, version, created_at,
+        updated_at, started_at, ended_at, last_heartbeat_at, exit_code, failure_code,
+        failure_summary, executor_session_id, process_id, worker_id, lease_owner,
+        lease_expires_at, lease_generation, workspace_mode, worktree_path, branch,
+        base_commit, head_commit, workspace_summary_json, execution_log_ref
+      ) VALUES (
+        'run_final', 'prj_final', 'mis_final', 'task_mission_a', 'plan_final',
+        'agent_final', 'execution', 1, 'workstream:task_mission_a', 'deepseek', 'cli',
+        'model-final', 'high', 1, ?, 'running', 2, ?, ?, ?, NULL, ?, NULL, NULL,
+        NULL, 'session-final', 4242, 'worker-final', 'worker-a', ?, 1, 'write',
+        '/workspace/final/worktrees/run_final', 'minimap/final/run-final', 'base-commit',
+        NULL, '{"dirty":false}', 'logs/run_final.log'
+      )
+    `).run(
+      JSON.stringify(profileSnapshot), baseTime, baseTime, baseTime, baseTime, future
+    );
+    database.prepare(`
+      INSERT INTO human_decisions(
+        id, project_id, mission_id, plan_id, task_id, related_peer_ask_id,
+        type, status, title, question, context_json, options_json, risk_level,
+        requested_by, requested_at, expires_at, resolution_json, resolved_by,
+        resolved_at, run_id
+      ) VALUES ('dec_final_run', 'prj_final', 'mis_final', NULL, NULL, NULL,
+        'run_recovery', 'pending', 'Verify run recovery', 'Recover the final run?',
+        '{}', '["retry","cancel"]', 'high', 'supervisor', ?, NULL,
+        NULL, NULL, NULL, 'run_final')
+    `).run(baseTime);
+    database.prepare(`
+      INSERT INTO run_events(
+        id, project_id, mission_id, run_id, runtime_agent_id, type, sequence,
+        source, source_runtime, summary, payload_json, created_at, request_id
+      ) VALUES
+        ('evt_run_final_1', 'prj_final', 'mis_final', NULL, NULL,
+          'mission.plan_approved', 1, 'server', NULL, 'Final plan approved',
+          '{"plan_id":"plan_final"}', ?, 'req_final_event1'),
+        ('evt_run_final_2', 'prj_final', 'mis_final', 'run_final', 'native-subagent-final',
+          'subagent.created', 2, 'runtime_subagent', 'deepseek', 'Native subagent created',
+          '{"depth":1}', ?, 'req_final_event2')
+    `).run(baseTime, baseTime);
+    database.prepare(`
+      INSERT INTO artifacts(
+        id, project_id, mission_id, run_id, artifact_type, name, storage_kind,
+        storage_ref, checksum_algorithm, checksum, size_bytes, mime_type, commit_id,
+        metadata_json, verification_status, verification_result_json, verified_at,
+        created_by, created_at
+      ) VALUES
+        ('art_final_patch', 'prj_final', 'mis_final', 'run_final', 'implementation',
+          'Final implementation patch', 'relative_path', 'artifacts/run_final/change.patch',
+          'sha256', ?, 4096, 'text/x-diff', 'commit-final', '{}', 'pending', NULL, NULL,
+          'worker-final', ?),
+        ('art_final_report', 'prj_final', 'mis_final', NULL, 'test_report',
+          'Final verification report', 'relative_path', 'artifacts/mission/test-report.json',
+          'sha256', ?, 512, 'application/json', NULL, '{"suite":"final"}', 'verified',
+          '{"ok":true}', ?, 'owner', ?)
+    `).run('3'.repeat(64), baseTime, '4'.repeat(64), baseTime, baseTime);
 
     const insertEvent = database.prepare(
       'INSERT INTO task_events(id, task_id, action, actor, at, from_state, to_state, note, context_json, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -191,17 +273,21 @@ try {
       && sourceCounts.agent_profiles === 1
       && sourceCounts.missions === 1
       && sourceCounts.mission_plans === 1
-      && sourceCounts.human_decisions === 1
+     && sourceCounts.human_decisions === 2
+     && sourceCounts.agent_runs === 1
+     && sourceCounts.run_events === 2
+     && sourceCounts.artifacts === 2
       && sourceCounts.tasks === 5
       && sourceCounts.task_dependencies === 1
       && sourceCounts.task_events === 4
       && sourceCounts.memberships === 1
       && sourceCounts.peer_asks === 1
       && sourceCounts.idempotency_keys === 1,
-    'source database contains representative legacy and v9 Mission data'
+    'source database contains representative legacy, v9 Mission, and v10 execution data'
   );
   const sourceDigests = tableDigests(database);
   database.close();
+  openSourceDatabase = null;
 
   const childEnv = {
     ...process.env,
@@ -224,7 +310,7 @@ try {
   runTool('tools/restore.mjs', [backupPath], { ...childEnv, MINIMAP_DB_FILE: restoredPath });
   const drillOutput = runTool('tools/restore-drill.mjs', [], { ...childEnv, MINIMAP_DB_FILE: restoredPath });
   const drill = JSON.parse(drillOutput);
-  expect(drill.status === 'ok' && drill.schema_version === 9 && drill.digests_match === true, 'restore drill reports schema v9 and matching digests');
+  expect(drill.status === 'ok' && drill.schema_version === 10 && drill.digests_match === true, 'restore drill reports schema v10 and matching digests');
 
   const restored = new DatabaseSync(restoredPath, { readOnly: true });
   try {
@@ -233,6 +319,7 @@ try {
     const restoredMigrations = restored.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map((row) => row.version);
     const restoredTriggers = restored.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'tasks_lease_generation_integer_%' ORDER BY name").all().map((row) => row.name);
     const restoredV9Triggers = restored.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '*_v9_*' ORDER BY name").all().map((row) => row.name);
+    const restoredV10Triggers = restored.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '*_v10_*' ORDER BY name").all().map((row) => row.name);
     const leaseRows = restored.prepare('SELECT id, lease_owner, lease_generation FROM tasks ORDER BY id').all();
     const leaseGenerationById = Object.fromEntries(leaseRows.map((row) => [row.id, row.lease_generation]));
     const idempotency = restored.prepare('SELECT key, request_hash, request_id, body_json FROM idempotency_keys WHERE actor = ? AND key = ?').get('owner', 'owner:final-idem');
@@ -243,9 +330,10 @@ try {
     expect(integrity === 'ok' && fkViolations === 0, 'restored database passes integrity and foreign key checks');
     expect(JSON.stringify(restoredCounts) === JSON.stringify(sourceCounts), 'restored row counts match source');
     expect(JSON.stringify(restoredDigests) === JSON.stringify(sourceDigests), 'restored table digests match source');
-    expect(JSON.stringify(restoredMigrations) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9]), 'restored database has migration versions 1 through 9');
+    expect(JSON.stringify(restoredMigrations) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 'restored database has migration versions 1 through 10');
     expect(JSON.stringify(restoredTriggers) === JSON.stringify(['tasks_lease_generation_integer_insert', 'tasks_lease_generation_integer_update']), 'restored database keeps Migration 8 triggers');
     expect(restoredV9Triggers.length === 30, 'restored database keeps all 30 v9 guard triggers');
+    expect(restoredV10Triggers.length === 17, 'restored database keeps all 17 v10 guard triggers');
     expect(leaseGenerationById.task_final_0 === 0 && leaseGenerationById.task_final_lease === 3 && leaseGenerationById.task_final_archive === 7 && leaseGenerationById.task_mission_a === 0 && leaseGenerationById.task_mission_b === 0, 'restored Lease generations are intact');
     expect(idempotency.request_hash.length === 64 && idempotency.request_id === 'req_final_idem' && JSON.parse(idempotency.body_json).receipt === 'rcpt_final', 'restored idempotency record is intact');
     expect(JSON.stringify(eventRequestIds) === JSON.stringify(['req_final_1', 'req_final_2', 'req_final_3', 'req_final_4']), 'restored event request_ids are intact');
@@ -255,6 +343,60 @@ try {
     expect(restoredPlan.status === 'approved' && restoredPlan.approval_decision_id === 'dec_final' && restoredPlan.plan_hash === '2'.repeat(64), 'restored approved Plan and Decision link are intact');
     expect(restoredDecision.type === 'plan_approval' && restoredDecision.status === 'approved' && restoredDecision.resolved_by === 'owner', 'restored Human Decision is intact');
     expect(restoredDependency.task_id === 'task_mission_b' && restoredDependency.blocked_by_task_id === 'task_mission_a' && restoredDependency.condition === 'done', 'restored Mission dependency is intact');
+    const restoredRun = restored.prepare(`
+      SELECT state, logical_run_key, provider, model, profile_snapshot_json,
+             workspace_mode, worktree_path, branch, lease_generation
+      FROM agent_runs WHERE id = 'run_final'
+    `).get();
+    const restoredRunEvents = restored.prepare(`
+      SELECT id, run_id, runtime_agent_id, sequence
+      FROM run_events WHERE mission_id = 'mis_final' ORDER BY sequence
+    `).all();
+    const restoredArtifacts = restored.prepare(`
+      SELECT id, run_id, checksum, verification_status
+      FROM artifacts WHERE mission_id = 'mis_final' ORDER BY id
+    `).all();
+    const restoredRunDecision = restored.prepare(`
+      SELECT type, status, run_id FROM human_decisions WHERE id = 'dec_final_run'
+    `).get();
+    expect(
+      restoredRun.state === 'running'
+        && restoredRun.logical_run_key === 'workstream:task_mission_a'
+        && restoredRun.provider === 'deepseek'
+        && restoredRun.model === 'model-final'
+        && JSON.parse(restoredRun.profile_snapshot_json).credential_ref === 'env:FINAL_AGENT_KEY'
+        && restoredRun.workspace_mode === 'write'
+        && restoredRun.worktree_path === '/workspace/final/worktrees/run_final'
+        && restoredRun.branch === 'minimap/final/run-final'
+        && restoredRun.lease_generation === 1,
+      'restored Agent Run configuration, snapshot, workspace, and Run Lease are intact'
+    );
+    expect(
+      restoredRunEvents.length === 2
+        && restoredRunEvents[0].id === 'evt_run_final_1'
+        && restoredRunEvents[0].run_id === null
+        && restoredRunEvents[1].run_id === 'run_final'
+        && restoredRunEvents[1].runtime_agent_id === 'native-subagent-final'
+        && restoredRunEvents[1].sequence === 2,
+      'restored Mission and Runtime Subagent Run Events are intact and ordered'
+    );
+    expect(
+      restoredArtifacts.length === 2
+        && restoredArtifacts[0].id === 'art_final_patch'
+        && restoredArtifacts[0].run_id === 'run_final'
+        && restoredArtifacts[0].checksum === '3'.repeat(64)
+        && restoredArtifacts[0].verification_status === 'pending'
+        && restoredArtifacts[1].id === 'art_final_report'
+        && restoredArtifacts[1].run_id === null
+        && restoredArtifacts[1].verification_status === 'verified',
+      'restored run-level and Mission-level Artifacts are intact'
+    );
+    expect(
+      restoredRunDecision.type === 'run_recovery'
+        && restoredRunDecision.status === 'pending'
+        && restoredRunDecision.run_id === 'run_final',
+      'restored Human Decision optional Run relation is intact'
+    );
 
     const writableRestored = new DatabaseSync(restoredPath);
     writableRestored.exec('PRAGMA foreign_keys = ON');
@@ -273,6 +415,27 @@ try {
         planGuard = true;
       }
       expect(planGuard && JSON.parse(writableRestored.prepare('SELECT plan_json FROM mission_plans WHERE id = ?').get('plan_final').plan_json).goal === 'Verify Mission persistence', 'restored Plan immutable guard remains effective');
+      let runGuard = false;
+      try {
+        writableRestored.prepare('UPDATE agent_runs SET provider = ? WHERE id = ?').run('changed', 'run_final');
+      } catch {
+        runGuard = true;
+      }
+      expect(runGuard && writableRestored.prepare('SELECT provider FROM agent_runs WHERE id = ?').get('run_final').provider === 'deepseek', 'restored Agent Run immutable guard remains effective');
+      let eventGuard = false;
+      try {
+        writableRestored.prepare('DELETE FROM run_events WHERE id = ?').run('evt_run_final_2');
+      } catch {
+        eventGuard = true;
+      }
+      expect(eventGuard && writableRestored.prepare('SELECT COUNT(*) AS count FROM run_events').get().count === 2, 'restored Run Event append-only guard remains effective');
+      let artifactGuard = false;
+      try {
+        writableRestored.prepare('UPDATE artifacts SET checksum = ? WHERE id = ?').run('5'.repeat(64), 'art_final_patch');
+      } catch {
+        artifactGuard = true;
+      }
+      expect(artifactGuard && writableRestored.prepare('SELECT checksum FROM artifacts WHERE id = ?').get('art_final_patch').checksum === '3'.repeat(64), 'restored Artifact content identity guard remains effective');
       expect(writableRestored.prepare('PRAGMA integrity_check').get().integrity_check === 'ok', 'restored database remains intact after negative guard checks');
       expect(writableRestored.prepare('PRAGMA foreign_key_check').all().length === 0, 'restored database remains free of foreign key violations');
     } finally {
@@ -281,14 +444,15 @@ try {
 
     console.log(JSON.stringify({
       status: 'ok',
-      source_schema_version: 9,
-      restored_schema_version: 9,
+      source_schema_version: 10,
+      restored_schema_version: 10,
       integrity,
       foreign_key_violations: fkViolations,
       counts: restoredCounts,
       lease_generations: leaseGenerationById,
       triggers: restoredTriggers,
       v9_guard_trigger_count: restoredV9Triggers.length,
+      v10_guard_trigger_count: restoredV10Triggers.length,
       digests_match: true,
       negative_constraints: 'ok',
       backup_tool: 'tools/backup.mjs',
@@ -299,5 +463,8 @@ try {
     restored.close();
   }
 } finally {
+  if (openSourceDatabase) {
+    try { openSourceDatabase.close(); } catch { /* preserve original error */ }
+  }
   await rm(directory, { recursive: true, force: true });
 }
