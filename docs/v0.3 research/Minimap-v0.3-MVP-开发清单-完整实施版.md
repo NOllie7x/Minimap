@@ -236,43 +236,45 @@ schema，复用已有实体和字段；不要仅为满足命名而重复建立�
 
 ### 3.1 Runtime Capability Matrix
 
+> **子阶段 2.1 验收记录（2026-12-26）：** 见[Runtime 能力矩阵验收报告](../runtime-capability-matrix-report.md)与 [ADR-0003](../adr/0003-runtime-capability-evidence.md)。后端已实现 16 项能力声明、三态证据门槛、Profile/Run 不可变绑定、Codex 离线探测和 Runtime Matrix 命令。本节 17 项已验收；最后一项前端未知/聚合展示保留至阶段 10，不提前勾选。
+
 不同 Provider、CLI 和 API Runtime
 的能力不应被假设为完全一致。建立统一能力声明，至少覆盖：
 
--   [ ] Native Subagents：是否支持原生子 Agent。
+-   [x] Native Subagents：是否支持原生子 Agent。
 
--   [ ] Subagent Model Override：是否允许子 Agent 使用不同模型。
+-   [x] Subagent Model Override：是否允许子 Agent 使用不同模型。
 
--   [ ] Context Isolation：是否提供独立上下文。
+-   [x] Context Isolation：是否提供独立上下文。
 
--   [ ] Filesystem Semantics：子 Agent 是否共享父 Agent 文件系统。
+-   [x] Filesystem Semantics：子 Agent 是否共享父 Agent 文件系统。
 
--   [ ] MCP：是否支持 MCP 工具。
+-   [x] MCP：是否支持 MCP 工具。
 
--   [ ] Function Tools：是否支持自定义函数工具。
+-   [x] Function Tools：是否支持自定义函数工具。
 
--   [ ] Event Stream：是否提供结构化事件或子 Agent 事件。
+-   [x] Event Stream：是否提供结构化事件或子 Agent 事件。
 
--   [ ] Interrupt：是否支持中断。
+-   [x] Interrupt：是否支持中断。
 
--   [ ] Resume：是否支持恢复会话。
+-   [x] Resume：是否支持恢复会话。
 
--   [ ] Usage Reporting：是否提供 Token / 费用数据。
+-   [x] Usage Reporting：是否提供 Token / 费用数据。
 
--   [ ] Streaming：是否支持流式输出。
+-   [x] Streaming：是否支持流式输出。
 
--   [ ] Sandbox / Permission：是否提供可配置执行权限。
+-   [x] Sandbox / Permission：是否提供可配置执行权限。
 
--   [ ] Rate Limit：是否有 Provider 并发或速率限制。
+-   [x] Rate Limit：是否有 Provider 并发或速率限制。
 
--   [ ] 能力值至少区分
+-   [x] 能力值至少区分
     `supported`、`unsupported`、`unknown`，不得把未知当作支持。
 
--   [ ] 能力声明绑定 Provider、Executor 类型和版本，必要时绑定模型。
+-   [x] 能力声明绑定 Provider、Executor 类型和版本，必要时绑定模型。
 
--   [ ] 通过官方文档与实际探测验证关键能力。
+-   [x] 通过官方文档与实际探测验证关键能力。
 
--   [ ] 不根据模型名称推断 Subagent、工具或执行环境能力。
+-   [x] 不根据模型名称推断 Subagent、工具或执行环境能力。
 
 -   [ ] 对能力不可观测的 Runtime，在 UI 中显示未知或聚合状态，不伪造内部
     Agent 树。

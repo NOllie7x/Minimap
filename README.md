@@ -10,6 +10,18 @@ Minimap 是供开发者与编程代理协作的本地任务工作台。它把任
 
 产品负责人已确认[八页静态稿与设计规范](docs/design/v0.3/README.md)为 v0.3 正式前端设计基线。实施时对照[逐页交互](docs/design/v0.3/interactions.md)和[还原验收清单](docs/design/v0.3/acceptance.md)。这些文档描述目标界面，当前应用的运行方式不变。
 
+## Runtime 能力矩阵
+
+v0.3 子阶段 2.1 已建立后端 Runtime 能力矩阵。当前登记 16 项能力，每项分别保存官方文档证据与实际探测证据，并只以 `supported`、`unsupported`、`unknown` 表示结论；缺少文档、只有接口探测、证据冲突或 Runtime 版本变化都不会被当成支持。Agent Profile 不能自行提供探测结果，创建 Run 时会在事务中复核能力指纹并固化不可变快照。Schema 仍为 v11，该功能没有数据库迁移，也不改变旧 API、Worker 和 MCP 调用方式。
+
+```powershell
+npm run runtime:matrix
+npm run runtime:matrix -- --json
+npm run runtime:matrix -- --probe-codex C:\path\to\codex.exe
+```
+
+`--probe-codex` 是操作员主动执行的隔离离线检查，不携带模型凭证、不调用付费模型，也不会自动改写服务端目录。当前只有 Codex 的 MCP 配置回环达到行为证据；JSONL、resume、subagent 开关和 sandbox 选项仅为接口证据，真实 MCP 调用、模型执行、Subagent 与恢复行为仍保持未知。详见 [Runtime 能力矩阵验收报告](docs/runtime-capability-matrix-report.md) 和 [ADR-0003](docs/adr/0003-runtime-capability-evidence.md)。
+
 ## 环境与启动
 
 - Node.js 24（使用内置 `node:sqlite`，无需第三方运行依赖）
@@ -129,7 +141,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC 和 Worker 测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker 和 Runtime 能力矩阵等 23 组测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 `npm run benchmark:hydrate` 使用独立临时数据库运行 `hydrateState()` 性能基线，不纳入默认 `npm test`；报告见 `docs/hydrate-benchmark-report.md`。
 
