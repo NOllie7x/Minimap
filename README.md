@@ -133,4 +133,4 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 `npm run benchmark:hydrate` 使用独立临时数据库运行 `hydrateState()` 性能基线，不纳入默认 `npm test`；报告见 `docs/hydrate-benchmark-report.md`。
 
-`npm run verify:persistence` 在独立 Schema v8 临时数据库上执行备份、恢复和摘要校验。持久化重构最终验收报告见 `docs/persistence-refactor-final-report.md`，当前等待用户确认正式关闭。
+`node tools/data-layer-acceptance-test.mjs` 在临时目录演练 v8 备份升级、决策重试、审批回滚和派发恢复，已纳入 `npm test`。`npm run verify:persistence` 另用 v11 样本验证备份、还原、全部 20 张表的摘要和约束。两项均不读写默认业务库。详见 [v0.3 数据层验收报告](docs/mission-data-layer-acceptance.md) 和[已关闭的增量持久化重构](docs/adr/0002-incremental-persistence.md)。

@@ -152,78 +152,80 @@ Project
 
 ## 2. 阶段 1：数据层与领域模型
 
+> **子阶段 1.6 的数据层验收记录**见[交付报告](../mission-data-layer-acceptance.md)。本节未勾选的 5 项含跨阶段要求。已验证的仓储能力和后续责任分别列在报告中，不能据此推断服务、执行器或界面已经交付。
+
 ### 2.1 数据模型设计
 
 先检查现有
 schema，复用已有实体和字段；不要仅为满足命名而重复建立语义相同的表。
 
--   [ ] 明确 Project
+-   [x] 明确 Project
     的持久化方式；若当前系统只有本地单项目配置，定义其后续可扩展的数据边界。
--   [ ] 新增或扩展 `missions`：至少包含
+-   [x] 新增或扩展 `missions`：至少包含
     `project_id`、`goal`、`state`、`workspace_root`、`base_commit`、`lead_agent_id`、`concurrency_limit`、创建与更新时间。
--   [ ] 新增或扩展 `agent_profiles`：至少包含
+-   [x] 新增或扩展 `agent_profiles`：至少包含
     `name`、`provider`、`executor_type`、`model`、`reasoning_level`、`role`、`capabilities`、`permission_scope`、预算配置和凭证引用。
--   [ ] 新增 `mission_plans`：包含
+-   [x] 新增 `mission_plans`：包含
     `mission_id`、`plan_json`、`schema_version`、`status`、`version`、`plan_hash`、`approved_by`、`approved_at`、`validation_result`、创建时间。
--   [ ] 新增或扩展 `agent_runs`：包含
+-   [x] 新增或扩展 `agent_runs`：包含
     `mission_id`、`workstream/task_id`、`agent_profile_id`、`attempt`、`state`、`provider`、`model_snapshot`、`executor_session_id`、`workspace`、`branch`、`base_commit`、`head_commit`、`lease_expires_at`、开始和结束时间。
--   [ ] 新增或扩展 `run_events`：包含
+-   [x] 新增或扩展 `run_events`：包含
     `event_id`、`mission_id`、`run_id`、`parent_run_id` 或 Runtime
     Subagent
     ID、`type`、`summary`、`payload`、`sequence`、`source_runtime`、`timestamp`。
--   [ ] 新增或扩展 `artifacts`：包含
+-   [x] 新增或扩展 `artifacts`：包含
     `mission_id`、`run_id`、`type`、`path`
     或存储引用、`checksum`、`size`、`mime_type`、`commit_id`、`metadata`、验证状态。
--   [ ] 新增 `task_dependencies`
+-   [x] 新增 `task_dependencies`
     或扩展现有依赖关系；确保依赖关系可以映射到 Workstream。
--   [ ] 扩展 `peer_asks` 或建立
+-   [x] 扩展 `peer_asks` 或建立
     `human_decisions`，明确人工决策的类型、请求状态、决策结果、关联
     Mission / Run、请求和解决时间。
--   [ ] 保留旧 Task 的 `mission_id = NULL` 兼容路径。
--   [ ] 明确 Workstream 是否直接复用现有
+-   [x] 保留旧 Task 的 `mission_id = NULL` 兼容路径。
+-   [x] 明确 Workstream 是否直接复用现有
     Task；如复用，禁止建立第二套无法同步的 Workstream 状态。
--   [ ] 明确 Project、Mission、Task、Agent Profile、Run、Event、Artifact
+-   [x] 明确 Project、Mission、Task、Agent Profile、Run、Event、Artifact
     之间的外键关系。
 
 ### 2.2 数据约束与索引
 
--   [ ] 启用并验证 SQLite 外键约束。
--   [ ] 为所有关键关系设置适当的外键和删除策略。
--   [ ] 为
+-   [x] 启用并验证 SQLite 外键约束。
+-   [x] 为所有关键关系设置适当的外键和删除策略。
+-   [x] 为
     `missions.state`、`agent_runs.mission_id/state`、`run_events.mission_id/sequence`、`artifacts.mission_id/run_id`
     建立必要索引。
--   [ ] 为 Run Attempt 建立唯一性约束，避免同一执行尝试重复创建。
--   [ ] 为事件 ID 和 Mission 事件序列建立唯一性约束。
--   [ ] 为同一 Mission 下的 Plan Version 建立唯一性约束。
+-   [x] 为 Run Attempt 建立唯一性约束，避免同一执行尝试重复创建。
+-   [x] 为事件 ID 和 Mission 事件序列建立唯一性约束。
+-   [x] 为同一 Mission 下的 Plan Version 建立唯一性约束。
 -   [ ] 对 JSON 字段执行 schema 校验，不把任意 JSON 当作可信业务对象。
 -   [ ] 定义时间统一使用 UTC 存储，前端按本地时区展示。
--   [ ] 明确关键记录的保留、归档和删除策略。
+-   [x] 明确关键记录的保留、归档和删除策略。
 
 ### 2.3 快照、幂等与事务
 
--   [ ] Agent Run 创建时保存 Agent Profile
+-   [x] Agent Run 创建时保存 Agent Profile
     的不可变配置快照，避免后续修改 Profile 改变历史 Run 的解释。
 -   [ ] 快照包含 Provider、Model、Reasoning
     Level、Executor、工具、权限、预算和 Runtime 能力版本；不包含明文 API
     Key。
 -   [ ] Mission Start、Run Dispatch、Synthesis、Human Decision
     等写操作支持幂等请求。
--   [ ] 定义 `idempotency_key` 的作用域、过期策略和重复请求响应。
--   [ ] 数据库状态变更与待执行 Dispatch
+-   [x] 定义 `idempotency_key` 的作用域、过期策略和重复请求响应。
+-   [x] 数据库状态变更与待执行 Dispatch
     记录采用可靠事务边界；避免数据库显示已派发但进程没有启动，或进程启动却没有对应
     Run 记录。
 -   [ ] 关键状态变更和对应事件在同一事务中落库，或采用可靠 Outbox 机制。
--   [ ] 不允许通过全量重写旧表的方式迁移新字段。
+-   [x] 不允许通过全量重写旧表的方式迁移新字段。
 
 ### 2.4 迁移与回滚
 
--   [ ] 新表和新字段采用增量迁移。
--   [ ] 每个迁移有明确版本号、前置条件和后置校验。
--   [ ] 迁移脚本可重复执行或明确检测重复执行。
--   [ ] 迁移失败不会留下半完成的数据状态。
--   [ ] 提供旧数据回填和一致性校验脚本。
--   [ ] 对无法安全反向迁移的操作，提供明确的前向修复方案。
--   [ ] 在备份副本上完成迁移和恢复演练。
+-   [x] 新表和新字段采用增量迁移。
+-   [x] 每个迁移有明确版本号、前置条件和后置校验。
+-   [x] 迁移脚本可重复执行或明确检测重复执行。
+-   [x] 迁移失败不会留下半完成的数据状态。
+-   [x] 提供旧数据回填和一致性校验脚本。
+-   [x] 对无法安全反向迁移的操作，提供明确的前向修复方案。
+-   [x] 在备份副本上完成迁移和恢复演练。
 
 **阶段验收：**
 新旧数据关系明确；迁移可重复执行；旧数据不丢失；外键、索引、唯一约束和幂等性测试通过。
