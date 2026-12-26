@@ -12,6 +12,7 @@
 //   in-memory state from the database.
 
 import { randomUUID } from 'node:crypto';
+import { createExecutionRepository } from './execution-repository.js';
 import {
   canonicalJson,
   hashMissionPlan,
@@ -198,6 +199,7 @@ const MISSION_STATES = new Set([
 ]);
 const PLAN_STATUSES = new Set(['draft', 'valid', 'invalid', 'approved', 'rejected', 'superseded']);
 const GENERIC_DECISION_TYPES = new Set([
+  'run_recovery',
   'clarification',
   'scope_conflict',
   'budget_override',
@@ -205,7 +207,7 @@ const GENERIC_DECISION_TYPES = new Set([
   'synthesis_exception',
   'final_acceptance'
 ]);
-const ALL_DECISION_TYPES = new Set(['plan_approval', 'run_recovery', ...GENERIC_DECISION_TYPES]);
+const ALL_DECISION_TYPES = new Set(['plan_approval', ...GENERIC_DECISION_TYPES]);
 const DECISION_STATUSES = new Set(['pending', 'approved', 'rejected', 'expired', 'cancelled']);
 const RESOLUTION_OUTCOMES = new Set(['approved', 'rejected', 'cancelled', 'expired']);
 const RISK_LEVELS = new Set(['low', 'medium', 'high', 'critical']);
@@ -525,6 +527,7 @@ function mapHumanDecisionRow(row) {
     missionId: row.mission_id ?? null,
     planId: row.plan_id ?? null,
     taskId: row.task_id ?? null,
+    runId: row.run_id ?? null,
     relatedPeerAskId: row.related_peer_ask_id ?? null,
     type: row.type,
     status: row.status,
@@ -708,13 +711,17 @@ export function createRepository({ database, clock = () => new Date() }) {
     const missionId = optionalNonEmptyString(input.missionId, 'missionId', 'INVALID_DECISION');
     const planId = optionalNonEmptyString(input.planId, 'planId', 'INVALID_DECISION');
     const taskId = optionalNonEmptyString(input.taskId, 'taskId', 'INVALID_DECISION');
+    const runId = optionalNonEmptyString(input.runId, 'runId', 'INVALID_DECISION');
     const relatedPeerAskId = optionalNonEmptyString(input.relatedPeerAskId, 'relatedPeerAskId', 'INVALID_DECISION');
     const type = requireNonEmptyString(input.type, 'type', 'INVALID_DECISION');
     if (!allowedTypes.has(type)) {
       throw invalidArgument('UNSUPPORTED_DECISION_TYPE', `本阶段不支持该 Human Decision 类型：${type}`);
     }
-    if ((planId || taskId) && !missionId) {
-      throw invalidArgument('INVALID_DECISION', '关联 Plan 或 Task 的 Decision 必须提供 missionId');
+    if (type === 'run_recovery' && !runId) {
+      throw invalidArgument('INVALID_DECISION', '恢复决策必须关联 Run');
+    }
+    if ((planId || taskId || runId) && !missionId) {
+      throw invalidArgument('INVALID_DECISION', '关联 Plan、Task 或 Run 的 Decision 必须提供 missionId');
     }
     if (input.status !== undefined && input.status !== 'pending') {
       throw invalidArgument('INVALID_DECISION', 'Human Decision 创建状态只能为 pending');
@@ -743,6 +750,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       missionId,
       planId,
       taskId,
+      runId,
       relatedPeerAskId,
       type,
       title,
@@ -764,6 +772,16 @@ export function createRepository({ database, clock = () => new Date() }) {
           projectId: common.projectId,
           missionId: common.missionId
         });
+      }
+    }
+    if (common.runId) {
+      const run = database.prepare(`SELECT task_id, plan_id FROM agent_runs
+        WHERE project_id=? AND mission_id=? AND id=?`).get(common.projectId, common.missionId, common.runId);
+      if (!run) throw repositoryError(404, 'RUN_NOT_FOUND', '当前 Mission 下不存在该 Run');
+      if (common.type === 'run_recovery' && (
+        (common.taskId && common.taskId !== run.task_id) || (common.planId && common.planId !== run.plan_id)
+      )) {
+        throw repositoryError(409, 'DECISION_RELATION_MISMATCH', '恢复决策与 Run 的目标不一致');
       }
     }
     let taskRow = null;
@@ -1565,12 +1583,12 @@ export function createRepository({ database, clock = () => new Date() }) {
       const optionsJson = canonicalJson(common.options);
       uow.add(
         `INSERT INTO human_decisions (
-          id, project_id, mission_id, plan_id, task_id, related_peer_ask_id,
+          id, project_id, mission_id, plan_id, task_id, run_id, related_peer_ask_id,
           type, status, title, question, context_json, options_json, risk_level,
           requested_by, requested_at, expires_at, resolution_json, resolved_by, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
         [
-          id, common.projectId, common.missionId, common.planId, common.taskId,
+          id, common.projectId, common.missionId, common.planId, common.taskId, common.runId,
           common.relatedPeerAskId, common.type, common.title, common.question,
           contextJson, optionsJson, common.riskLevel, common.requestedBy,
           requestedAt, common.expiresAt
@@ -1582,6 +1600,7 @@ export function createRepository({ database, clock = () => new Date() }) {
         mission_id: common.missionId,
         plan_id: common.planId,
         task_id: common.taskId,
+        run_id: common.runId,
         related_peer_ask_id: common.relatedPeerAskId,
         type: common.type,
         status: 'pending',
@@ -1611,6 +1630,7 @@ export function createRepository({ database, clock = () => new Date() }) {
     requireProject(projectId);
     if (missionId) requireMission(projectId, missionId);
     const row = decisionRow(projectId, missionId, decisionId);
+    if (row && hasOwn(input, 'runId') && (row.run_id ?? null) !== input.runId) return null;
     return row ? mapHumanDecisionRow(row) : null;
   }
 
@@ -1631,6 +1651,11 @@ export function createRepository({ database, clock = () => new Date() }) {
     if (missionId) requireMission(projectId, missionId);
     const clauses = ['project_id = ?', 'mission_id IS ?'];
     const values = [projectId, missionId];
+    if (input.runId !== undefined) {
+      if (!missionId) throw invalidArgument('INVALID_DECISION', '按 Run 查询需要 missionId');
+      clauses.push('run_id = ?');
+      values.push(requireNonEmptyString(input.runId, 'runId', 'INVALID_DECISION'));
+    }
     if (input.status !== undefined) {
       clauses.push('status = ?');
       values.push(input.status);
@@ -1685,6 +1710,9 @@ export function createRepository({ database, clock = () => new Date() }) {
         });
       }
       const current = mapHumanDecisionRow(row);
+      if (hasOwn(input, 'runId') && input.runId !== current.runId) {
+        throw repositoryError(409, 'DECISION_RELATION_MISMATCH', '决策不属于该 Run');
+      }
       if (current.type === 'plan_approval') {
         throw repositoryError(409, 'USE_PLAN_APPROVAL_TRANSACTION', 'Plan Approval 必须使用专用审批事务', {
           decisionId
@@ -1736,8 +1764,8 @@ export function createRepository({ database, clock = () => new Date() }) {
     if (hasOwn(input, 'requestedAt') && input.requestedAt !== null && input.requestedAt !== undefined) {
       throw invalidArgument('INVALID_DECISION', 'requestedAt 由内部时钟生成，不能由调用方提供');
     }
-    if ((input.taskId ?? null) !== null || (input.relatedPeerAskId ?? null) !== null) {
-      throw invalidArgument('INVALID_DECISION', 'Plan Approval Decision 不能同时绑定 Task 或 Peer Ask');
+    if (input.taskId != null || input.relatedPeerAskId != null || input.runId != null) {
+      throw invalidArgument('INVALID_DECISION', 'Plan Approval Decision 不能同时绑定 Task、Run 或 Peer Ask');
     }
     const common = decisionCommonValidation(
       { ...input, type: 'plan_approval' },
@@ -2095,6 +2123,10 @@ export function createRepository({ database, clock = () => new Date() }) {
 
     createPlanApprovalDecision,
     resolvePlanApprovalDecision,
+
+    ...createExecutionRepository({
+      database, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId
+    }),
 
     insertProject(uow, project) {
       return uow.add(

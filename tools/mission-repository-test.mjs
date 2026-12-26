@@ -1425,12 +1425,12 @@ function runHumanDecisionTests() {
         projectId: 'prj_a',
         missionId: mission.id,
         type: 'run_recovery',
-        title: 'Unsupported in v9',
-        question: 'Invalid without Run tables?',
+        title: 'Missing run identity',
+        question: 'Retry without an associated Run?',
         requestedBy: 'planner'
       }),
-      'UNSUPPORTED_DECISION_TYPE',
-      'v9 Decision creation rejects run_recovery without Run/Attempt entities'
+      'INVALID_DECISION',
+      'Decision creation rejects run_recovery without a Run ID'
     );
     expectCode(
       () => repository.createHumanDecision({
