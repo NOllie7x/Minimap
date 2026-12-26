@@ -1,4 +1,5 @@
-import { buildAgentProfileSnapshot, canonicalJson, isJsonObject } from './mission-domain.js';
+import { canonicalJson, isJsonObject } from './mission-domain.js';
+import { snapshotForRun } from './runtime-catalog.js';
 import { createDispatchRepository } from './dispatch-repository.js';
 
 const RUN_TYPES = new Set(['planner', 'reviewer', 'execution', 'integration', 'synthesis', 'verification']);
@@ -176,7 +177,7 @@ export function createExecutionRepository({
       agent_profile_id: profile.id, run_type: runType, logical_run_key: key, attempt,
       provider: profile.provider, executor_type: profile.executorType, model: profile.model,
       reasoning_level: profile.reasoningLevel, agent_profile_version: profile.version,
-      profile_snapshot_json: encode(buildAgentProfileSnapshot(profile), 'profileSnapshot'),
+      profile_snapshot_json: encode(snapshotForRun(profile), 'profileSnapshot'),
       workspace_mode: mode, created_at: now, updated_at: now
     });
     record(input, id, 'run.created', '创建执行记录', { runType, attempt, logicalRunKey: key });

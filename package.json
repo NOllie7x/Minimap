@@ -12,6 +12,7 @@
     "restore:drill": "node tools/restore-drill.mjs",
     "benchmark:hydrate": "node --expose-gc tools/hydrate-benchmark.mjs",
     "verify:persistence": "node tools/persistence-final-drill.mjs",
+    "runtime:matrix": "node tools/runtime-matrix.mjs",
     "test": "node tools/test-all.mjs",
     "tasks": "node tools/tasks.mjs",
     "integration": "node tools/integration.mjs",

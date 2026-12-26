@@ -13,11 +13,11 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { createExecutionRepository } from './execution-repository.js';
+import { runtimeMatrix, snapshotForRun } from './runtime-catalog.js';
 import {
   canonicalJson,
   hashMissionPlan,
   hashProjectCharter,
-  buildAgentProfileSnapshot as createProfileSnapshot,
   isJsonObject,
   isValidCredentialReference,
   validateProfileConfig
@@ -941,7 +941,8 @@ export function createRepository({ database, clock = () => new Date() }) {
       'reasoningLevel',
       'INVALID_PROFILE'
     );
-    const capabilities = normalizeJsonObjectInput(input.capabilities ?? {}, 'capabilities', 'INVALID_PROFILE');
+    const capabilities = runtimeMatrix.bind({ provider, executorType, model,
+      capabilities: normalizeJsonObjectInput(input.capabilities ?? {}, 'capabilities', 'INVALID_PROFILE') });
     const permissionScope = normalizeJsonObjectInput(
       input.permissionScope ?? {},
       'permissionScope',
@@ -1072,13 +1073,11 @@ export function createRepository({ database, clock = () => new Date() }) {
           currentVersion: current.version
         });
       }
-      const next = { ...current };
-      let changed = false;
-      for (const [field, value] of Object.entries(normalized)) {
-        next[field] = value;
-        if (!profileValuesEqual(field, current[field], value)) changed = true;
+      const next = { ...current, ...normalized };
+      next.capabilities = runtimeMatrix.bind(next);
+      if (Object.keys(normalized).every(field => profileValuesEqual(field, current[field], next[field]))) {
+        return current;
       }
-      if (!changed) return current;
       if (current.version >= MAX_SAFE_INTEGER) {
         throw repositoryError(409, 'PROFILE_VERSION_LIMIT', 'Agent Profile 版本号已达到安全整数上限');
       }
@@ -1133,7 +1132,7 @@ export function createRepository({ database, clock = () => new Date() }) {
         profileId
       });
     }
-    return createProfileSnapshot(profile);
+    return snapshotForRun(profile);
   }
 
   function createMission(input) {
