@@ -1,3 +1,5 @@
+import { installDispatchSchema } from './dispatch-schema.js';
+
 // Versioned SQLite migrations. Each migration is idempotent and records its
 // completion in schema_migrations. Legacy databases are validated before the
 // dependency backfill is committed.
@@ -1703,6 +1705,17 @@ export function runMigrations(db) {
         throw new Error(`数据库迁移 10 后置校验失败：foreign_key_check 发现违规 ${details}`);
       }
       mark(10);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
+  if (!applied.has(11)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      installDispatchSchema(db);
+      mark(11);
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }

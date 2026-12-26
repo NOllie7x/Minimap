@@ -1724,6 +1724,13 @@ export function createRepository({ database, clock = () => new Date() }) {
           status: current.status
         });
       }
+      if (current.type === 'run_recovery' && outcome === 'approved' &&
+          database.prepare("SELECT 1 FROM run_dispatches WHERE run_id=? AND recovery_decision_id=? AND status='uncertain'")
+            .get(current.runId,decisionId) &&
+          (resolution.stopped !== true || resolution.workspacePreserved !== true ||
+            typeof resolution.evidence !== 'string' || !resolution.evidence.trim())) {
+        throw invalidArgument('RECOVERY_EVIDENCE_REQUIRED', '核实旧进程已停止并保留工作区后才能批准恢复');
+      }
       const resolvedAt = currentTime();
       if (
         (outcome === 'approved' || outcome === 'rejected')
@@ -2320,7 +2327,7 @@ export function createRepository({ database, clock = () => new Date() }) {
     claimLease(uow, task, expectedVersion, expectedGeneration) {
       const generation = leaseGenerationValue(expectedGeneration);
       return uow.add(
-        "UPDATE tasks SET state = 'in_progress', version = version + 1, updated_at = ?, lease_owner = ?, lease_expires_at = ?, lease_heartbeat_at = ?, workspace = ?, branch = ?, lease_generation = lease_generation + 1 WHERE id = ? AND version = ? AND state = 'ready' AND archived_at IS NULL AND lease_generation = ? AND lease_generation < ?",
+        "UPDATE tasks SET state = 'in_progress', version = version + 1, updated_at = ?, lease_owner = ?, lease_expires_at = ?, lease_heartbeat_at = ?, workspace = ?, branch = ?, lease_generation = lease_generation + 1 WHERE id = ? AND mission_id IS NULL AND version = ? AND state = 'ready' AND archived_at IS NULL AND lease_generation = ? AND lease_generation < ?",
         [
           task.updated_at,
           task.lease_owner,
@@ -2352,7 +2359,7 @@ export function createRepository({ database, clock = () => new Date() }) {
       const sql = `UPDATE tasks SET
         lease_expires_at = CASE WHEN julianday(lease_expires_at) < julianday(?) THEN ? ELSE lease_expires_at END,
         lease_heartbeat_at = ?
-        WHERE id = ? AND state = 'in_progress' AND lease_owner = ? AND lease_generation = ?
+        WHERE id = ? AND mission_id IS NULL AND state = 'in_progress' AND lease_owner = ? AND lease_generation = ?
           AND lease_expires_at IS NOT NULL AND julianday(lease_expires_at) > julianday(?)${hasExpectedVersion ? ' AND version = ?' : ''}`;
       const values = [
         task.lease_expires_at,
@@ -2377,7 +2384,7 @@ export function createRepository({ database, clock = () => new Date() }) {
     releaseLease(uow, task, expectedVersion, expectedOwner, expectedGeneration) {
       const generation = leaseGenerationValue(expectedGeneration);
       return uow.add(
-        "UPDATE tasks SET state = 'ready', version = version + 1, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL WHERE id = ? AND version = ? AND state = 'in_progress' AND lease_owner = ? AND lease_generation = ?",
+        "UPDATE tasks SET state = 'ready', version = version + 1, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL WHERE id = ? AND mission_id IS NULL AND version = ? AND state = 'in_progress' AND lease_owner = ? AND lease_generation = ?",
         [task.updated_at, task.id, expectedVersion, expectedOwner, generation],
         {
           assertChanges: 1,
@@ -2389,7 +2396,7 @@ export function createRepository({ database, clock = () => new Date() }) {
     recoverLease(uow, task, expectedVersion, expectedOwner, expectedGeneration, expectedExpiresAt, recoveryNow) {
       const generation = leaseGenerationValue(expectedGeneration);
       return uow.add(
-        "UPDATE tasks SET state = 'ready', version = version + 1, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL WHERE id = ? AND version = ? AND state = 'in_progress' AND lease_owner = ? AND lease_generation = ? AND lease_expires_at = ? AND julianday(lease_expires_at) <= julianday(?)",
+        "UPDATE tasks SET state = 'ready', version = version + 1, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL, workspace = NULL, branch = NULL WHERE id = ? AND mission_id IS NULL AND version = ? AND state = 'in_progress' AND lease_owner = ? AND lease_generation = ? AND lease_expires_at = ? AND julianday(lease_expires_at) <= julianday(?)",
         [task.updated_at, task.id, expectedVersion, expectedOwner, generation, expectedExpiresAt, recoveryNow],
         {
           assertChanges: 1,

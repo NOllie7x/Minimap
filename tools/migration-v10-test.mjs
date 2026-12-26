@@ -238,7 +238,7 @@ function createV8Db(database) {
 
 function createV9Db(database) {
   database.exec('PRAGMA foreign_keys = OFF');
-  database.exec(schema);
+  database.exec(schema.split('-- Migration 11:')[0]);
   database.exec(V8_EXTRA_SCHEMA);
   database.exec('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
   const v10Triggers = database.prepare(`
@@ -895,8 +895,8 @@ function runMigrationCorrectnessTests() {
   withDb((database) => {
     const versions = createRuntimeFreshDb(database);
     expect(
-      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10',
-      'Runtime base schema migrates through v10'
+      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11',
+      'Runtime base schema migrates through v11'
     );
     assertV10SchemaObjects(database, 'Runtime fresh v10');
     integrityClean(database, 'Runtime fresh v10');
@@ -906,8 +906,8 @@ function runMigrationCorrectnessTests() {
   withDb((database) => {
     const versions = createSchemaPathDb(database);
     expect(
-      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10',
-      'schema.sql build path migrates through v10'
+      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11',
+      'schema.sql build path migrates through v11'
     );
     assertV10SchemaObjects(database, 'schema.sql v10');
     assertSchemaEquivalent(schemaSnapshot(database), runtimeSnapshot, 'schema.sql and Runtime migration chains produce equivalent v10 Schema');
@@ -928,7 +928,7 @@ function runMigrationCorrectnessTests() {
     `).run(T0, T0);
     const versions = runMigrations(database);
     expect(
-      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10',
+      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11',
       'v8 database upgrades through the complete migration chain to v10'
     );
     const task = database.prepare(`
@@ -948,7 +948,7 @@ function runMigrationCorrectnessTests() {
     const before = businessSnapshot(database);
     const versions = runMigrations(database);
     expect(
-      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10',
+      versions.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11',
       'v9 database upgrades to v10'
     );
     assertV10SchemaObjects(database, 'v9 upgrade to v10');
@@ -975,8 +975,8 @@ function runMigrationCorrectnessTests() {
     const firstData = businessSnapshot(database);
     const repeated = runMigrations(database);
     expect(
-      repeated.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10'
-        && database.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get().count === 10,
+      repeated.map((row) => row.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11'
+        && database.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get().count === 11,
       'Repeated v10 migration keeps exactly one version record per migration'
     );
     assertSchemaEquivalent(schemaSnapshot(database), firstSchema, 'Repeated v10 migration leaves Schema unchanged');
@@ -998,7 +998,7 @@ function runMigrationFaultTests() {
       assertSchemaEquivalent(schemaSnapshot(db), original, 'Collision preserves the original schema');
       expect(db.prepare('SELECT max(version) v FROM schema_migrations').get().v === 9, 'Collision retains v9');
       db.exec(statement.startsWith('CREATE INDEX') ? 'DROP INDEX IDX_AGENT_RUNS_MISSION_STATE' : 'DROP TRIGGER RUN_EVENTS_V10_NO_DELETE');
-      expect(runMigrations(db).at(-1).version === 10, 'Migration can retry after resolving case collision');
+      expect(runMigrations(db).at(-1).version === 11, 'Migration can retry after resolving case collision');
     });
   }
   withDb((database) => {
@@ -1016,7 +1016,7 @@ function runMigrationFaultTests() {
     expect(!database.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'artifacts'").get(), 'Table conflict creates no later v10 tables');
     database.exec('DROP TABLE agent_runs');
     const retried = runMigrations(database);
-    expect(retried.at(-1)?.version === 10, 'Migration succeeds after removing the conflicting table');
+    expect(retried.at(-1)?.version === 11, 'Migration succeeds after removing the conflicting table');
     assertV10SchemaObjects(database, 'Table conflict retry');
   });
 
@@ -1045,7 +1045,7 @@ function runMigrationFaultTests() {
     expect(database.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version === 9, 'Trigger conflict keeps schema version at 9');
     database.exec('DROP TRIGGER run_events_v10_no_update');
     const retried = runMigrations(database);
-    expect(retried.at(-1)?.version === 10, 'Migration succeeds after removing conflicting index and trigger objects');
+    expect(retried.at(-1)?.version === 11, 'Migration succeeds after removing conflicting index and trigger objects');
     assertV10SchemaObjects(database, 'Index and trigger conflict retry');
   });
 
@@ -1072,7 +1072,7 @@ function runMigrationFaultTests() {
     expect(businessSnapshot(database) === before, 'Fault-injected v10 migration preserves v9 business data');
     database.exec('DROP TRIGGER fault_abort_v10_version_mark');
     const retried = runMigrations(database);
-    expect(retried.at(-1)?.version === 10, 'Migration succeeds after removing the injected failure');
+    expect(retried.at(-1)?.version === 11, 'Migration succeeds after removing the injected failure');
     assertV10SchemaObjects(database, 'Fault-injected migration retry');
     integrityClean(database, 'Fault-injected migration retry');
   });

@@ -1,4 +1,5 @@
 import { buildAgentProfileSnapshot, canonicalJson, isJsonObject } from './mission-domain.js';
+import { createDispatchRepository } from './dispatch-repository.js';
 
 const RUN_TYPES = new Set(['planner', 'reviewer', 'execution', 'integration', 'synthesis', 'verification']);
 const MAX = Number.MAX_SAFE_INTEGER;
@@ -98,7 +99,7 @@ export function createExecutionRepository({
     return last + 1;
   }
 
-  function appendRunEvent(input) {
+  function appendRunEvent(input, workerReplay = false) {
     const ids = scope(input, 'id runId runtimeAgentId type source sourceRuntime summary payload requestId');
     const id = text(generatedId('event', input.id), 'id');
     const runId = optional(input.runId, 'runId');
@@ -116,8 +117,11 @@ export function createExecutionRepository({
     };
     const prior = db.prepare('SELECT * FROM run_events WHERE id=?').get(id);
     if (prior) {
-      if (!Object.keys(fact).every(key => key === 'payload_json'
-        ? canonicalJson(JSON.parse(prior[key])) === fact[key] : prior[key] === fact[key])) {
+      if (!Object.keys(fact).every(key => {
+        if (workerReplay && key === 'request_id') return true;
+        if (key === 'payload_json') return canonicalJson(JSON.parse(prior[key])) === fact[key];
+        return prior[key] === fact[key];
+      })) {
         fail(409, 'EVENT_ID_CONFLICT', '事件 ID 已用于其他事实');
       }
       return decode(prior);
@@ -200,7 +204,7 @@ export function createExecutionRepository({
     return decode(updated);
   }
 
-  function createArtifact(input) {
+  function createArtifact(input, workerReplay = false) {
     const ids = scope(input, 'id runId artifactType name storageKind storageRef checksum sizeBytes mimeType commitId metadata createdBy requestId');
     const id = text(generatedId('artifact', input.id), 'id');
     const runId = optional(input.runId, 'runId');
@@ -213,16 +217,25 @@ export function createExecutionRepository({
       invalid('请提供受管目录内的相对路径');
     }
     if (!/^[a-f0-9]{64}$/.test(text(input.checksum, 'checksum'))) invalid('摘要格式错误');
-    if (db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(id)) fail(409, 'ARTIFACT_ID_CONFLICT', '产物 ID 已使用');
-    const artifact = insert('artifacts', {
+    const fact = {
       id, project_id: ids[0], mission_id: ids[1], run_id: runId,
       artifact_type: text(input.artifactType, 'artifactType', 64), name: text(input.name, 'name', 256),
       storage_kind: kind, storage_ref: ref, checksum: input.checksum,
       size_bytes: integer(input.sizeBytes, 'sizeBytes', 0), mime_type: optional(input.mimeType, 'mimeType'),
       commit_id: optional(input.commitId, 'commitId'),
       metadata_json: encode(input.metadata === undefined ? {} : input.metadata, 'metadata'),
-      created_by: text(input.createdBy, 'createdBy'), created_at: currentTime()
-    });
+      created_by: text(input.createdBy, 'createdBy')
+    };
+    const prior = db.prepare('SELECT * FROM artifacts WHERE id=?').get(id);
+    if (prior) {
+      // Verification can advance between retries. Compare immutable content only.
+      if (workerReplay && Object.keys(fact).every(key => key === 'metadata_json'
+        ? canonicalJson(JSON.parse(prior[key])) === fact[key] : prior[key] === fact[key])) {
+        return decode(prior);
+      }
+      fail(409, 'ARTIFACT_ID_CONFLICT', '产物 ID 已使用');
+    }
+    const artifact = insert('artifacts', { ...fact, created_at: currentTime() });
     record(input, runId, 'artifact.created', '记录产物元数据', { artifactId: id, artifactType: artifact.artifactType });
     return artifact;
   }
@@ -303,7 +316,22 @@ export function createExecutionRepository({
 
   // Run synchronously under the existing UnitOfWork write lock. Each statement is
   // visible to the next one, including event allocation and read-after-write.
-  const writes = { createAgentRun, bindRunWorkspace, appendRunEvent, createArtifact, recordArtifactVerification };
+  function beforeDispatch(write) {
+    return input => {
+      if (typeof input?.runId === 'string' && typeof input.projectId === 'string' && typeof input.missionId === 'string' &&
+          db.prepare('SELECT 1 FROM run_dispatches WHERE run_id=? AND project_id=? AND mission_id=?')
+            .get(input.runId, input.projectId, input.missionId)) {
+        fail(409, 'RUN_LEASE_REQUIRED', '已派发的 Run 必须通过受租约保护的执行入口写入');
+      }
+      return write(input);
+    };
+  }
+  const writes = {
+    createAgentRun, recordArtifactVerification,
+    bindRunWorkspace: beforeDispatch(bindRunWorkspace),
+    appendRunEvent: beforeDispatch(appendRunEvent),
+    createArtifact: beforeDispatch(createArtifact)
+  };
   function withExecutionTransaction(work) {
     if (typeof work !== 'function') invalid('必须提供同步事务函数');
     return runTransaction(() => {
@@ -330,6 +358,10 @@ export function createExecutionRepository({
   }
 
   return {
+    ...createDispatchRepository({
+      db, currentTime, runTransaction, scope, requireRun, text, integer, fail, generatedId,
+      createAgentRun, appendRunEvent, createArtifact, getApprovedMissionPlan
+    }),
     ...Object.fromEntries(Object.keys(writes).map(name => [name, input =>
       withExecutionTransaction(tx => tx[name](input))])),
     withExecutionTransaction,

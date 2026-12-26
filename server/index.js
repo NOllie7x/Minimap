@@ -475,6 +475,7 @@ async function loadState() {
   try { database.exec('ALTER TABLE tasks ADD COLUMN blocked_by TEXT'); } catch { /* already present */ }
   runMigrations(database);
   repository = createRepository({ database });
+  repository.recoverDispatchesOnStartup();
   const projectRows = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
   if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) {
     state = normalizeLegacy(JSON.parse(await readFile(LEGACY_DATA_FILE, 'utf8')));
@@ -601,7 +602,8 @@ function addSystemEvent(task, action, note, context = {}, requestId = id('sys'))
 }
 
 async function recoverExpiredLeases(triggerRequestId = null) {
-  const expired = state.tasks.filter((task) => task.lease_owner && task.lease_expires_at && Date.parse(task.lease_expires_at) <= Date.now());
+  // An old Task lease on a Mission may be the only evidence of an unmanaged executor.
+  const expired = state.tasks.filter((task) => task.mission_id == null && task.lease_owner && task.lease_expires_at && Date.parse(task.lease_expires_at) <= Date.now());
   if (!expired.length) return [];
   const recoveryNow = now();
   const writes = [];
@@ -1200,11 +1202,11 @@ async function route(req, res) {
       const branch = input.branch === undefined || input.branch === null ? null : String(input.branch).trim().slice(0, 255) || null;
       const projectPrefix = input.project ? String(input.project).trim().toUpperCase() : null;
       const requestedTicket = input.ticket ? String(input.ticket).trim().toUpperCase() : null;
-      let candidates = visibleTasks(subject).filter((task) => task.state === 'ready' && canWrite(projectForTask(task), subject));
+      let candidates = visibleTasks(subject).filter((task) => task.mission_id == null && task.state === 'ready' && canWrite(projectForTask(task), subject));
       if (projectPrefix) candidates = candidates.filter((task) => task.project_prefix === projectPrefix);
       if (requestedTicket) {
         const existing = taskByTicket(requestedTicket);
-        if (existing?.lease_owner === subject && leaseActive(existing)) {
+        if (existing?.mission_id == null && existing?.lease_owner === subject && leaseActive(existing)) {
           return respondCommittedResult(req, res, 200, { task: publicTask(existing), lease: leaseView(existing), recovered, request_id: res.requestId });
         }
         candidates = candidates.filter((task) => task.ticket === requestedTicket);
@@ -1235,7 +1237,7 @@ async function route(req, res) {
     }
     if (pathname === '/api/v1/leases/mine' && req.method === 'GET') {
       const recovered = await recoverExpiredLeases(req.requestId);
-      const items = visibleTasks(subject).filter((task) => task.lease_owner === subject && leaseActive(task)).map((task) => ({ task: publicTask(task), lease: leaseView(task) }));
+      const items = visibleTasks(subject).filter((task) => task.mission_id == null && task.lease_owner === subject && leaseActive(task)).map((task) => ({ task: publicTask(task), lease: leaseView(task) }));
       return send(res, 200, { items, recovered, request_id: res.requestId });
     }
     if (pathname === '/api/v1/tasks' && req.method === 'GET') {
@@ -1249,6 +1251,10 @@ async function route(req, res) {
     const taskMatch = /^\/api\/v1\/tasks\/([^/]+)(?:\/(.*))?$/.exec(pathname);
     if (taskMatch) {
       const task = taskByTicket(decodeURIComponent(taskMatch[1])); const project = task && projectForTask(task); if (!task || !project || !checkRead(res, project, subject)) return; const suffix = taskMatch[2] || '';
+      if (task.mission_id != null && req.method === 'POST' &&
+          ['lease/heartbeat', 'lease/release', 'transitions', 'activity'].includes(suffix)) {
+        return error(res, 409, 'MISSION_RUN_REQUIRED', 'Mission 工作流必须通过 Run 执行入口更新');
+      }
       if (suffix === 'archive' && req.method === 'POST') {
         if (!checkWrite(res, project, subject)) return;
         const input = await body(req);

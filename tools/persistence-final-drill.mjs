@@ -23,6 +23,8 @@ const tables = [
   'agent_runs',
   'run_events',
   'artifacts',
+  'run_dispatches',
+  'execution_commands',
   'tasks',
   'task_dependencies',
   'task_events',
@@ -52,6 +54,8 @@ function tableDigests(database) {
     ['human_decisions', 'SELECT * FROM human_decisions ORDER BY id'],
     ['agent_runs', 'SELECT * FROM agent_runs ORDER BY id'],
     ['run_events', 'SELECT * FROM run_events ORDER BY mission_id, sequence'],
+    ['run_dispatches', 'SELECT * FROM run_dispatches ORDER BY run_id'],
+    ['execution_commands', 'SELECT * FROM execution_commands ORDER BY project_id, mission_id, actor, command_key'],
     ['artifacts', 'SELECT * FROM artifacts ORDER BY id'],
     ['tasks', 'SELECT * FROM tasks ORDER BY id'],
     ['task_dependencies', 'SELECT * FROM task_dependencies ORDER BY id'],
@@ -72,7 +76,7 @@ try {
   database.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
   database.exec(schema);
   const migrations = runMigrations(database);
-  expect(migrations.at(-1)?.version === 10, 'source database must be schema v10');
+  expect(migrations.at(-1)?.version === 11, 'source database must be schema v11');
 
   database.exec('BEGIN IMMEDIATE');
   try {
@@ -203,6 +207,17 @@ try {
     `).run(
       JSON.stringify(profileSnapshot), baseTime, baseTime, baseTime, baseTime, future
     );
+    database.prepare(`INSERT INTO run_dispatches
+      (run_id,project_id,mission_id,logical_run_key,status,created_at,updated_at)
+      SELECT id,project_id,mission_id,logical_run_key,'queued',?,? FROM agent_runs WHERE id='run_final'`)
+      .run(baseTime, baseTime);
+    for (const phase of ['claimed','starting','running']) {
+      database.prepare("UPDATE run_dispatches SET status=? WHERE run_id='run_final'").run(phase);
+    }
+    database.prepare(`INSERT INTO execution_commands
+      (project_id,mission_id,actor,command_key,operation,request_hash,run_id,receipt_json,created_at)
+      VALUES ('prj_final','mis_final','worker-a','start-1','started',?,'run_final',?,?)`)
+      .run('a'.repeat(64), JSON.stringify({runId:'run_final',generation:1,status:'running'}),baseTime);
     database.prepare(`
       INSERT INTO human_decisions(
         id, project_id, mission_id, plan_id, task_id, related_peer_ask_id,
@@ -277,13 +292,15 @@ try {
      && sourceCounts.agent_runs === 1
      && sourceCounts.run_events === 2
      && sourceCounts.artifacts === 2
+     && sourceCounts.run_dispatches === 1
+     && sourceCounts.execution_commands === 1
       && sourceCounts.tasks === 5
       && sourceCounts.task_dependencies === 1
       && sourceCounts.task_events === 4
       && sourceCounts.memberships === 1
       && sourceCounts.peer_asks === 1
       && sourceCounts.idempotency_keys === 1,
-    'source database contains representative legacy, v9 Mission, and v10 execution data'
+    'source database contains representative legacy, v9 Mission, v10 execution and v11 dispatch data'
   );
   const sourceDigests = tableDigests(database);
   database.close();
@@ -310,7 +327,7 @@ try {
   runTool('tools/restore.mjs', [backupPath], { ...childEnv, MINIMAP_DB_FILE: restoredPath });
   const drillOutput = runTool('tools/restore-drill.mjs', [], { ...childEnv, MINIMAP_DB_FILE: restoredPath });
   const drill = JSON.parse(drillOutput);
-  expect(drill.status === 'ok' && drill.schema_version === 10 && drill.digests_match === true, 'restore drill reports schema v10 and matching digests');
+  expect(drill.status === 'ok' && drill.schema_version === 11 && drill.digests_match === true, 'restore drill reports schema v11 and matching digests');
 
   const restored = new DatabaseSync(restoredPath, { readOnly: true });
   try {
@@ -330,10 +347,12 @@ try {
     expect(integrity === 'ok' && fkViolations === 0, 'restored database passes integrity and foreign key checks');
     expect(JSON.stringify(restoredCounts) === JSON.stringify(sourceCounts), 'restored row counts match source');
     expect(JSON.stringify(restoredDigests) === JSON.stringify(sourceDigests), 'restored table digests match source');
-    expect(JSON.stringify(restoredMigrations) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 'restored database has migration versions 1 through 10');
+    expect(JSON.stringify(restoredMigrations) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), 'restored database has migration versions 1 through 11');
     expect(JSON.stringify(restoredTriggers) === JSON.stringify(['tasks_lease_generation_integer_insert', 'tasks_lease_generation_integer_update']), 'restored database keeps Migration 8 triggers');
     expect(restoredV9Triggers.length === 30, 'restored database keeps all 30 v9 guard triggers');
     expect(restoredV10Triggers.length === 17, 'restored database keeps all 17 v10 guard triggers');
+    expect(restored.prepare("SELECT status FROM run_dispatches WHERE run_id='run_final'").get().status === 'running',
+      'restored dispatch retains the launch boundary');
     expect(leaseGenerationById.task_final_0 === 0 && leaseGenerationById.task_final_lease === 3 && leaseGenerationById.task_final_archive === 7 && leaseGenerationById.task_mission_a === 0 && leaseGenerationById.task_mission_b === 0, 'restored Lease generations are intact');
     expect(idempotency.request_hash.length === 64 && idempotency.request_id === 'req_final_idem' && JSON.parse(idempotency.body_json).receipt === 'rcpt_final', 'restored idempotency record is intact');
     expect(JSON.stringify(eventRequestIds) === JSON.stringify(['req_final_1', 'req_final_2', 'req_final_3', 'req_final_4']), 'restored event request_ids are intact');
@@ -401,6 +420,10 @@ try {
     const writableRestored = new DatabaseSync(restoredPath);
     writableRestored.exec('PRAGMA foreign_keys = ON');
     try {
+      let receiptGuard = false;
+      try { writableRestored.exec('DELETE FROM execution_commands'); }
+      catch (error) { receiptGuard = error.message.includes('immutable'); }
+      expect(receiptGuard, 'restored v11 receipt guard remains effective');
       let prefixGuard = false;
       try {
         writableRestored.prepare('UPDATE projects SET prefix = ? WHERE id = ?').run('BAD', 'prj_final');
@@ -444,8 +467,8 @@ try {
 
     console.log(JSON.stringify({
       status: 'ok',
-      source_schema_version: 10,
-      restored_schema_version: 10,
+      source_schema_version: 11,
+      restored_schema_version: 11,
       integrity,
       foreign_key_violations: fkViolations,
       counts: restoredCounts,
@@ -453,6 +476,7 @@ try {
       triggers: restoredTriggers,
       v9_guard_trigger_count: restoredV9Triggers.length,
       v10_guard_trigger_count: restoredV10Triggers.length,
+      v11_guard_trigger_count: drill.v11_guard_triggers.length,
       digests_match: true,
       negative_constraints: 'ok',
       backup_tool: 'tools/backup.mjs',

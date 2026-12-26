@@ -20,6 +20,8 @@ const tables = [
   'agent_runs',
   'run_events',
   'artifacts',
+  'run_dispatches',
+  'execution_commands',
   'tasks',
   'task_dependencies',
   'task_events',
@@ -36,6 +38,8 @@ const digestQueries = {
   human_decisions: 'SELECT * FROM human_decisions ORDER BY id',
   agent_runs: 'SELECT * FROM agent_runs ORDER BY id',
   run_events: 'SELECT * FROM run_events ORDER BY mission_id, sequence',
+  run_dispatches: 'SELECT * FROM run_dispatches ORDER BY run_id',
+  execution_commands: 'SELECT * FROM execution_commands ORDER BY project_id, mission_id, actor, command_key',
   artifacts: 'SELECT * FROM artifacts ORDER BY id',
   tasks: 'SELECT * FROM tasks ORDER BY id',
   task_dependencies: 'SELECT * FROM task_dependencies ORDER BY id',
@@ -45,10 +49,10 @@ const digestQueries = {
   idempotency_keys: 'SELECT * FROM idempotency_keys ORDER BY actor, key'
 };
 
-const counts = (database) => Object.fromEntries(tables.map((table) => [table, database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count]));
-const digests = (database) => Object.fromEntries(Object.entries(digestQueries).map(([table, sql]) => [
+const counts = (database, names) => Object.fromEntries(names.map((table) => [table, database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count]));
+const digests = (database, names) => Object.fromEntries(names.map(table => [
   table,
-  crypto.createHash('sha256').update(JSON.stringify(database.prepare(sql).all()), 'utf8').digest('hex')
+  crypto.createHash('sha256').update(JSON.stringify(database.prepare(digestQueries[table]).all()), 'utf8').digest('hex')
 ]));
 const validate = (file) => {
   const database = new DatabaseSync(file, { readOnly: true });
@@ -59,6 +63,7 @@ const validate = (file) => {
     if (foreignKeyViolations !== 0) throw new Error(`foreign_key_check failed with ${foreignKeyViolations} violation(s)`);
     const migrations = database.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version;
     if (migrations < 10) throw new Error(`schema v10 is required for execution restore drill; found v${migrations}`);
+    const names = migrations >= 11 ? tables : tables.filter(t => !['run_dispatches','execution_commands'].includes(t));
     const leaseGeneration = database.prepare(`
       SELECT
         COUNT(*) AS count,
@@ -88,16 +93,20 @@ const validate = (file) => {
       ORDER BY name
     `).all().map((row) => row.name);
     if (v10GuardTriggers.length !== 17) throw new Error(`expected 17 v10 guard triggers, found ${v10GuardTriggers.length}`);
+    const v11GuardTriggers = database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB '*_v11_*' ORDER BY name")
+      .all().map(row => row.name);
+    if (migrations >= 11 && v11GuardTriggers.length !== 6) throw new Error('Missing v11 dispatch or receipt guards');
     return {
       integrity,
       foreign_key_violations: foreignKeyViolations,
       migrations,
-      counts: counts(database),
+      counts: counts(database, names),
       lease_generation: leaseGeneration,
       triggers,
       v9_guard_triggers: v9GuardTriggers,
       v10_guard_triggers: v10GuardTriggers,
-      digests: digests(database)
+      v11_guard_triggers: v11GuardTriggers,
+      digests: digests(database, names)
     };
   } finally {
     database.close();
@@ -120,6 +129,7 @@ try {
   if (JSON.stringify(backup.triggers) !== JSON.stringify(restored.triggers)) throw new Error('restored migration triggers differ from backup');
   if (JSON.stringify(backup.v9_guard_triggers) !== JSON.stringify(restored.v9_guard_triggers)) throw new Error('restored v9 guard triggers differ from backup');
   if (JSON.stringify(backup.v10_guard_triggers) !== JSON.stringify(restored.v10_guard_triggers)) throw new Error('restored v10 guard triggers differ from backup');
+  if (JSON.stringify(backup.v11_guard_triggers) !== JSON.stringify(restored.v11_guard_triggers)) throw new Error('restored v11 guard triggers differ from backup');
   if (JSON.stringify(backup.digests) !== JSON.stringify(restored.digests)) throw new Error('restored table digests differ from backup');
   console.log(JSON.stringify({
     status: 'ok',
@@ -132,6 +142,7 @@ try {
     triggers: restored.triggers,
     v9_guard_triggers: restored.v9_guard_triggers,
     v10_guard_triggers: restored.v10_guard_triggers,
+    v11_guard_triggers: restored.v11_guard_triggers,
     digests_match: true,
     note: 'Drill used temporary files; the live database was not replaced.'
   }, null, 2));

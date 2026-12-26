@@ -20,7 +20,8 @@ const tests = [
   ['OIDC integration', 'tools/oidc-integration.mjs'],
   ['Worker integration', 'tools/worker-integration.mjs'],
   ['Mission repository', 'tools/mission-repository-test.mjs'],
-  ['Execution repository', 'tools/execution-repository-test.mjs']
+  ['Execution repository', 'tools/execution-repository-test.mjs'],
+  ['Dispatch consistency', 'tools/dispatch-consistency-test.mjs']
 ];
 
 for (const [name, script] of tests) {
