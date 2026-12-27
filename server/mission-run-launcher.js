@@ -1,0 +1,931 @@
+import { createHash } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import {
+  canonicalJson, normalizeStrictPermissionScope, PROFILE_CONFIG_VERSION,
+  validateRuntimePolicy, validateStrictBudget
+} from './mission-domain.js';
+import {
+  normalizeAdapterEvents, normalizeAdapterResult
+} from './adapter-contract.js';
+import { credentialScopeDigest } from './credential-store.js';
+import {
+  adapterIdentityKey
+} from './runtime-adapters.js';
+import {
+  classifyRuntimeError, createRuntimeError, serializeRuntimeError
+} from './runtime-errors.js';
+import { resolveContainedPath } from './security-policy.js';
+import {
+  createSubagentBudgetController, evaluateSubagentPolicy
+} from './subagent-policy.js';
+
+const TRUSTED_CONTEXT = Symbol('minimap.trusted-mission-run-context');
+const trustedRoles = new Set(['worker', 'manager', 'admin']);
+const requestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
+const cancelRequestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
+
+export function createTrustedMissionRunContext({ actor, projectId, missionId, role = 'worker',
+  grants = [], actions = ['launch', 'cancel', 'status'] }) {
+  if (typeof actor !== 'string' || !actor.trim() || actor.length > 256
+      || typeof projectId !== 'string' || !projectId || typeof missionId !== 'string' || !missionId
+      || !trustedRoles.has(role)) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', '受信 Mission Run 上下文无效');
+  }
+  if (!Array.isArray(grants) || !Array.isArray(actions)) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', '受信授权上下文无效');
+  }
+  return Object.freeze({
+    [TRUSTED_CONTEXT]: true,
+    actor,
+    projectId,
+    missionId,
+    role,
+    grants: Object.freeze([...grants]),
+    actions: Object.freeze([...actions])
+  });
+}
+
+function requireTrusted(trusted, action) {
+  if (!trusted || trusted[TRUSTED_CONTEXT] !== true) {
+    throw createRuntimeError('PERMISSION_DENIED', '调用方没有服务端生成的受信执行上下文');
+  }
+  if (!trusted.actions.includes(action)) {
+    throw createRuntimeError('PERMISSION_DENIED', '当前受信上下文未授权该入口');
+  }
+  return trusted;
+}
+
+function requireRequest(input, allowed) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+      || Object.getPrototypeOf(input) !== Object.prototype) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', '执行入口参数必须是普通对象');
+  }
+  for (const key of Object.keys(input)) {
+    if (!allowed.includes(key)) {
+      throw createRuntimeError('INVALID_ADAPTER_REQUEST', '执行入口不允许调用方覆盖受信字段：' + key);
+    }
+  }
+  if (typeof input.runId !== 'string' || !input.runId || input.runId.length > 256) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'runId 无效');
+  }
+  if (!Number.isSafeInteger(input.expectedGeneration) || input.expectedGeneration < 0) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'expectedGeneration 无效');
+  }
+  if (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim()
+      || input.idempotencyKey.length > 256) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'idempotencyKey 无效');
+  }
+  if (input.requestId !== undefined && (typeof input.requestId !== 'string'
+      || !input.requestId || input.requestId.length > 256)) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'requestId 无效');
+  }
+  return input;
+}
+
+function commandKey(operation, runId, generation) {
+  const digest = createHash('sha256')
+    .update(`${operation}\0${runId}\0${generation}`, 'utf8').digest('hex');
+  return `adapter-${operation}-${digest}`;
+}
+
+function pickRun(run, snake, camel) {
+  return run[camel] ?? run[snake];
+}
+
+function pickSnapshot(snapshot, snake, camel) {
+  return snapshot[camel] ?? snapshot[snake];
+}
+
+function safeErrorMessage(error) {
+  return serializeRuntimeError(classifyRuntimeError(error));
+}
+
+function usageFromEvents(events) {
+  let latest = { tokens: 0, cost_micros: 0, wall_time_seconds: 0, turns: 0 };
+  for (const event of events) {
+    if (event.type !== 'run.usage' || !event.payload?.usage) continue;
+    const usage = event.payload.usage;
+    const next = {};
+    for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+      next[field] = Number.isSafeInteger(usage[field]) && usage[field] >= 0 ? usage[field] : 0;
+    }
+    latest = next;
+  }
+  return latest;
+}
+
+function budgetExhausted(details) {
+  return createRuntimeError('BUDGET_EXHAUSTED', 'Run 或 Mission 预算已耗尽', { details });
+}
+
+export function createMissionRunLauncher({
+  repository,
+  runtimeMatrix,
+  adapters = [],
+  credentialStore = null,
+  authorize = null,
+  currentTime = () => new Date().toISOString()
+}) {
+  if (!repository || !runtimeMatrix) throw new Error('launcher 需要 repository 与 runtimeMatrix');
+  const adapterMap = new Map();
+  for (const adapter of adapters) {
+    if (!adapter || !adapter.identity || typeof adapter.execute !== 'function') {
+      throw new Error('Adapter 注册项无效');
+    }
+    const key = adapterIdentityKey(adapter.identity);
+    if (adapterMap.has(key)) throw new Error('重复的 Adapter 身份');
+    adapterMap.set(key, adapter);
+  }
+  const active = new Map();
+
+  async function preflight(trusted, request) {
+    const ids = {
+      projectId: trusted.projectId,
+      missionId: trusted.missionId
+    };
+    const run = repository.getAgentRun({ ...ids, id: request.runId });
+    if (!run) throw createRuntimeError('RUN_NOT_FOUND', '当前 Mission 下不存在该 Run');
+    const mission = repository.getMission(ids.projectId, ids.missionId);
+    if (!mission) throw createRuntimeError('RUN_NOT_FOUND', 'Mission 不存在');
+    const dispatch = repository.getRunDispatch({ ...ids, runId: run.id });
+    if (!dispatch || !['claimed', 'starting'].includes(dispatch.status)) {
+      throw createRuntimeError('RUN_LEASE_NOT_HELD', 'Run 未领取租约或已经结束');
+    }
+    const now = currentTime();
+    if (pickRun(run, 'lease_owner', 'leaseOwner') !== trusted.actor) {
+      throw createRuntimeError('PERMISSION_DENIED', '受信执行身份不是当前 Run 租约持有人');
+    }
+    if (pickRun(run, 'lease_generation', 'leaseGeneration') !== request.expectedGeneration) {
+      throw createRuntimeError('RUN_LEASE_NOT_HELD', 'Run 租约代际已过期');
+    }
+    if (!pickRun(run, 'lease_expires_at', 'leaseExpiresAt')
+        || pickRun(run, 'lease_expires_at', 'leaseExpiresAt') <= now) {
+      throw createRuntimeError('RUN_LEASE_NOT_HELD', 'Run 租约已过期');
+    }
+    if (authorize) {
+      const allowed = await authorize({
+        actor: trusted.actor,
+        projectId: trusted.projectId,
+        missionId: trusted.missionId,
+        role: trusted.role,
+        run
+      });
+      if (allowed !== true) {
+        throw createRuntimeError('PERMISSION_DENIED', '服务端授权拒绝本次 Mission Run 启动');
+      }
+    }
+
+    const snapshot = run.profileSnapshot;
+    const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
+    if (preInspected.reason !== 'matched' || !preInspected.row) {
+      throw createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 的 Runtime 绑定无效', {
+        details: { reason: preInspected.reason }
+      });
+    }
+    if (!snapshot || snapshot.capabilities?.profile_config_version !== PROFILE_CONFIG_VERSION) {
+      throw createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Run 快照缺少版本化执行策略');
+    }
+    try {
+      validateRuntimePolicy(snapshot.capabilities);
+    } catch (error) {
+      throw createRuntimeError('RUNTIME_BINDING_INVALID', error.message || 'Profile 能力策略无效');
+    }
+    let permissionScope;
+    let budget;
+    try {
+      permissionScope = normalizeStrictPermissionScope(snapshot.permission_scope);
+      validateStrictBudget(snapshot.budget);
+      budget = structuredClone(snapshot.budget);
+    } catch (error) {
+      throw createRuntimeError('PROFILE_CONFIG_REQUIRED', error.message || 'Profile 权限或预算无效');
+    }
+    if (run.agentProfileId !== snapshot.profile_id
+        || run.agentProfileVersion !== snapshot.profile_version
+        || run.provider !== snapshot.provider
+        || run.executorType !== snapshot.executor_type
+        || run.model !== snapshot.model
+        || (run.reasoningLevel ?? null) !== (snapshot.reasoning_level ?? null)) {
+      throw createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 身份与不可变快照不一致');
+    }
+
+    const inspected = preInspected;
+    const requirements = snapshot.capabilities.requirements;
+    const comparison = runtimeMatrix.compareRequirements(snapshot, requirements);
+    if (comparison.reason !== 'matched' || comparison.matches !== true) {
+      if (comparison.unmet.length) {
+        const unmet = comparison.unmet[0];
+        throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', `Runtime 能力不满足：${unmet.name}`, {
+          details: { capability: unmet.name, expected: unmet.expected, actual: unmet.actual,
+            reason: comparison.reason }
+        });
+      }
+      throw createRuntimeError('RUNTIME_BINDING_INVALID', 'Runtime 快照未通过受信要求检查', {
+        details: { reason: comparison.reason }
+      });
+    }
+
+    // Adapter identity must exactly match the reviewed matrix row. A generic
+    // model:null row deliberately matches adapter model:null; an exact model
+    // row only matches the same exact model.
+    const row = inspected.row;
+    const adapterIdentity = {
+      provider: row.provider,
+      executorType: row.executorType,
+      runtime: row.runtime,
+      version: row.version,
+      model: row.model,
+      platform: row.platform
+    };
+    if (row.model !== null && row.model !== run.model) {
+      throw createRuntimeError('RUNTIME_BINDING_INVALID', '精确模型目录行与 Run 模型不一致');
+    }
+    const adapter = adapterMap.get(adapterIdentityKey(adapterIdentity));
+    if (!adapter) {
+      throw createRuntimeError('ADAPTER_UNAVAILABLE', '当前 Run 没有经服务端注册的可信 Adapter', {
+        details: { provider: row.provider, executorType: row.executorType, runtime: row.runtime,
+          version: row.version }
+      });
+    }
+    const missingTools = (adapter.requiredTools || []).filter(tool => !permissionScope.tools.includes(tool));
+    if (missingTools.length) {
+      throw createRuntimeError('PERMISSION_DENIED', 'Profile 未授权 Adapter 所需工具', {
+        details: { tools: missingTools }
+      });
+    }
+    if (!adapter.enforcement?.workspaceContainment || !adapter.enforcement?.environmentWhitelist
+        || !adapter.enforcement?.outputLimit || !adapter.enforcement?.cancellation
+        || !adapter.enforcement?.networkDenial) {
+      throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制必要的执行边界', {
+        details: {
+          capability: 'execution_boundary_enforcement', expected: 'enforced', actual: 'unavailable',
+          reason: 'adapter_enforcement_contract'
+        }
+      });
+    }
+    if (!adapter.enforcement?.budgetEnforcement) {
+      throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制或核算四项预算', {
+        details: {
+          capability: 'budget_enforcement', expected: 'enforced', actual: 'unavailable',
+          reason: 'adapter_enforcement_contract'
+        }
+      });
+    }
+    if (permissionScope.tools.some(tool => tool === 'run_command' || tool === 'run_tests')
+        && adapter.enforcement.commandPolicy !== true) {
+      throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制命令策略', {
+        details: {
+          capability: 'command_policy', expected: 'enforced', actual: 'unavailable',
+          reason: 'adapter_enforcement_contract'
+        }
+      });
+    }
+    if (permissionScope.tools.includes('mcp_tool')) {
+      const mcp = runtimeMatrix.compareRequirements(snapshot, { supports_mcp: 'supported' });
+      if (mcp.reason !== 'matched' || !mcp.matches) {
+        const actual = mcp.unmet.find(item => item.name === 'supports_mcp')?.actual ?? 'unknown';
+        throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', '启用 MCP 工具需要行为级支持证据', {
+          details: { capability: 'supports_mcp', expected: 'supported', actual, reason: mcp.reason }
+        });
+      }
+    }
+    if (permissionScope.tools.includes('network_request')
+        || permissionScope.network.mode === 'allowlist') {
+      const network = runtimeMatrix.compareRequirements(snapshot, { permission_config: 'supported' });
+      if (network.reason !== 'matched' || !network.matches) {
+        const actual = network.unmet.find(item => item.name === 'permission_config')?.actual ?? 'unknown';
+        throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', '网络白名单需要可配置权限能力证据', {
+          details: {
+            capability: 'permission_config', expected: 'supported', actual,
+            reason: network.reason
+          }
+        });
+      }
+    }
+
+    const runUsage = usageFromEvents(repository.listRunEventsAfterCursor({
+      ...ids, runId: run.id, type: 'run.usage', limit: 200
+    }));
+    for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+      if (budget[field] === 0 || runUsage[field] >= budget[field]) {
+        throw budgetExhausted({ scope: 'run', budget: field, limit: budget[field], used: runUsage[field] });
+      }
+    }
+    const missionUsage = repository.getMissionBudgetUsage(ids);
+    const missionBudget = mission.budget && typeof mission.budget === 'object' ? mission.budget : {};
+    for (const [budgetField, usageField] of [
+      ['tokens', 'tokens'], ['cost_micros', 'costMicros'],
+      ['wall_time_seconds', 'wallTimeSeconds'], ['turns', 'turns']
+    ]) {
+      const limit = missionBudget[budgetField];
+      if (limit !== undefined) {
+        if (!Number.isSafeInteger(limit) || limit < 0) {
+          throw createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Mission 预算无效');
+        }
+        if (missionUsage[usageField] >= limit) {
+          throw budgetExhausted({ scope: 'mission', budget: budgetField, limit,
+            used: missionUsage[usageField] });
+        }
+      }
+    }
+
+    const subagents = evaluateSubagentPolicy({
+      snapshot,
+      matrix: runtimeMatrix,
+      adapterEnforcement: adapter.enforcement,
+      parentBudget: budget,
+      parentPermission: permissionScope
+    });
+
+    const missionRoot = mission.workspaceRoot;
+    const mode = run.workspaceMode;
+    const rawWorkspace = mode === 'read_only' ? missionRoot : run.worktreePath;
+    if (!missionRoot || !rawWorkspace) {
+      throw createRuntimeError('WORKSPACE_REQUIRED', 'Run 缺少受管工作区');
+    }
+    const workspacePath = await resolveContainedPath(missionRoot, rawWorkspace, 'Run workspace');
+    let workspaceInfo;
+    try { workspaceInfo = await stat(workspacePath); }
+    catch { throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', 'Run 工作区不存在或不可访问'); }
+    if (!workspaceInfo.isDirectory()) throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', 'Run 工作区不是目录');
+
+    const credentialBinding = {
+      projectId: trusted.projectId,
+      provider: run.provider,
+      executorType: run.executorType,
+      model: run.model,
+      profileId: run.agentProfileId,
+      role: snapshot.role,
+      scopeDigest: credentialScopeDigest(permissionScope),
+      workerId: trusted.actor,
+      missionId: trusted.missionId
+    };
+    const credentialRef = snapshot.credential_ref ?? snapshot.credentialRef ?? null;
+    if (adapter.requiresCredential && !credentialRef) {
+      throw createRuntimeError('CREDENTIAL_UNAVAILABLE', 'API Adapter 需要执行凭证引用');
+    }
+    if (credentialRef) {
+      if (!credentialStore) {
+        throw createRuntimeError('CREDENTIAL_BACKEND_UNAVAILABLE', '没有可用的安全凭证后端');
+      }
+      await credentialStore.inspectBinding({ ref: credentialRef, context: credentialBinding });
+    }
+    if (typeof adapter.preflight === 'function') {
+      await adapter.preflight({
+        runId: run.id,
+        projectId: trusted.projectId,
+        missionId: trusted.missionId,
+        provider: run.provider,
+        model: run.model,
+        workspaceMode: run.workspaceMode,
+        workspacePath,
+        budget: structuredClone(budget),
+        permissionScope: structuredClone(permissionScope),
+        timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
+      });
+    }
+
+    return {
+      run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
+      workspacePath, credentialBinding, credentialRef, policy: snapshot.capabilities
+    };
+  }
+
+  async function postLaunchFailure(input, plan, error) {
+    const serialized = safeErrorMessage(error);
+    let stateRecorded = true;
+    let stateRecordErrorCode = null;
+    try {
+      await Promise.resolve(repository.recordRunLaunchFailure({
+        projectId: input.projectId,
+        missionId: input.missionId,
+        runId: plan.run.id,
+        actor: input.actor,
+        expectedGeneration: input.generation,
+        idempotencyKey: commandKey('start-failed', plan.run.id, input.generation),
+        failureCode: serialized.code,
+        failureSummary: serialized.message
+      }));
+    } catch (recordError) {
+      stateRecorded = false;
+      stateRecordErrorCode = typeof recordError?.code === 'string'
+        ? recordError.code : 'STATE_RECORD_FAILED';
+      // Preserve the first failure. Lease expiry recovery remains available.
+    }
+    return {
+      runId: plan.run.id,
+      runtimeSessionId: null,
+      processId: null,
+      processStatus: 'failed_to_start',
+      exitCode: null,
+      exitSignal: null,
+      started: false,
+      stateRecorded,
+      stateRecordErrorCode,
+      runState: stateRecorded ? 'blocked' : null,
+      dispatchStatus: stateRecorded ? 'uncertain' : null,
+      error: serialized,
+      verification: { status: 'pending', passed: false, independent: false }
+    };
+  }
+
+  async function markUncertain(input, plan, error) {
+    const serialized = safeErrorMessage(error);
+    let recorded = true;
+    try {
+      await Promise.resolve(repository.markRunUncertain({
+        projectId: input.projectId,
+        missionId: input.missionId,
+        runId: plan.run.id,
+        actor: input.actor,
+        expectedGeneration: input.generation,
+        idempotencyKey: commandKey('uncertain', plan.run.id, input.generation),
+        failureCode: serialized.code,
+        failureSummary: serialized.message
+      }));
+    } catch {
+      recorded = false;
+    }
+    return {
+      runId: plan.run.id,
+      runtimeSessionId: null,
+      processId: null,
+      processStatus: 'unknown',
+      exitCode: null,
+      exitSignal: null,
+      started: true,
+      runState: 'blocked',
+      stateRecorded: recorded,
+      error: serialized,
+      verification: { status: 'pending', passed: false, independent: false }
+    };
+  }
+
+  async function launch(trustedInput, rawRequest) {
+    const trusted = requireTrusted(trustedInput, 'launch');
+    const request = requireRequest(rawRequest, requestFields);
+    const ids = { projectId: trusted.projectId, missionId: trusted.missionId };
+    const launchInput = {
+      ...ids,
+      runId: request.runId,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration,
+      idempotencyKey: request.idempotencyKey,
+      ...(request.requestId ? { requestId: request.requestId } : {})
+    };
+    const initialRun = repository.getAgentRun({ ...ids, id: request.runId });
+    const initialDispatch = initialRun
+      ? repository.getRunDispatch({ ...ids, runId: request.runId })
+      : null;
+    // Command replay is checked by the durable repository receipt before any
+    // local adapter or credential work. A replay never mints another permit.
+    if (initialDispatch && initialDispatch.status !== 'claimed') {
+      const replay = repository.beginRunLaunch(launchInput);
+      if (replay.launchGranted) {
+        throw createRuntimeError('RUN_LEASE_NOT_HELD', 'Run 状态冲突，拒绝重复启动');
+      }
+      return replayLaunchResult(request.runId, replay);
+    }
+    const plan = await preflight(trusted, request);
+
+    const permit = repository.beginRunLaunch(launchInput);
+    if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
+
+    const activeKey = `${plan.run.id}\0${request.expectedGeneration}`;
+    const controller = new AbortController();
+    const activeEntry = {
+      controller,
+      cancelRequested: false,
+      plan,
+      started: false,
+      processId: null,
+      sessionId: null
+    };
+    active.set(activeKey, activeEntry);
+    const secrets = [];
+    let credential = null;
+    let startedConfirmed = false;
+    let lastSequence = 0;
+    let queuedSubagentSequence = 0;
+    let subagentEventQueue = Promise.resolve();
+    let subagentEventError = null;
+    const emittedById = new Map();
+
+    const emitEvents = async (rawEvents, normalized = false) => {
+      const incoming = normalized ? rawEvents : (() => {
+        const uniqueRaw = [];
+        for (const raw of rawEvents || []) {
+          const id = raw?.id;
+          if (id && emittedById.has(id)) {
+            if (canonicalJson(emittedById.get(id)) !== canonicalJson(raw)) {
+              throw createRuntimeError('INVALID_ADAPTER_REQUEST', '重复 Adapter 事件内容冲突');
+            }
+            continue;
+          }
+          uniqueRaw.push(raw);
+        }
+        return normalizeAdapterEvents(uniqueRaw, {
+          runId: plan.run.id, secrets, lastSequence
+        });
+      })();
+      for (const event of incoming) {
+        if (emittedById.has(event.id)) {
+          if (canonicalJson(emittedById.get(event.id)) !== canonicalJson(event)) {
+            throw createRuntimeError('INVALID_ADAPTER_REQUEST', '重复 Adapter 事件内容冲突');
+          }
+          continue;
+        }
+        if (event.sequence <= lastSequence) {
+          throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter 事件顺序倒退');
+        }
+        const payload = {
+          ...event.payload,
+          ...(event.parentRuntimeAgentId ? { parentRuntimeAgentId: event.parentRuntimeAgentId } : {})
+        };
+        const written = repository.appendWorkerEvent({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration,
+          event: {
+            id: event.id,
+            type: event.type,
+            summary: event.summary,
+            payload,
+            ...(event.runtimeAgentId ? { runtimeAgentId: event.runtimeAgentId } : {})
+          }
+        });
+        emittedById.set(event.id, event);
+        lastSequence = event.sequence;
+        if (written.id !== event.id) {
+          throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter 事件 ID 冲突');
+        }
+      }
+    };
+
+    try {
+      if (plan.credentialRef) {
+        credential = await credentialStore.resolve({
+          ref: plan.credentialRef,
+          context: plan.credentialBinding
+        });
+        secrets.push(credential);
+      }
+      const subagentController = plan.subagents.mode === 'native'
+        ? createSubagentBudgetController({
+          evaluation: plan.subagents,
+          parentBudget: plan.budget,
+          parentSignal: controller.signal,
+          onEvent: (type, payload) => {
+            const nextSequence = Math.max(lastSequence, queuedSubagentSequence) + 1;
+            queuedSubagentSequence = nextSequence;
+            const next = {
+              id: commandKey('subagent-event', plan.run.id, nextSequence),
+              type,
+              summary: type === 'run.subagent.aggregate' ? 'Runtime 子 Agent 聚合状态更新' : 'Runtime 子 Agent 状态更新',
+              sequence: nextSequence,
+              payload
+            };
+            subagentEventQueue = subagentEventQueue.then(() => {
+              if (subagentEventError) return;
+              return emitEvents([next], true);
+            }).catch((error) => { subagentEventError = error; });
+          }
+        })
+        : null;
+      const executionContext = Object.freeze({
+        runId: plan.run.id,
+        projectId: trusted.projectId,
+        missionId: trusted.missionId,
+        provider: plan.run.provider,
+        model: plan.run.model,
+        reasoningLevel: plan.run.reasoningLevel,
+        workspaceMode: plan.run.workspaceMode,
+        workspacePath: plan.workspacePath,
+        generation: request.expectedGeneration,
+        timeoutSeconds: plan.policy.execution_policy.timeout_seconds,
+        maxRetries: plan.policy.execution_policy.max_retries,
+        cancellation: plan.policy.execution_policy.cancellation,
+        permissionScope: plan.permissionScope,
+        budget: plan.budget,
+        credential,
+        signal: controller.signal,
+        subagents: subagentController,
+        async onStarted({ runtimeSessionId = null, processId = null }) {
+          const receipt = repository.confirmRunStarted({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey('started', plan.run.id, request.expectedGeneration),
+            executorSessionId: runtimeSessionId,
+            processId
+          });
+          activeEntry.started = true;
+          activeEntry.processId = processId;
+          activeEntry.sessionId = runtimeSessionId;
+          startedConfirmed = true;
+          return receipt;
+        },
+        async emitEvent(event) {
+          await emitEvents([event]);
+        }
+      });
+
+      let rawResult;
+      try {
+        rawResult = await plan.adapter.execute(executionContext);
+      } catch (error) {
+        const classified = classifyRuntimeError(error, 'RUNTIME_CRASHED', secrets);
+        if (!error?.started && !startedConfirmed) {
+          return await postLaunchFailure({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
+          }, plan, classified);
+        }
+        if (error?.processStatus === 'unknown' || classified.code === 'CANCEL_NOT_CONFIRMED'
+            || classified.code === 'START_CONFIRMATION_FAILED') {
+          return await markUncertain({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration
+          }, plan, classified);
+        }
+        const normalizedError = serializeRuntimeError(classified);
+        try {
+          const terminal = repository.recordFailedRun({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey('failed', plan.run.id, request.expectedGeneration),
+            failureCode: normalizedError.code,
+            failureSummary: normalizedError.message,
+            exitCode: null
+          });
+          return clientResult(plan.run.id, {
+            started: true,
+            runtimeSessionId: activeEntry.sessionId,
+            processId: activeEntry.processId,
+            processStatus: 'crashed',
+            exitCode: null,
+            error: normalizedError,
+            runState: 'failed',
+            dispatchStatus: terminal.status
+          }, secrets);
+        } catch (recordError) {
+          return await markUncertain({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration
+          }, plan, recordError);
+        }
+      }
+      await subagentEventQueue;
+      if (subagentEventError) {
+        return await markUncertain({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan, subagentEventError);
+      }
+
+      let result;
+      try {
+        result = normalizeAdapterResult(rawResult, {
+          runId: plan.run.id,
+          started: startedConfirmed,
+          secrets
+        });
+      } catch (error) {
+        return await markUncertain({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan, error);
+      }
+      activeEntry.sessionId = result.runtimeSessionId ?? activeEntry.sessionId;
+      activeEntry.processId = result.processId ?? activeEntry.processId;
+
+      try {
+        await emitEvents(result.events, true);
+        let usage = null;
+        if (result.usage && Object.values(result.usage).some(value => value !== null)) {
+          if (Object.values(result.usage).some(value => value === null)) {
+            throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter usage 必须完整报告四项或全部缺失');
+          }
+          usage = {
+            tokens: result.usage.tokens,
+            cost_micros: result.usage.cost_micros,
+            wall_time_seconds: result.usage.wall_time_seconds,
+            turns: result.usage.turns
+          };
+          repository.appendWorkerEvent({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            event: {
+              id: commandKey('usage', plan.run.id, request.expectedGeneration),
+              type: 'run.usage',
+              summary: '记录 Adapter 报告的用量',
+              payload: { usage }
+            }
+          });
+          const exceeded = [];
+          for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+            if (usage[field] > plan.budget[field]) {
+              exceeded.push({
+                scope: 'run', budget: field, limit: plan.budget[field], used: usage[field]
+              });
+            }
+          }
+          const missionUsageAfter = repository.getMissionBudgetUsage(ids);
+          const missionBudget = plan.mission.budget && typeof plan.mission.budget === 'object'
+            ? plan.mission.budget : {};
+          for (const [budgetField, usageField] of [
+            ['tokens', 'tokens'], ['cost_micros', 'costMicros'],
+            ['wall_time_seconds', 'wallTimeSeconds'], ['turns', 'turns']
+          ]) {
+            const limit = missionBudget[budgetField];
+            if (Number.isSafeInteger(limit) && missionUsageAfter[usageField] > limit) {
+              exceeded.push({
+                scope: 'mission', budget: budgetField, limit,
+                used: missionUsageAfter[usageField]
+              });
+            }
+          }
+          if (exceeded.length) {
+            result.error = serializeRuntimeError(createRuntimeError(
+              'BUDGET_EXHAUSTED', 'Adapter 报告的用量超过 Run 或 Mission 预算',
+              { details: exceeded[0] }
+            ));
+          }
+        }
+      } catch (error) {
+        return await markUncertain({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan, error);
+      }
+
+      if (result.error?.code === 'CANCEL_NOT_CONFIRMED' || result.processStatus === 'unknown') {
+        return await markUncertain({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan, result.error || createRuntimeError('EXECUTION_UNCERTAIN', '执行结果不明'));
+      }
+      if (result.processStatus === 'cancelled') {
+        if (!startedConfirmed) {
+          return await postLaunchFailure({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
+          }, plan, createRuntimeError('RUN_CANCELLED', '启动确认前已取消，未创建可确认进程'));
+        }
+        const terminal = repository.confirmRunCancellation({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration,
+          idempotencyKey: commandKey('cancelled', plan.run.id, request.expectedGeneration)
+        });
+        return clientResult(plan.run.id, {
+          ...result,
+          runState: 'cancelled',
+          dispatchStatus: terminal.status
+        }, secrets);
+      }
+      if (result.error) {
+        const terminal = repository.recordFailedRun({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration,
+          idempotencyKey: commandKey('failed', plan.run.id, request.expectedGeneration),
+          failureCode: result.error.code,
+          failureSummary: result.error.message,
+          exitCode: result.exitCode
+        });
+        return clientResult(plan.run.id, {
+          ...result,
+          runState: 'failed',
+          dispatchStatus: terminal.status
+        }, secrets);
+      }
+
+      // Exit code 0 (or an API's unavailable exit code) only means the executor
+      // stopped. The Run remains blocked until independent verification.
+      const terminal = repository.recordRunExit({
+        ...ids,
+        runId: plan.run.id,
+        actor: trusted.actor,
+        expectedGeneration: request.expectedGeneration,
+        idempotencyKey: commandKey('exit', plan.run.id, request.expectedGeneration),
+        exitCode: result.exitCode
+      });
+      return clientResult(plan.run.id, {
+        ...result,
+        runState: 'blocked',
+        dispatchStatus: terminal.status
+      }, secrets);
+    } finally {
+      credential = null;
+      secrets.length = 0;
+      active.delete(activeKey);
+    }
+  }
+
+  function replayLaunchResult(runId, receipt) {
+    return {
+      runId,
+      runtimeSessionId: null,
+      processId: null,
+      processStatus: receipt.status || 'already_launched',
+      exitCode: null,
+      exitSignal: null,
+      started: false,
+      replayed: receipt.replayed === true,
+      launchGranted: false,
+      verification: { status: 'pending', passed: false, independent: false }
+    };
+  }
+
+  function clientResult(runId, value, secrets) {
+    return {
+      runId,
+      runtimeSessionId: value.runtimeSessionId ?? null,
+      processId: value.processId ?? null,
+      processStatus: value.processStatus ?? 'unknown',
+      exitCode: value.exitCode ?? null,
+      exitSignal: value.exitSignal ?? null,
+      started: value.started !== false,
+      runState: value.runState,
+      dispatchStatus: value.dispatchStatus ?? null,
+      availability: {
+        processId: (value.processId ?? null) !== null,
+        exitCode: (value.exitCode ?? null) !== null
+      },
+      events: (value.events || []).map(event => ({
+        id: event.id,
+        sequence: event.sequence,
+        type: event.type,
+        summary: event.summary,
+        runtimeAgentId: event.runtimeAgentId ?? null
+      })),
+      error: value.error ?? null,
+      usage: value.usage ?? null,
+      verification: { status: 'pending', passed: false, independent: false }
+    };
+  }
+
+  async function cancel(trustedInput, rawRequest) {
+    const trusted = requireTrusted(trustedInput, 'cancel');
+    const request = requireRequest(rawRequest, cancelRequestFields);
+    const ids = { projectId: trusted.projectId, missionId: trusted.missionId };
+    const receipt = repository.requestRunCancellation({
+      ...ids,
+      runId: request.runId,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration,
+      idempotencyKey: request.idempotencyKey,
+      ...(request.requestId ? { requestId: request.requestId } : {})
+    });
+    const activeKey = `${request.runId}\0${request.expectedGeneration}`;
+    const activeEntry = active.get(activeKey);
+    if (activeEntry) {
+      activeEntry.cancelRequested = true;
+      activeEntry.controller.abort('cancel_requested');
+    }
+    return {
+      runId: request.runId,
+      status: 'cancel_requested',
+      confirmed: false,
+      activeInvocation: Boolean(activeEntry),
+      requestVersion: receipt.version,
+      generation: receipt.generation
+    };
+  }
+
+  function status(trustedInput, { runId }) {
+    const trusted = requireTrusted(trustedInput, 'status');
+    if (typeof runId !== 'string' || !runId) {
+      throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'runId 无效');
+    }
+    const ids = { projectId: trusted.projectId, missionId: trusted.missionId };
+    const run = repository.getAgentRun({ ...ids, id: runId });
+    if (!run) throw createRuntimeError('RUN_NOT_FOUND', '当前 Mission 下不存在该 Run');
+    const dispatch = repository.getRunDispatch({ ...ids, runId });
+    const activeEntry = active.get(`${runId}\0${run.leaseGeneration}`);
+    let exitCode = run.exitCode ?? null;
+    if (exitCode === null && ['exited', 'closed'].includes(dispatch?.status)) {
+      const exitEvents = repository.listRunEventsAfterCursor({
+        ...ids, runId, type: 'executor.exited', limit: 10
+      });
+      const latest = exitEvents.at(-1);
+      if (Number.isSafeInteger(latest?.payload?.exitCode)) exitCode = latest.payload.exitCode;
+    }
+    return {
+      runId,
+      runtimeSessionId: run.executorSessionId ?? null,
+      processId: run.processId ?? null,
+      processStatus: dispatch?.status ?? 'not_dispatched',
+      exitCode,
+      runState: run.state,
+      leaseGeneration: run.leaseGeneration,
+      leaseExpiresAt: run.leaseExpiresAt ?? null,
+      activeInvocation: Boolean(activeEntry),
+      recoveryRequired: dispatch?.status === 'uncertain',
+      failureCode: run.failureCode ?? null,
+      verification: { status: 'pending', passed: false, independent: false }
+    };
+  }
+
+  return Object.freeze({ launch, cancel, status });
+}

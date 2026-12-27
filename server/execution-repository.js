@@ -1,9 +1,17 @@
 import { canonicalJson, isJsonObject } from './mission-domain.js';
 import { snapshotForRun } from './runtime-catalog.js';
 import { createDispatchRepository } from './dispatch-repository.js';
+import { validateRelativeAgentPath } from './security-policy.js';
 
 const RUN_TYPES = new Set(['planner', 'reviewer', 'execution', 'integration', 'synthesis', 'verification']);
 const MAX = Number.MAX_SAFE_INTEGER;
+const MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024;
+const RESERVED_WORKER_EVENT_TYPES = new Set([
+  'run.created', 'run.queued', 'run.lease_claimed', 'run.launch_requested', 'run.started',
+  'executor.exited', 'run.recovery_required', 'run.retired', 'run.launch_failed',
+  'run.cancel.requested', 'run.cancel.confirmed', 'artifact.created',
+  'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved'
+]);
 
 function fail(status, code, message) {
   throw Object.assign(new Error(message), { status, code });
@@ -53,7 +61,8 @@ function pageSize(input) {
 
 // Only internal column lists reach SQL. Callers supply values, never identifiers.
 export function createExecutionRepository({
-  database: db, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId
+  database: db, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan,
+  generatedId, snapshotForRun: buildRunSnapshot = snapshotForRun
 }) {
   function scope(input, fields) {
     if (!isJsonObject(input)) invalid('必须提供参数对象');
@@ -109,9 +118,14 @@ export function createExecutionRepository({
     if (runtimeAgentId && !runId) invalid('Runtime 子 Agent 必须绑定 Run');
     const summary = text(input.summary, 'summary');
     if (Buffer.byteLength(summary) > 4096) invalid('summary 超过 4096 字节');
+    const type = text(input.type, 'type', 128);
+    if (workerReplay && (RESERVED_WORKER_EVENT_TYPES.has(type)
+        || !/^[a-z][a-z0-9_.-]{0,127}$/.test(type))) {
+      invalid('Worker 或 Adapter 不能写入服务端生命周期事件或非法事件类型');
+    }
     const fact = {
       project_id: ids[0], mission_id: ids[1], run_id: runId, runtime_agent_id: runtimeAgentId,
-      type: text(input.type, 'type', 128), source: text(input.source, 'source', 64),
+      type, source: text(input.source, 'source', 64),
       source_runtime: optional(input.sourceRuntime, 'sourceRuntime', 128), summary,
       payload_json: encode(input.payload === undefined ? {} : input.payload, 'payload'),
       request_id: optional(input.requestId, 'requestId')
@@ -177,7 +191,7 @@ export function createExecutionRepository({
       agent_profile_id: profile.id, run_type: runType, logical_run_key: key, attempt,
       provider: profile.provider, executor_type: profile.executorType, model: profile.model,
       reasoning_level: profile.reasoningLevel, agent_profile_version: profile.version,
-      profile_snapshot_json: encode(snapshotForRun(profile), 'profileSnapshot'),
+      profile_snapshot_json: encode(buildRunSnapshot(profile), 'profileSnapshot'),
       workspace_mode: mode, created_at: now, updated_at: now
     });
     record(input, id, 'run.created', '创建执行记录', { runType, attempt, logicalRunKey: key });
@@ -213,16 +227,17 @@ export function createExecutionRepository({
     const ref = text(input.storageRef, 'storageRef', 2048);
     const kind = input.storageKind ?? 'relative_path';
     if (!['relative_path', 'opaque_ref'].includes(kind)) invalid('未知存储类型');
-    if (kind === 'relative_path' && (ref.includes(':') ||
-      ref.split(/[\\/]/).some(part => !part || part === '.' || part === '..' || /[. ]$/.test(part)))) {
-      invalid('请提供受管目录内的相对路径');
+    if (kind === 'relative_path') {
+      try { validateRelativeAgentPath(ref, 'storageRef'); }
+      catch { invalid('请提供受管目录内的相对路径'); }
     }
     if (!/^[a-f0-9]{64}$/.test(text(input.checksum, 'checksum'))) invalid('摘要格式错误');
     const fact = {
       id, project_id: ids[0], mission_id: ids[1], run_id: runId,
       artifact_type: text(input.artifactType, 'artifactType', 64), name: text(input.name, 'name', 256),
       storage_kind: kind, storage_ref: ref, checksum: input.checksum,
-      size_bytes: integer(input.sizeBytes, 'sizeBytes', 0), mime_type: optional(input.mimeType, 'mimeType'),
+      size_bytes: integer(input.sizeBytes, 'sizeBytes', 0, MAX_ARTIFACT_BYTES),
+      mime_type: optional(input.mimeType, 'mimeType', 255),
       commit_id: optional(input.commitId, 'commitId'),
       metadata_json: encode(input.metadata === undefined ? {} : input.metadata, 'metadata'),
       created_by: text(input.createdBy, 'createdBy')
@@ -277,6 +292,77 @@ export function createExecutionRepository({
       args.push(text(input.type, 'type', 128));
     }
     return db.prepare(sql + ' ORDER BY sequence LIMIT ?').all(...args, pageSize(input)).map(decode);
+  }
+
+  function getRunEvent(input) {
+    const ids = scope(input, 'id');
+    const row = db.prepare(`SELECT * FROM run_events
+      WHERE project_id=? AND mission_id=? AND id=?`).get(...ids, text(input.id, 'id'));
+    return row ? decode(row) : null;
+  }
+
+  function getLatestAdapterSequence(input) {
+    const ids = scope(input, 'runId');
+    const runId = text(input.runId, 'runId');
+    requireRun(ids, runId);
+    const row = db.prepare(`SELECT COALESCE(MAX(
+      CASE WHEN typeof(json_extract(payload_json, '$.adapter_sequence')) = 'integer'
+        THEN json_extract(payload_json, '$.adapter_sequence') END
+    ), 0) AS last FROM run_events WHERE project_id=? AND mission_id=? AND run_id=?`)
+      .get(...ids, runId);
+    return row?.last ?? 0;
+  }
+
+  function getMissionBudgetUsage(input) {
+    const ids = scope(input, '');
+    const rows = db.prepare(`SELECT run_id,payload_json FROM run_events
+      WHERE project_id=? AND mission_id=? AND type='run.usage'
+      ORDER BY run_id,sequence`).all(...ids);
+    const latest = new Map();
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.payload_json);
+        const usage = parsed?.usage;
+        if (!isJsonObject(usage)) continue;
+        const clean = {};
+        for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+          const value = usage[field];
+          clean[field] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
+        }
+        latest.set(row.run_id, clean);
+      } catch {
+        // Corrupt legacy usage events are ignored and never grant extra budget.
+      }
+    }
+    const total = { tokens: 0, costMicros: 0, wallTimeSeconds: 0, turns: 0 };
+    for (const usage of latest.values()) {
+      total.tokens += usage.tokens;
+      total.costMicros += usage.cost_micros;
+      total.wallTimeSeconds += usage.wall_time_seconds;
+      total.turns += usage.turns;
+    }
+    return total;
+  }
+
+  // Security rejections are recorded outside the denied business transaction.
+  // Failure to write this audit is handled by the caller without turning a
+  // denial into an allow.
+  function auditSecurityDenial(input) {
+    return runTransaction(() => {
+      const ids = scope(input, 'action reason runId generation resource');
+      const action = text(input.action, 'action', 128);
+      const reason = text(input.reason, 'reason', 128);
+      const runId = optional(input.runId, 'runId', 256);
+      const generation = input.generation == null
+        ? null
+        : integer(input.generation, 'generation', 0);
+      const resource = optional(input.resource, 'resource', 512);
+      return appendRunEvent({
+        projectId: ids[0], missionId: ids[1], runId: null, type: 'security.permission_denied',
+        source: 'security', summary: '拒绝越权的 Mission Run 操作',
+        payload: { action, reason, runId, generation, resource }
+      });
+    });
   }
 
   function listByCreation(input, table) {
@@ -370,6 +456,10 @@ export function createExecutionRepository({
     listMissionRuns: input => listByCreation(input, 'agent_runs'),
     listRunAttempts,
     listRunEventsAfterCursor,
+    getRunEvent,
+    getLatestAdapterSequence,
+    getMissionBudgetUsage,
+    auditSecurityDenial,
     getArtifact: input => decode(scopedRow('artifacts', scope(input, 'id'), input.id)),
     listMissionArtifacts: input => listByCreation(input, 'artifacts'),
     listRunArtifacts(input) {

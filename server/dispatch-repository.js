@@ -216,21 +216,75 @@ export function createDispatchRepository({
 
   const confirmRunStarted = command('started', fenced+' executorSessionId processId', (input,row) => {
     assertLease(input,row,['starting']);
-    const session = text(input.executorSessionId,'executorSessionId',512);
+    const session = input.executorSessionId == null ? null : text(input.executorSessionId,'executorSessionId',512);
     const pid = input.processId == null ? null : integer(input.processId,'processId');
     const receipt = change(row,{state:'running',started_at:row.now,executor_session_id:session,process_id:pid},'running');
-    emit(input,'run.started','执行器已确认启动',{generation:receipt.generation,processId:pid});
+    emit(input,'run.started','执行器已确认启动',
+      {generation:receipt.generation,processId:pid,sessionId:session});
     return receipt;
   });
 
+  const recordRunLaunchFailure = command('launch-failed',
+    fenced+' failureCode failureSummary', (input,row) => {
+      assertLease(input,row,['starting']);
+      const code = text(input.failureCode,'failureCode',128);
+      const summary = text(input.failureSummary,'failureSummary',1024);
+      emit(input,'run.launch_failed','启动许可已发出，但执行器未创建进程',
+        {generation:row.run.lease_generation,failureCode:code,requiresRecovery:true});
+      // v11 deliberately has no starting -> closed transition. After a permit
+      // exists, retain the slot and recovery evidence until a human confirms
+      // that no process or session survived.
+      const receipt = markUncertainRow(input,row,{
+        priorStatus:row.dispatch.status,generation:row.run.lease_generation,
+        workerId:row.run.worker_id,processId:row.run.process_id,
+        sessionId:row.run.executor_session_id,worktree:row.run.worktree_path,
+        branch:row.run.branch,baseCommit:row.run.base_commit,mode:'launch_failed',
+        failureCode:code
+      },code,summary);
+      return receipt;
+    });
+
   const recordRunExit = command('exit', fenced+' exitCode', (input,row) => {
     assertLease(input,row,['running']);
-    const code = integer(input.exitCode,'exitCode',-Number.MAX_SAFE_INTEGER);
+    const code = input.exitCode == null
+      ? null
+      : integer(input.exitCode,'exitCode',-Number.MAX_SAFE_INTEGER);
     // A clean process exit still requires independent verification.
-    const receipt = code === 0
+    const receipt = code === 0 || code === null
       ? change(row,{...clearLease,state:'blocked'},'exited')
       : change(row,{...clearLease,state:'failed',exit_code:code,ended_at:row.now,failure_code:'EXECUTOR_EXIT'},'closed');
-    emit(input,'executor.exited','记录执行器退出结果',{exitCode:code,generation:receipt.generation});
+    emit(input,'executor.exited','记录执行器退出结果',
+      {exitCode:code,outcome:code === 0 || code === null ? 'awaiting_verification' : 'failed',
+        generation:receipt.generation});
+    return receipt;
+  });
+
+  const recordFailedRun = command('failed', fenced+' failureCode failureSummary exitCode', (input,row) => {
+    assertLease(input,row,['running']);
+    const code = text(input.failureCode,'failureCode',128);
+    const summary = text(input.failureSummary,'failureSummary',1024);
+    const exitCode = input.exitCode == null ? null
+      : integer(input.exitCode,'exitCode',-Number.MAX_SAFE_INTEGER);
+    const receipt = change(row,{...clearLease,state:'failed',ended_at:row.now,
+      failure_code:code,failure_summary:summary,...(exitCode === null ? {} : {exit_code:exitCode})},'closed');
+    emit(input,'executor.exited','记录执行器失败退出',
+      {exitCode,failureCode:code,outcome:'failed',generation:receipt.generation});
+    return receipt;
+  });
+
+  const requestRunCancellation = command('cancel-requested', fenced, (input,row) => {
+    assertLease(input,row,['starting','running']);
+    emit(input,'run.cancel.requested','已记录取消请求，等待确认执行停止',
+      {generation:row.run.lease_generation});
+    return {runId:row.run.id,status:'cancel_requested',version:row.run.version,
+      generation:row.run.lease_generation,expiresAt:row.run.lease_expires_at};
+  });
+
+  const confirmRunCancellation = command('cancel-confirmed', fenced, (input,row) => {
+    assertLease(input,row,['starting','running']);
+    const receipt = change(row,{...clearLease,state:'cancelled',ended_at:row.now,
+      failure_code:'RUN_CANCELLED',failure_summary:'执行器已确认停止'},'closed');
+    emit(input,'run.cancel.confirmed','已确认取消并停止执行',{generation:receipt.generation});
     return receipt;
   });
 
@@ -267,22 +321,42 @@ export function createDispatchRepository({
         if (dispatch.status === 'claimed' && !run.process_id && !run.executor_session_id && !run.started_at) {
           return requeue(target,row,true);
         }
-        const decisionId = generatedId('decision');
-        const evidence = { priorStatus:dispatch.status, generation:run.lease_generation,
-          workerId:run.worker_id, processId:run.process_id, sessionId:run.executor_session_id,
-          worktree:run.worktree_path, branch:run.branch, baseCommit:run.base_commit };
-        const decision = db.prepare(`INSERT INTO human_decisions
-          (id,project_id,mission_id,run_id,task_id,plan_id,type,title,question,context_json,requested_by,requested_at)
-          VALUES (?,?,?,?,?,?,'run_recovery','执行状态待核实','确认旧进程和会话均已停止，且工作区已保留？',?,'system:recovery',?)`)
-          .run(decisionId,...ids,run.id,run.task_id,run.plan_id,canonicalJson(evidence),now);
-        if (decision.changes !== 1) conflict('RECOVERY_FAILED','未创建恢复决策');
-        const receipt = change(row,{...clearLease,state:'blocked',failure_code:'EXECUTION_UNCERTAIN',
-          failure_summary:'Lease expired after launch intent'},'uncertain',decisionId);
-        emit(target,'run.recovery_required','启动后租约失效，等待人工核实',{decisionId,generation:receipt.generation});
-        return {...receipt,decisionId};
+        return markUncertainRow(target,row,{
+          priorStatus:dispatch.status,generation:run.lease_generation,
+          workerId:run.worker_id,processId:run.process_id,sessionId:run.executor_session_id,
+          worktree:run.worktree_path,branch:run.branch,baseCommit:run.base_commit,mode:'lease_expired'
+        },'EXECUTION_UNCERTAIN','Lease expired after launch intent');
       });
     });
   }
+
+  function markUncertainRow(input,row,evidence,failureCode,failureSummary) {
+    const decisionId = generatedId('decision');
+    const decision = db.prepare(`INSERT INTO human_decisions
+      (id,project_id,mission_id,run_id,task_id,plan_id,type,title,question,context_json,requested_by,requested_at)
+      VALUES (?,?,?,?,?,?,'run_recovery','执行状态待核实','确认旧进程和会话均已停止，且工作区已保留？',?,'system:recovery',?)`)
+      .run(decisionId,input.projectId,input.missionId,row.run.id,row.run.task_id,row.run.plan_id,
+        canonicalJson(evidence),row.now);
+    if (decision.changes !== 1) conflict('RECOVERY_FAILED','未创建恢复决策');
+    const receipt = change(row,{...clearLease,state:'blocked',failure_code:failureCode,
+      failure_summary:failureSummary},'uncertain',decisionId);
+    emit(input,'run.recovery_required','执行结果不明，等待人工核实',
+      {decisionId,generation:receipt.generation});
+    return {...receipt,decisionId};
+  }
+
+  const markRunUncertain = command('uncertain',
+    fenced+' failureCode failureSummary', (input,row) => {
+      assertLease(input,row,['starting','running']);
+      const code = text(input.failureCode,'failureCode',128);
+      const summary = text(input.failureSummary,'failureSummary',1024);
+      return markUncertainRow(input,row,{
+        priorStatus:row.dispatch.status,generation:row.run.lease_generation,
+        workerId:row.run.worker_id,processId:row.run.process_id,
+        sessionId:row.run.executor_session_id,worktree:row.run.worktree_path,
+        branch:row.run.branch,baseCommit:row.run.base_commit,mode:'adapter_connection_lost'
+      },code,summary);
+    });
 
   const retireUncertainRun = command('retire','runId decisionId', (input,row) => {
     const {run,dispatch} = row;
@@ -321,6 +395,13 @@ export function createDispatchRepository({
       });
   }
 
+  function getRunDispatch(input) {
+    const ids = scope(input,'runId');
+    requireRun(ids, text(input.runId,'runId'));
+    const row = get(ids,input.runId);
+    return row ? { ...row } : null;
+  }
+
   function recoverDispatchesOnStartup() {
     const missions = db.prepare(`SELECT DISTINCT d.project_id AS projectId,d.mission_id AS missionId
       FROM run_dispatches d JOIN agent_runs r ON r.id=d.run_id
@@ -339,6 +420,8 @@ export function createDispatchRepository({
   return {
     createAgentRunOnce, enqueueRunDispatch, listQueuedDispatches, cancelQueuedDispatch,
     claimRunLease, renewRunLease, releaseRunLease, beginRunLaunch, confirmRunStarted, recordRunExit,
+    recordFailedRun, recordRunLaunchFailure, requestRunCancellation, confirmRunCancellation,
+    markRunUncertain, getRunDispatch,
     recoverExpiredRunLeases, recoverDispatchesOnStartup, inspectRunRecovery, retireUncertainRun,
     appendWorkerEvent: input => workerWrite(input,'event',appendRunEvent),
     createWorkerArtifact: input => workerWrite(input,'artifact',createArtifact)

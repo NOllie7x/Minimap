@@ -23,7 +23,11 @@ const tests = [
   ['Execution repository', 'tools/execution-repository-test.mjs'],
   ['Dispatch consistency', 'tools/dispatch-consistency-test.mjs'],
   ['Data layer acceptance', 'tools/data-layer-acceptance-test.mjs'],
-  ['Runtime capability matrix', 'tools/runtime-capabilities-test.mjs']
+  ['Runtime capability matrix', 'tools/runtime-capabilities-test.mjs'],
+  ['Runtime Profile and Adapter', 'tools/runtime-adapter-test.mjs'],
+  ['Runtime Subagent boundary', 'tools/runtime-subagent-test.mjs'],
+  ['Runtime security and credentials', 'tools/runtime-security-test.mjs'],
+  ['Runtime joint acceptance', 'tools/runtime-joint-acceptance-test.mjs']
 ];
 
 for (const [name, script] of tests) {

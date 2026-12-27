@@ -193,11 +193,22 @@ const cli = spawnSync(process.execPath, ['tools/runtime-matrix.mjs', '--json'], 
 assert.equal(cli.status, 0);
 assert.deepEqual(JSON.parse(cli.stdout).runtimes, runtimeMatrix.list());
 const codex = runtimeMatrix.list().find(item => item.runtime === 'codex');
+const codexAlpha = runtimeMatrix.list().find(item => item.runtime === 'codex'
+  && item.version === '0.180.0-alpha.5.1');
+const codexStable = runtimeMatrix.list().find(item => item.runtime === 'codex'
+  && item.version === '0.180.0');
 const deepseek = runtimeMatrix.list().find(item => item.runtime === 'chat-completions');
 for (const row of runtimeMatrix.list()) assert.deepEqual(Object.keys(row.features), capabilityNames);
 assert.equal(codex.features.mcp_config.status, 'supported');
 assert.equal(codex.features.supports_mcp.status, 'unknown');
 assert.equal(codex.features.native_subagents.status, 'unknown');
+assert.equal(codexAlpha.revision,
+  'rc1-b93b342628f13af6b2d87ab73a00a625fdb9229965821fc0dbd18e28fcf9adad');
+assert.ok(codexStable);
+assert.match(codexStable.revision, /^rc1-[a-f0-9]{64}$/);
+assert.equal(codexStable.features.mcp_config.status, 'supported');
+assert.equal(codexStable.features.supports_mcp.status, 'unknown');
+assert.equal(codexStable.features.native_subagents.status, 'unknown');
 for (const name of ['supports_function_tools', 'streaming', 'usage_reporting', 'rate_limit']) {
   assert.equal(deepseek.features[name].status, 'unknown');
   assert.equal(deepseek.features[name].reason, 'unverified');

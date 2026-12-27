@@ -147,6 +147,81 @@ export const TOOL_DEFINITIONS = [
       additionalProperties: false
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'minimap_run_context',
+    description: 'Read a Mission Run identity and the current worker permissions. The actor comes only from the trusted Minimap service context.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,15}$' },
+        mission_id: { type: 'string', minLength: 1, maxLength: 256 },
+        run_id: { type: 'string', minLength: 1, maxLength: 256 },
+        expected_generation: { type: 'integer', minimum: 0, maximum: 9007199254740991 }
+      },
+      required: ['project', 'mission_id', 'run_id', 'expected_generation'],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'minimap_run_event',
+    description: 'Append a normalized observable Mission Run event using the trusted worker identity, current lease generation and active phase.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,15}$' },
+        mission_id: { type: 'string', minLength: 1, maxLength: 256 },
+        run_id: { type: 'string', minLength: 1, maxLength: 256 },
+        expected_generation: { type: 'integer', minimum: 0, maximum: 9007199254740991 },
+        event: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', minLength: 1, maxLength: 128 },
+            sequence: { type: 'integer', minimum: 1, maximum: 9007199254740991 },
+            type: { type: 'string', minLength: 1, maxLength: 128 },
+            summary: { type: 'string', minLength: 1, maxLength: 2048 },
+            payload: { type: 'object' },
+            runtime_agent_id: { type: ['string', 'null'], maxLength: 128 },
+            parent_runtime_agent_id: { type: ['string', 'null'], maxLength: 128 }
+          },
+          required: ['id', 'sequence', 'type', 'summary', 'payload'],
+          additionalProperties: false
+        }
+      },
+      required: ['project', 'mission_id', 'run_id', 'expected_generation', 'event'],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'minimap_run_artifact',
+    description: 'Register Mission Run artifact metadata after checking trusted identity, lease generation, active phase, tool permission and contained path.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,15}$' },
+        mission_id: { type: 'string', minLength: 1, maxLength: 256 },
+        run_id: { type: 'string', minLength: 1, maxLength: 256 },
+        expected_generation: { type: 'integer', minimum: 0, maximum: 9007199254740991 },
+        artifact_id: { type: 'string', minLength: 1, maxLength: 256 },
+        artifact_type: { type: 'string', minLength: 1, maxLength: 64 },
+        name: { type: 'string', minLength: 1, maxLength: 256 },
+        storage_kind: { type: 'string', enum: ['relative_path', 'opaque_ref'], default: 'relative_path' },
+        storage_ref: { type: 'string', minLength: 1, maxLength: 2048 },
+        checksum: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+        size_bytes: { type: 'integer', minimum: 0, maximum: 1073741824 },
+        mime_type: { type: ['string', 'null'], maxLength: 255 },
+        commit_id: { type: ['string', 'null'], maxLength: 256 },
+        metadata: { type: 'object' }
+      },
+      required: [
+        'project', 'mission_id', 'run_id', 'expected_generation', 'artifact_id',
+        'artifact_type', 'name', 'storage_ref', 'checksum', 'size_bytes'
+      ],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }
 ];
 
@@ -215,6 +290,35 @@ function idempotencyKey(client, tool, ticket, version, payload) {
     .update(JSON.stringify({ actor: client.actor, tool, ticket, version, payload }))
     .digest('hex');
   return `mcp-${fingerprint}`;
+}
+
+const MISSION_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$';
+
+function missionRunScope(args, includeGeneration = true) {
+  const project = requiredString(args.project, 'project', '^[A-Za-z][A-Za-z0-9_]{0,15}$').toUpperCase();
+  const missionId = requiredString(args.mission_id, 'mission_id', MISSION_ID_PATTERN);
+  const runId = requiredString(args.run_id, 'run_id', MISSION_ID_PATTERN);
+  const result = { project, missionId, runId };
+  if (includeGeneration) {
+    if (args.expected_generation === undefined || args.expected_generation === null) {
+      throw new MinimapMcpError('INVALID_ARGUMENT', 'expected_generation 为必填参数');
+    }
+    result.expectedGeneration = requiredInteger(
+      args.expected_generation, 'expected_generation', 0, Number.MAX_SAFE_INTEGER
+    );
+  }
+  return result;
+}
+
+function missionPath(scope, suffix) {
+  return `/api/v1/projects/${encodeURIComponent(scope.project)}/missions/${encodeURIComponent(scope.missionId)}`
+    + `/runs/${encodeURIComponent(scope.runId)}${suffix ? '/' + suffix : ''}`;
+}
+
+function assertOnlyArguments(args, allowed, tool) {
+  if (Object.keys(args).some(key => !allowed.includes(key))) {
+    throw new MinimapMcpError('INVALID_ARGUMENT', `${tool} 不接受额外字段`);
+  }
 }
 
 function mutationResult(tool, ticket, data) {
@@ -383,6 +487,102 @@ export async function invokeTool(client, name, rawArguments) {
       idempotencyKey: idempotencyKey(client, name, ticket, expectedVersion, payload)
     });
     return mutationResult(name, ticket, data);
+  }
+
+  if (name === 'minimap_run_context') {
+    assertOnlyArguments(args, [
+      'project', 'mission_id', 'run_id', 'expected_generation'
+    ], name);
+    const scope = missionRunScope(args);
+    const data = await client.getJson(missionPath(scope, 'context'), {
+      expected_generation: scope.expectedGeneration
+    });
+    return {
+      tool: name,
+      read_only: true,
+      project: scope.project,
+      mission_id: scope.missionId,
+      run_id: scope.runId,
+      context: data.context,
+      request_id: data.request_id
+    };
+  }
+
+  if (name === 'minimap_run_event') {
+    assertOnlyArguments(args, [
+      'project', 'mission_id', 'run_id', 'expected_generation', 'event'
+    ], name);
+    const scope = missionRunScope(args);
+    const event = asObject(args.event);
+    const allowed = [
+      'id', 'sequence', 'type', 'summary', 'payload',
+      'runtime_agent_id', 'parent_runtime_agent_id'
+    ];
+    if (Object.keys(event).some(key => !allowed.includes(key))) {
+      throw new MinimapMcpError('INVALID_ARGUMENT', 'event 包含不支持的字段');
+    }
+    const payload = asObject(event.payload);
+    const data = await client.postJson(missionPath(scope, 'events'), {
+      expected_generation: scope.expectedGeneration,
+      event: {
+        id: requiredString(event.id, 'event.id'),
+        sequence: requiredInteger(event.sequence, 'event.sequence', 1, Number.MAX_SAFE_INTEGER),
+        type: requiredString(event.type, 'event.type'),
+        summary: requiredString(event.summary, 'event.summary'),
+        payload,
+        runtime_agent_id: optionalString(event.runtime_agent_id, 'event.runtime_agent_id') ?? null,
+        parent_runtime_agent_id: optionalString(
+          event.parent_runtime_agent_id, 'event.parent_runtime_agent_id'
+        ) ?? null
+      }
+    });
+    return {
+      tool: name,
+      read_only: false,
+      project: scope.project,
+      mission_id: scope.missionId,
+      run_id: scope.runId,
+      event: data.event,
+      replayed: data.event?.replayed ?? false,
+      request_id: data.request_id
+    };
+  }
+
+  if (name === 'minimap_run_artifact') {
+    assertOnlyArguments(args, [
+      'project', 'mission_id', 'run_id', 'expected_generation', 'artifact_id',
+      'artifact_type', 'name', 'storage_kind', 'storage_ref', 'checksum',
+      'size_bytes', 'mime_type', 'commit_id', 'metadata'
+    ], name);
+    const scope = missionRunScope(args);
+    const storageKind = optionalString(args.storage_kind, 'storage_kind') || 'relative_path';
+    if (!['relative_path', 'opaque_ref'].includes(storageKind)) {
+      throw new MinimapMcpError('INVALID_ARGUMENT', 'storage_kind 无效');
+    }
+    const data = await client.postJson(missionPath(scope, 'artifacts'), {
+      expected_generation: scope.expectedGeneration,
+      artifact: {
+        id: requiredString(args.artifact_id, 'artifact_id'),
+        artifact_type: requiredString(args.artifact_type, 'artifact_type'),
+        name: requiredString(args.name, 'name'),
+        storage_kind: storageKind,
+        storage_ref: requiredString(args.storage_ref, 'storage_ref'),
+        checksum: requiredString(args.checksum, 'checksum', '^[a-f0-9]{64}$'),
+        size_bytes: requiredInteger(args.size_bytes, 'size_bytes', 0, 1024 * 1024 * 1024),
+        mime_type: optionalString(args.mime_type, 'mime_type') ?? null,
+        commit_id: optionalString(args.commit_id, 'commit_id') ?? null,
+        metadata: asObject(args.metadata)
+      }
+    });
+    return {
+      tool: name,
+      read_only: false,
+      project: scope.project,
+      mission_id: scope.missionId,
+      run_id: scope.runId,
+      artifact: data.artifact,
+      request_id: data.request_id
+    };
   }
 
   throw new MinimapMcpError('UNKNOWN_TOOL', `未知工具：${name}`, { hint: '调用 tools/list 查看可用工具。' });

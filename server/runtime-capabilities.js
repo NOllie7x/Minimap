@@ -1,16 +1,17 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson, isJsonObject } from './mission-domain.js';
+import {
+  canonicalJson, isJsonObject, normalizeRuntimePolicy, validateRuntimePolicy
+} from './mission-domain.js';
+import { capabilityNames } from './runtime-definitions.js';
 
 // A capability describes a runtime, never an authorization or a live Run.
-export const capabilityNames = Object.freeze([
-  'native_subagents', 'subagent_model_override', 'context_isolation', 'shared_filesystem',
-  'supports_mcp', 'supports_function_tools', 'event_stream', 'subagent_event_stream',
-  'supports_interrupt', 'supports_resume', 'usage_reporting', 'cost_reporting',
-  'streaming', 'permission_config', 'rate_limit', 'mcp_config'
-]);
+export { capabilityNames };
 
 const identityFields = ['provider', 'executorType', 'runtime', 'version', 'model', 'platform'];
 const states = ['supported', 'unsupported', 'unknown'];
+const profilePolicyFields = [
+  'profile_config_version', 'requirements', 'subagent_policy', 'execution_policy'
+];
 
 function invalid(message) {
   throw Object.assign(new Error(message), { code: 'INVALID_RUNTIME_CAPABILITY', status: 400 });
@@ -107,9 +108,14 @@ export function createRuntimeMatrix(declarations) {
     if (!isJsonObject(capabilities)) invalid('需要 Profile 能力对象');
     if (!Object.hasOwn(capabilities, 'runtime_name') && !Object.hasOwn(capabilities, 'runtime_version')) {
       if (Object.hasOwn(capabilities, 'runtime_status')) invalid('不能自行提供 Runtime 探测结果');
-      return capabilities;
+      return normalizeRuntimePolicy(capabilities);
     }
-    fields(capabilities, ['runtime_name', 'runtime_version', 'runtime_platform', 'runtime_capability_version', 'runtime_status']);
+    fields(capabilities, [
+      'runtime_name', 'runtime_version', 'runtime_platform', 'runtime_capability_version',
+      'runtime_status', ...profilePolicyFields
+    ]);
+    const policy = normalizeRuntimePolicy(capabilities);
+    validateRuntimePolicy(policy);
     const { runtime_name: runtime, runtime_version: version } = capabilities;
     const platform = executorType === 'cli' ? process.platform : null;
     const row = resolve({ provider, executorType, model, runtime, version, platform });
@@ -121,8 +127,13 @@ export function createRuntimeMatrix(declarations) {
         canonicalJson(capabilities.runtime_status) !== canonicalJson(status))) {
       invalid('能力版本或结果与当前 Runtime 不一致，请重新绑定');
     }
-    return { runtime_name: runtime, runtime_version: version, runtime_platform: platform,
-      runtime_capability_version: row.revision, runtime_status: status };
+    return {
+      ...Object.fromEntries(profilePolicyFields
+        .filter(field => Object.hasOwn(policy, field))
+        .map(field => [field, policy[field]])),
+      runtime_name: runtime, runtime_version: version, runtime_platform: platform,
+      runtime_capability_version: row.revision, runtime_status: status
+    };
   }
 
   function inspectSnapshot(snapshot) {
@@ -137,7 +148,12 @@ export function createRuntimeMatrix(declarations) {
         version: capabilities.runtime_version });
       if (!row.revision) return { reason: 'unknown_runtime', row: null };
       if (row.revision !== capabilities.runtime_capability_version) return { reason: 'stale', row: null };
-      // Return the trusted row even if an external snapshot asserts other statuses.
+      if (Object.hasOwn(capabilities, 'runtime_status')) {
+        const trusted = Object.fromEntries(capabilityNames.map(name => [name, row.features[name].status]));
+        if (canonicalJson(capabilities.runtime_status) !== canonicalJson(trusted)) {
+          return { reason: 'forged_status', row: null };
+        }
+      }
       return { reason: 'matched', row };
     } catch (error) {
       if (error.code === 'INVALID_RUNTIME_CAPABILITY') return { reason: 'invalid_snapshot', row: null };

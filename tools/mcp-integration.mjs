@@ -148,13 +148,16 @@ try {
     'minimap_context',
     'minimap_done',
     'minimap_queue',
+    'minimap_run_artifact',
+    'minimap_run_context',
+    'minimap_run_event',
     'minimap_start',
     'minimap_ticket',
     'minimap_update',
     'minimap_wait'
   ];
   if (JSON.stringify(names) !== JSON.stringify(expectedTools)) throw new Error(`Unexpected MCP tools: ${names.join(', ')}`);
-  const readTools = new Set(['minimap_context', 'minimap_queue', 'minimap_ticket']);
+  const readTools = new Set(['minimap_context', 'minimap_queue', 'minimap_run_context', 'minimap_ticket']);
   if (tools.some((tool) => tool.annotations?.readOnlyHint !== readTools.has(tool.name))) throw new Error('MCP read-only annotations mismatch');
 
   const contextCall = await mcp.request('tools/call', { name: 'minimap_context', arguments: {} });

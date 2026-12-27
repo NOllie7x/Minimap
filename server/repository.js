@@ -20,6 +20,7 @@ import {
   hashProjectCharter,
   isJsonObject,
   isValidCredentialReference,
+  normalizeProfileConfig,
   validateProfileConfig
 } from './mission-domain.js';
 
@@ -573,7 +574,9 @@ function validatePlanDraftEnvelope(plan) {
   return canonical;
 }
 
-export function createRepository({ database, clock = () => new Date() }) {
+export function createRepository({
+  database, clock = () => new Date(), runtimeMatrix: capabilityMatrix = runtimeMatrix
+}) {
   function currentTime() {
     let value;
     try {
@@ -941,14 +944,20 @@ export function createRepository({ database, clock = () => new Date() }) {
       'reasoningLevel',
       'INVALID_PROFILE'
     );
-    const capabilities = runtimeMatrix.bind({ provider, executorType, model,
-      capabilities: normalizeJsonObjectInput(input.capabilities ?? {}, 'capabilities', 'INVALID_PROFILE') });
-    const permissionScope = normalizeJsonObjectInput(
+    let capabilities = normalizeJsonObjectInput(input.capabilities ?? {}, 'capabilities', 'INVALID_PROFILE');
+    let permissionScope = normalizeJsonObjectInput(
       input.permissionScope ?? {},
       'permissionScope',
       'INVALID_PROFILE'
     );
-    const budget = normalizeJsonObjectInput(input.budget ?? {}, 'budget', 'INVALID_PROFILE');
+    let budget = normalizeJsonObjectInput(input.budget ?? {}, 'budget', 'INVALID_PROFILE');
+    try {
+      ({ capabilities, permissionScope, budget } =
+        normalizeProfileConfig(capabilities, permissionScope, budget));
+    } catch (error) {
+      throw invalidArgument(error.code, error.message);
+    }
+    capabilities = capabilityMatrix.bind({ provider, executorType, model, capabilities });
     checkProfileConfig(capabilities, permissionScope, budget);
     const credentialRef = input.credentialRef ?? null;
     if (!isValidCredentialReference(credentialRef)) {
@@ -1074,7 +1083,15 @@ export function createRepository({ database, clock = () => new Date() }) {
         });
       }
       const next = { ...current, ...normalized };
-      next.capabilities = runtimeMatrix.bind(next);
+      try {
+        const strict = normalizeProfileConfig(next.capabilities, next.permissionScope, next.budget);
+        next.capabilities = strict.capabilities;
+        next.permissionScope = strict.permissionScope;
+        next.budget = strict.budget;
+      } catch (error) {
+        throw invalidArgument(error.code, error.message);
+      }
+      next.capabilities = capabilityMatrix.bind(next);
       if (Object.keys(normalized).every(field => profileValuesEqual(field, current[field], next[field]))) {
         return current;
       }
@@ -1132,7 +1149,7 @@ export function createRepository({ database, clock = () => new Date() }) {
         profileId
       });
     }
-    return snapshotForRun(profile);
+    return snapshotForRun(profile, capabilityMatrix);
   }
 
   function createMission(input) {
@@ -2204,7 +2221,8 @@ export function createRepository({ database, clock = () => new Date() }) {
     resolvePlanApprovalDecision,
 
     ...createExecutionRepository({
-      database, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId
+      database, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId,
+      snapshotForRun: profile => snapshotForRun(profile, capabilityMatrix)
     }),
 
     insertProject(uow, project) {

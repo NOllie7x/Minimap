@@ -9,6 +9,16 @@ import { runMigrations } from './migrations.js';
 import { assertContextPackV2 } from './context-validator.js';
 import { createRepository } from './repository.js';
 import { canonicalJson } from './mission-domain.js';
+import { normalizeAdapterEvents } from './adapter-contract.js';
+import {
+  auditDeniedMissionRunRequest, authorizeMissionRunRequest
+} from './mission-run-access.js';
+import {
+  createMissionRunLauncher, createTrustedMissionRunContext
+} from './mission-run-launcher.js';
+import { createCredentialStore } from './credential-store.js';
+import { runtimeMatrix } from './runtime-catalog.js';
+import { productionAdapters } from './runtime-adapter-registry.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.resolve(process.env.MINIMAP_DATA_DIR || path.join(ROOT, 'var'));
@@ -116,6 +126,7 @@ if (AUTH_MODE === 'oidc') {
 let state;
 let database;
 let repository;
+let missionRunLauncher;
 let stateRecoveryHealthy = true;
 
 function now() { return new Date().toISOString(); }
@@ -475,6 +486,15 @@ async function loadState() {
   try { database.exec('ALTER TABLE tasks ADD COLUMN blocked_by TEXT'); } catch { /* already present */ }
   runMigrations(database);
   repository = createRepository({ database });
+  missionRunLauncher = createMissionRunLauncher({
+    repository,
+    runtimeMatrix,
+    adapters: productionAdapters,
+    credentialStore: createCredentialStore({
+      directory: path.join(DATA_DIR, 'credentials'),
+      namespace: 'production'
+    })
+  });
   repository.recoverDispatchesOnStartup();
   const projectRows = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
   if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) {
@@ -1165,6 +1185,264 @@ async function route(req, res) {
   if (!pathname.startsWith('/api/v1/')) return serveStatic(res, pathname.slice(1));
   try {
     if (await prepareIdempotentRequest(req, res, subject, pathname, url)) return;
+    const adapterMatch = /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/adapter\/(launch|cancel|status)$/.exec(pathname);
+    if (adapterMatch) {
+      const project = projectByPrefix(decodeURIComponent(adapterMatch[1]).toUpperCase());
+      if (!project || !checkRead(res, project, subject)) return;
+      const missionId = decodeURIComponent(adapterMatch[2]);
+      const runId = decodeURIComponent(adapterMatch[3]);
+      const action = adapterMatch[4];
+      const isStatus = action === 'status';
+      if ((isStatus && req.method !== 'GET') || (!isStatus && req.method !== 'POST')) {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission Adapter 入口不支持该方法');
+      }
+      if (!isStatus && !checkWrite(res, project, subject)) return;
+      const input = isStatus ? null : await body(req);
+      if (input && (typeof input !== 'object' || Array.isArray(input)
+          || Object.getPrototypeOf(input) !== Object.prototype
+          || Object.keys(input).some(key =>
+            !['expected_generation', 'idempotency_key', 'request_id'].includes(key)))) {
+        return error(res, 400, 'INVALID_ADAPTER_REQUEST', 'Adapter 入口参数无效或包含受信字段');
+      }
+      const membershipRole = membership(project.id, subject)?.role;
+      const trustedRole = ['manager', 'admin'].includes(membershipRole) ? membershipRole : 'worker';
+      const trusted = createTrustedMissionRunContext({
+        actor: subject,
+        projectId: project.id,
+        missionId,
+        role: trustedRole,
+        actions: [action]
+      });
+      if (isStatus) {
+        return send(res, 200, {
+          result: missionRunLauncher.status(trusted, { runId }),
+          request_id: res.requestId
+        });
+      }
+      const expectedGeneration = input.expected_generation;
+      const idempotencyKey = input.idempotency_key;
+      if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0
+          || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+          || idempotencyKey.length > 256
+          || (input.request_id !== undefined && (typeof input.request_id !== 'string'
+            || !input.request_id || input.request_id.length > 256))) {
+        return error(res, 400, 'INVALID_ADAPTER_REQUEST', 'Adapter 入口需要有效的租约代际与幂等键');
+      }
+      try {
+        const result = await missionRunLauncher[action](trusted, {
+          runId,
+          expectedGeneration,
+          idempotencyKey,
+          ...(typeof input.request_id === 'string' ? { requestId: input.request_id } : {})
+        });
+        return send(res, 200, { result, request_id: res.requestId });
+      } catch (caught) {
+        if (['PERMISSION_DENIED', 'RUN_LEASE_NOT_HELD', 'CREDENTIAL_SCOPE_MISMATCH',
+          'BUDGET_EXHAUSTED'].includes(caught.code)) {
+          await auditDeniedMissionRunRequest({
+            repository, projectId: project.id, missionId, runId,
+            actor: subject, generation: expectedGeneration,
+            action: `run.adapter.${action}`, error: caught
+          });
+        }
+        throw caught;
+      }
+    }
+    const missionRunMatch = /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/(context|events|artifacts)$/.exec(pathname);
+    if (missionRunMatch) {
+      const project = projectByPrefix(decodeURIComponent(missionRunMatch[1]).toUpperCase());
+      if (!project || !checkRead(res, project, subject)) return;
+      const missionId = decodeURIComponent(missionRunMatch[2]);
+      const runId = decodeURIComponent(missionRunMatch[3]);
+      const suffix = missionRunMatch[4];
+      const needsWrite = suffix === 'events' || suffix === 'artifacts';
+      if ((suffix === 'context' && req.method !== 'GET')
+          || (needsWrite && req.method !== 'POST')) {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission Run 入口不支持该方法');
+      }
+      if (needsWrite && !checkWrite(res, project, subject)) return;
+      const input = needsWrite ? await body(req) : null;
+      if (input && (typeof input !== 'object' || Array.isArray(input)
+          || Object.getPrototypeOf(input) !== Object.prototype)) {
+        return error(res, 400, 'INVALID_REQUEST', '请求体必须是 JSON 对象');
+      }
+      if (input) {
+        const allowed = suffix === 'events'
+          ? ['expected_generation', 'request_id', 'event']
+          : ['expected_generation', 'request_id', 'artifact'];
+        if (Object.keys(input).some(key => !allowed.includes(key))) {
+          return error(res, 400, 'INVALID_REQUEST', 'Mission Run 入口不接受调用方覆盖受信字段');
+        }
+      }
+      const rawGeneration = needsWrite
+        ? input.expected_generation
+        : Number(url.searchParams.get('expected_generation'));
+      const expectedGeneration = Number.isSafeInteger(rawGeneration) && rawGeneration >= 0
+        ? rawGeneration
+        : null;
+      if (expectedGeneration === null) {
+        return error(res, 400, 'PERMISSION_DENIED', 'expected_generation 无效');
+      }
+      const ids = { projectId: project.id, missionId, runId };
+      const run = repository.getAgentRun({ projectId: project.id, missionId, id: runId });
+      const mission = repository.getMission(project.id, missionId);
+      const dispatch = run ? repository.getRunDispatch(ids) : null;
+      if (!run || !mission) return error(res, 404, 'RUN_NOT_FOUND', '当前 Project 下不存在该 Mission Run');
+      const action = suffix === 'context' ? 'run.context' : suffix === 'events' ? 'run.event' : 'run.artifact';
+      let resourcePath = null;
+      if (suffix === 'artifacts') {
+        const artifact = input.artifact;
+        if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) {
+          return error(res, 400, 'INVALID_REQUEST', 'artifact 必须是对象');
+        }
+        if ((artifact.storage_kind || 'relative_path') === 'relative_path') {
+          resourcePath = artifact.storage_ref;
+        }
+      }
+      let authorization;
+      try {
+        authorization = await authorizeMissionRunRequest({
+          run: { ...run, project_id: run.projectId, mission_id: run.missionId },
+          dispatch,
+          mission,
+          actor: subject,
+          expectedGeneration,
+          action,
+          tool: suffix === 'artifacts' ? 'create_artifact' : 'mcp_tool',
+          resourcePath
+        });
+      } catch (caught) {
+        await auditDeniedMissionRunRequest({
+          repository, projectId: project.id, missionId, runId,
+          actor: subject, generation: expectedGeneration, action, error: caught
+        });
+        throw caught;
+      }
+      if (suffix === 'context') {
+        return send(res, 200, {
+          context: {
+            project_id: project.id,
+            mission_id: missionId,
+            run_id: runId,
+            run_type: run.runType,
+            state: run.state,
+            provider: run.provider,
+            executor_type: run.executorType,
+            model: run.model,
+            reasoning_level: run.reasoningLevel ?? null,
+            workspace_mode: run.workspaceMode,
+            runtime_session_id: run.executorSessionId ?? null,
+            allowed_tools: authorization.permissionScope.tools,
+            read_scopes: authorization.permissionScope.read,
+            write_scopes: authorization.permissionScope.write,
+            network_mode: authorization.permissionScope.network.mode,
+            external_side_effects: authorization.permissionScope.external_side_effects,
+            disclaimer: 'Run 身份、权限与租约来自服务端；模型或调用方参数不能提升授权。'
+          },
+          request_id: res.requestId
+        });
+      }
+      if (suffix === 'events') {
+        const eventInput = input.event;
+        if (!eventInput || typeof eventInput !== 'object' || Array.isArray(eventInput)
+            || Object.getPrototypeOf(eventInput) !== Object.prototype) {
+          return error(res, 400, 'INVALID_EXECUTION_INPUT', 'event 必须是 JSON 对象');
+        }
+        const allowedEvent = [
+          'id', 'sequence', 'type', 'summary', 'payload',
+          'runtime_agent_id', 'parent_runtime_agent_id'
+        ];
+        if (Object.keys(eventInput).some(key => !allowedEvent.includes(key))) {
+          return error(res, 400, 'INVALID_EXECUTION_INPUT', 'event 包含不支持或私有字段');
+        }
+        let normalized;
+        try {
+          normalized = normalizeAdapterEvents([{
+            id: eventInput.id,
+            sequence: eventInput.sequence,
+            type: eventInput.type,
+            summary: eventInput.summary,
+            payload: eventInput.payload ?? {},
+            runtimeAgentId: eventInput.runtime_agent_id ?? null,
+            parentRuntimeAgentId: eventInput.parent_runtime_agent_id ?? null
+          }], { runId, secrets: [] })[0];
+          const prior = repository.getRunEvent({
+            projectId: project.id, missionId, id: normalized.id
+          });
+          if (!prior) {
+            const latest = repository.getLatestAdapterSequence({
+              projectId: project.id, missionId, runId
+            });
+            if (normalized.sequence <= latest) {
+              const ordering = new Error('Adapter 事件 sequence 必须严格递增');
+              ordering.status = 400;
+              ordering.code = 'INVALID_ADAPTER_REQUEST';
+              throw ordering;
+            }
+          }
+        } catch (caught) {
+          await auditDeniedMissionRunRequest({
+            repository, projectId: project.id, missionId, runId,
+            actor: subject, generation: expectedGeneration, action, error: caught
+          });
+          throw caught;
+        }
+        const written = repository.appendWorkerEvent({
+          projectId: project.id,
+          missionId,
+          runId,
+          actor: subject,
+          expectedGeneration,
+          event: {
+            id: normalized.id,
+            type: normalized.type,
+            summary: normalized.summary,
+            payload: {
+              ...normalized.payload,
+              adapter_sequence: normalized.sequence,
+              ...(normalized.parentRuntimeAgentId
+                ? { parent_runtime_agent_id: normalized.parentRuntimeAgentId } : {})
+            },
+            ...(normalized.runtimeAgentId ? { runtimeAgentId: normalized.runtimeAgentId } : {})
+          }
+        });
+        return respondCommittedResult(req, res, 201, {
+          event: written,
+          request_id: res.requestId
+        });
+      }
+      const artifactInput = input.artifact;
+      const allowedArtifact = [
+        'id', 'artifact_type', 'name', 'storage_kind', 'storage_ref', 'checksum',
+        'size_bytes', 'mime_type', 'commit_id', 'metadata'
+      ];
+      if (Object.keys(artifactInput).some(key => !allowedArtifact.includes(key))) {
+        return error(res, 400, 'INVALID_REQUEST', 'artifact 包含不支持字段');
+      }
+      const artifact = repository.createWorkerArtifact({
+        projectId: project.id,
+        missionId,
+        runId,
+        actor: subject,
+        expectedGeneration,
+        artifact: {
+          id: artifactInput.id,
+          artifactType: artifactInput.artifact_type,
+          name: artifactInput.name,
+          storageKind: artifactInput.storage_kind ?? 'relative_path',
+          storageRef: artifactInput.storage_ref,
+          checksum: artifactInput.checksum,
+          sizeBytes: artifactInput.size_bytes,
+          mimeType: artifactInput.mime_type ?? null,
+          commitId: artifactInput.commit_id ?? null,
+          metadata: artifactInput.metadata ?? {}
+        }
+      });
+      return respondCommittedResult(req, res, 201, {
+        artifact,
+        request_id: res.requestId
+      });
+    }
     if (pathname === '/api/v1/projects' && req.method === 'GET') return send(res, 200, { items: visibleProjects(subject, url.searchParams.get('include_archived') === '1'), request_id: res.requestId });
     if (pathname === '/api/v1/projects' && req.method === 'POST') {
       const input = await body(req); const prefix = String(input.prefix || '').trim().toUpperCase(); if (!/^[A-Z][A-Z0-9_]{0,15}$/.test(prefix) || !String(input.title || '').trim()) return error(res, 400, 'INVALID_PROJECT', '项目需要有效的 prefix 和 title'); if (projectByPrefix(prefix)) return error(res, 409, 'PROJECT_EXISTS', '项目 prefix 已存在');
@@ -1380,7 +1658,7 @@ async function route(req, res) {
     if (pathname === '/api/v1/notifications/inbox' && req.method === 'GET') return send(res, 200, { items: state.asks.filter((ask) => ask.recipient_id === subject && ask.status === 'open').map((ask) => ({ ...ask, task: state.tasks.find((task) => task.id === ask.task_id)?.ticket || null })), request_id: res.requestId });
     if (pathname === '/api/v1/reports' && req.method === 'GET') { const tasks = visibleTasks(subject); return send(res, 200, { counts: Object.fromEntries([...STATES].map((key) => [key, tasks.filter((task) => task.state === key).length])), overdue: tasks.filter((task) => task.due_at && task.due_at < now() && !['done', 'closed'].includes(task.state)).map(publicTask), waiting: tasks.filter((task) => task.state === 'waiting').map(publicTask), active: tasks.filter((task) => task.state === 'in_progress').map(publicTask), recently_done: tasks.filter((task) => task.state === 'done').sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 20).map(publicTask), request_id: res.requestId }); }
     return error(res, 404, 'NOT_FOUND', '路径不存在');
-  } catch (caught) { return error(res, caught.status || 500, caught.code || 'INTERNAL_ERROR', caught.message || '服务内部错误'); }
+  } catch (caught) { return error(res, caught.status || 500, caught.code || 'INTERNAL_ERROR', caught.message || '服务内部错误', caught.details || {}); }
 }
 
 async function serveStatic(res, name) { const safeName = path.normalize(name).replace(/^\.\.(?:[\\/]|$)/, ''); const file = path.join(PUBLIC_DIR, safeName); try { const content = await readFile(file); const type = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'text/html'; send(res, 200, content.toString(), { 'content-type': `${type}; charset=utf-8` }); } catch { send(res, 404, 'Not Found'); } }
