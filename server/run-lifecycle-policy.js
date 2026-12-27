@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import {
-  canonicalJson, defaultSubagentPolicy, normalizeStrictPermissionScope, validateStrictBudget
+  canonicalJson, defaultSubagentPolicy, isJsonObject, normalizeStrictPermissionScope,
+  validateStrictBudget
 } from './mission-domain.js';
 import { PLAN_VALIDATOR_VERSION } from './mission-plan-validator.js';
 import { runtimeErrorTaxonomy } from './runtime-errors.js';
+import { validateRelativeAgentPath } from './security-policy.js';
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -36,6 +38,88 @@ function normalizeScopes(values, label) {
 
 export function digestJson(value) {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
+}
+
+function artifactPathKey(value) {
+  const normalized = validateRelativeAgentPath(value, 'expected_artifact');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+// Path-like requirements are bound to the canonical relative storageRef and
+// relative_path storage kind. Bare names remain compatible with legacy logical
+// artifacts that only carry a display name.
+export function resolveRequiredArtifact(artifacts, required) {
+  if (typeof required !== 'string' || !required.trim()
+      || required.length > 512 || !required.isWellFormed()) {
+    return { kind:'invalid', invalid:true, matches:[] };
+  }
+  if (!/[\\/]/.test(required)) {
+    return {
+      kind:'logical',
+      invalid:false,
+      matches:(artifacts || []).filter(artifact => artifact?.name === required)
+    };
+  }
+  let expectedKey;
+  try { expectedKey = artifactPathKey(required); }
+  catch { return { kind:'path', invalid:true, matches:[] }; }
+  const matches = (artifacts || []).filter(artifact => {
+    const kind = artifact?.storageKind ?? artifact?.storage_kind;
+    const ref = artifact?.storageRef ?? artifact?.storage_ref;
+    if (kind !== 'relative_path' || typeof ref !== 'string') return false;
+    try { return artifactPathKey(ref) === expectedKey; }
+    catch { return false; }
+  });
+  return { kind:'path', invalid:false, matches };
+}
+
+export function acceptanceEvidenceProblem(acceptance, {
+  requiredTests = [], outcome, failureReason = null
+} = {}) {
+  if (!Array.isArray(acceptance) || acceptance.length > 32) {
+    return { code:'INVALID_VERIFICATION_EVIDENCE', message:'验收证据必须是有界数组' };
+  }
+  const byTest = new Map();
+  for (const check of acceptance) {
+    if (!isJsonObject(check)
+        || Object.keys(check).some(key => !['test','passed','evidenceDigest'].includes(key))
+        || typeof check.test !== 'string' || !check.test.trim() || check.test.length > 1024
+        || typeof check.passed !== 'boolean'
+        || typeof check.evidenceDigest !== 'string'
+        || !/^[a-f0-9]{64}$/.test(check.evidenceDigest)) {
+      return { code:'INVALID_VERIFICATION_EVIDENCE', message:'验收证据项无效' };
+    }
+    if (byTest.has(check.test)) {
+      return {
+        code:'RUN_ACCEPTANCE_EVIDENCE_CONFLICT',
+        message:`验收测试 ${check.test} 存在重复结果，无法唯一判定`
+      };
+    }
+    byTest.set(check.test,check);
+  }
+  if (outcome !== 'passed') return null;
+  if (failureReason !== null && failureReason !== undefined) {
+    return {
+      code:'RUN_ACCEPTANCE_EVIDENCE_CONFLICT',
+      message:'整体通过不能同时携带 failureReason'
+    };
+  }
+  for (const required of requiredTests || []) {
+    const check = byTest.get(required);
+    if (!check) {
+      return {
+        code:'RUN_ACCEPTANCE_EVIDENCE_INCOMPLETE',
+        message:`独立验证缺少必需验收测试 ${required}`
+      };
+    }
+    if (check.passed !== true) {
+      return {
+        code:'RUN_ACCEPTANCE_EVIDENCE_CONFLICT',
+        message:`独立验证整体通过但必需测试 ${required} 未通过`
+      };
+    }
+  }
+  return null;
 }
 
 export function effectiveSubagentPolicy(snapshot, workstream) {

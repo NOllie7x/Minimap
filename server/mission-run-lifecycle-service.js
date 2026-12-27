@@ -8,7 +8,7 @@ import {
   createTrustedMissionRunContext, requireTrustedMissionRunContext
 } from './mission-run-launcher.js';
 import {
-  buildBoundExecutionPolicy, digestJson
+  acceptanceEvidenceProblem, buildBoundExecutionPolicy, digestJson
 } from './run-lifecycle-policy.js';
 import { createRuntimeError, redactSecrets, safeDetails } from './runtime-errors.js';
 import { resolveContainedPath } from './security-policy.js';
@@ -112,6 +112,9 @@ function normalizeVerifierResult(result, verifierId, context) {
       observedChecksum:check.observedChecksum ?? null
     };
   });
+  if (new Set(artifactChecks.map(check => check.artifactId)).size !== artifactChecks.length) {
+    throw lifecycleError('INVALID_VERIFICATION_EVIDENCE','artifactChecks 含重复产物');
+  }
   if (!isJsonObject(result.workspace)) {
     throw lifecycleError('INVALID_VERIFICATION_EVIDENCE','workspace 摘要无效');
   }
@@ -161,13 +164,13 @@ function normalizeVerifierResult(result, verifierId, context) {
   const failureReason = result.failureReason == null
     ? null
     : redactSecrets(result.failureReason).slice(0,1024);
-  if (result.outcome === 'passed') {
-    for (const expected of context.requiredAcceptance) {
-      if (!acceptance.some(check => check.test === expected && check.passed === true)) {
-        throw lifecycleError('RUN_ACCEPTANCE_EVIDENCE_INCOMPLETE',
-          '独立验证未证明计划要求的全部验收项');
-      }
-    }
+  const acceptanceProblem = acceptanceEvidenceProblem(acceptance,{
+    requiredTests:context.requiredAcceptance,
+    outcome:result.outcome,
+    failureReason
+  });
+  if (acceptanceProblem) {
+    throw lifecycleError(acceptanceProblem.code,acceptanceProblem.message);
   }
   const evidence = {
     schemaVersion: 1,
@@ -605,7 +608,8 @@ export function createMissionRunLifecycleService({
         ? null : positiveInteger(input.expectedGeneration,'expectedGeneration',0),
       expectedVersion:input.expectedVersion == null
         ? null : positiveInteger(input.expectedVersion,'expectedVersion'),
-      leaseOwnerOnly:trusted.role === 'worker'
+      leaseOwnerOnly:trusted.role === 'worker',
+      ...(trusted.role === 'worker' ? { pendingManagerOnly:true } : {})
     });
     const previous = repository.getExecutionCommandReceipt({
       projectId:trusted.projectId,missionId,actor:trusted.actor,idempotencyKey:input.idempotencyKey

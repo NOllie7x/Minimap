@@ -15,11 +15,12 @@ import {
   classifyRuntimeError, createRuntimeError, serializeRuntimeError
 } from './runtime-errors.js';
 import { assertWorkspacePermissions, resolveContainedPath } from './security-policy.js';
+import { authorizeMissionRunRequest } from './mission-run-access.js';
 import {
   createSubagentBudgetController, evaluateSubagentPolicy
 } from './subagent-policy.js';
 
-const TRUSTED_CONTEXT = Symbol('minimap.trusted-mission-run-context');
+const TRUSTED_CONTEXTS = new WeakSet();
 const trustedRoles = new Set(['worker', 'manager', 'admin']);
 const requestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
 const cancelRequestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
@@ -37,25 +38,20 @@ export function createTrustedMissionRunContext({ actor, projectId, missionId, ro
   if (!Array.isArray(grants) || !Array.isArray(actions)) {
     throw createRuntimeError('INVALID_ADAPTER_REQUEST', '受信授权上下文无效');
   }
-  const context = {
+  const context = Object.freeze({
     actor,
     projectId,
     missionId,
     role,
     grants: Object.freeze([...grants]),
     actions: Object.freeze([...actions])
-  };
-  Object.defineProperty(context,TRUSTED_CONTEXT,{
-    value:true,
-    enumerable:false,
-    writable:false,
-    configurable:false
   });
-  return Object.freeze(context);
+  TRUSTED_CONTEXTS.add(context);
+  return context;
 }
 
 function requireTrusted(trusted, action) {
-  if (!trusted || trusted[TRUSTED_CONTEXT] !== true) {
+  if (!trusted || typeof trusted !== 'object' || !TRUSTED_CONTEXTS.has(trusted)) {
     throw createRuntimeError('PERMISSION_DENIED', '调用方没有服务端生成的受信执行上下文');
   }
   if (!trusted.actions.includes(action)) {
@@ -752,13 +748,58 @@ export function createMissionRunLauncher({
           return requestResult;
         },
         async createArtifact(artifact) {
-          return repository.createWorkerArtifact({
-            ...ids,
-            runId: plan.run.id,
-            actor: trusted.actor,
-            expectedGeneration: request.expectedGeneration,
-            artifact
-          });
+          try {
+            const currentRun = repository.getAgentRun({
+              projectId:trusted.projectId,missionId:trusted.missionId,id:plan.run.id
+            });
+            const currentDispatch = repository.getRunDispatch({
+              projectId:trusted.projectId,missionId:trusted.missionId,runId:plan.run.id
+            });
+            const currentMission = repository.getMission(
+              trusted.projectId,trusted.missionId
+            );
+            if (!currentRun || !currentDispatch || !currentMission) {
+              throw createRuntimeError('RUN_NOT_FOUND','Run 当前实例不存在');
+            }
+            const storageKind = artifact?.storageKind ?? 'relative_path';
+            const resourcePath = storageKind === 'relative_path'
+              ? artifact?.storageRef ?? null : null;
+            await authorizeMissionRunRequest({
+              run:currentRun,
+              dispatch:currentDispatch,
+              mission:currentMission,
+              actor:trusted.actor,
+              expectedGeneration:request.expectedGeneration,
+              action:'run.artifact',
+              tool:'create_artifact',
+              resourcePath,
+              now:currentTime(),
+              effectivePermissionScope:plan.permissionScope,
+              artifactStorageKind:storageKind
+            });
+            return repository.createWorkerArtifact({
+              ...ids,
+              runId: plan.run.id,
+              actor: trusted.actor,
+              expectedGeneration: request.expectedGeneration,
+              artifact
+            });
+          } catch (error) {
+            if (['PERMISSION_DENIED','PATH_OUTSIDE_WORKSPACE','RUN_NOT_ACTIVE',
+              'RUN_LEASE_NOT_HELD'].includes(error?.code)) {
+              try {
+                await Promise.resolve(repository.auditSecurityDenial({
+                  projectId:trusted.projectId,missionId:trusted.missionId,
+                  runId:plan.run.id,action:'run.artifact',
+                  reason:`${error.code}:authenticated`,
+                  generation:request.expectedGeneration,resource:null
+                }));
+              } catch {
+                // Audit persistence cannot turn a denial into an allow.
+              }
+            }
+            throw error;
+          }
         }
       });
 
@@ -1048,6 +1089,7 @@ export function createMissionRunLauncher({
       expectedVersion: null,
       idempotencyKey: request.idempotencyKey,
       leaseOwnerOnly: trusted.role === 'worker',
+      ...(trusted.role === 'worker' ? { pendingManagerOnly:true } : {}),
       ...(request.requestId ? { requestId: request.requestId } : {})
     });
     const activeKey = `${request.runId}\0${request.expectedGeneration}`;

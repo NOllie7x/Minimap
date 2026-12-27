@@ -318,6 +318,7 @@ async function waitingInputAndMissedConfirmationCase() {
   let receivedInput = null;
   let replayedInputCode = null;
   let blockedAckCode = null;
+  let waitingArtifactCode = null;
   const { adapter, counter } = createCountingAdapter({
     execute: async (ctx,{ session }) => {
       const inputRequest = {
@@ -330,6 +331,16 @@ async function waitingInputAndMissedConfirmationCase() {
       };
       const input = await ctx.requestInput(inputRequest);
       receivedInput = input;
+      try {
+        await ctx.createArtifact({
+          id:'forbidden-waiting-artifact',artifactType:'file',
+          name:'src/a/output.txt',storageKind:'relative_path',
+          storageRef:'src/a/output.txt',checksum:'f'.repeat(64),sizeBytes:1,
+          mimeType:'text/plain',metadata:{}
+        });
+      } catch (error) {
+        waitingArtifactCode = error?.code || 'UNKNOWN';
+      }
       await ackGate;
       try {
         await ctx.acknowledgeInput({
@@ -465,6 +476,7 @@ async function waitingInputAndMissedConfirmationCase() {
     releaseRetryAck();
     const result = await launch;
     assert.equal(replayedInputCode,'RUN_INPUT_REQUEST_REPLAYED');
+    assert.equal(waitingArtifactCode,'PERMISSION_DENIED');
     assert.equal(result.runState,'blocked');
     assert.equal(setup.repository.getAgentRun({
       projectId:setup.projectId,missionId:setup.mission.id,id:attempt.runId
@@ -487,6 +499,10 @@ async function waitingInputAndMissedConfirmationCase() {
     assert.equal(setup.database.prepare(`SELECT count(*) n FROM human_decisions
       WHERE mission_id=? AND run_id=? AND type='clarification'`).get(
       setup.mission.id,attempt.runId).n,2);
+    assert.equal(setup.repository.listRunArtifacts({
+      projectId:setup.projectId,missionId:setup.mission.id,
+      runId:attempt.runId,limit:20
+    }).some(artifact => artifact.id === 'forbidden-waiting-artifact'),false);
     const receipts = setup.database.prepare(`SELECT receipt_json FROM execution_commands
       WHERE run_id=?`).all(attempt.runId).map(row => row.receipt_json).join('\n');
     assert.equal(receipts.includes(secretAnswer),false);

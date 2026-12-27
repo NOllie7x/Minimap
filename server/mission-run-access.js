@@ -46,7 +46,8 @@ function pickRun(run, snake, camel) {
 
 export async function authorizeMissionRunRequest({
   run, dispatch, mission, actor, expectedGeneration, action, tool, resourcePath = null,
-  now = new Date().toISOString(), workspaceRoot = null
+  now = new Date().toISOString(), workspaceRoot = null,
+  effectivePermissionScope = null, artifactStorageKind = 'relative_path'
 }) {
   trustedText(actor, 'actor');
   trustedText(action, 'action', 128);
@@ -73,7 +74,10 @@ export async function authorizeMissionRunRequest({
   if (!(MISSION_PHASES[pickRun(run, 'run_type', 'runType')] || []).includes(mission.state)) {
     deny('Mission 阶段不允许该 Run 操作');
   }
-  const { snapshot, permissionScope } = assertSnapshotConfig(run);
+  const { snapshot, permissionScope: snapshotPermissionScope } = assertSnapshotConfig(run);
+  const permissionScope = effectivePermissionScope === null
+    ? snapshotPermissionScope
+    : normalizeStrictPermissionScope(effectivePermissionScope);
   assertWorkspacePermissions(pickRun(run, 'workspace_mode', 'workspaceMode'), permissionScope);
   if (run.provider !== snapshot.provider
       || pickRun(run, 'executor_type', 'executorType') !== snapshot.executor_type
@@ -98,14 +102,24 @@ export async function authorizeMissionRunRequest({
     authorizeTool(permissionScope, tool || 'mcp_tool', 'mcp_tool');
   } else if (action === 'run.artifact') {
     authorizeTool(permissionScope, 'create_artifact', 'create_artifact');
-    if (resourcePath !== null) {
-      const relative = authorizeFileAccess(permissionScope, 'write', resourcePath);
-      const root = workspaceRoot || (pickRun(run, 'workspace_mode', 'workspaceMode') === 'read_only'
-        ? mission.workspaceRoot ?? mission.workspace_root
-        : pickRun(run, 'worktree_path', 'worktreePath'));
-      if (!root) deny('Run 没有可用于产物检查的工作区');
-      await resolveContainedPath(root, relative, 'artifact.storageRef');
+    if (artifactStorageKind !== 'relative_path') {
+      deny('Mission Run 产物必须使用受管相对路径，opaque_ref 不能替代路径授权');
     }
+    const relative = authorizeFileAccess(permissionScope, 'write', resourcePath);
+    const missionRoot = mission.workspaceRoot ?? mission.workspace_root;
+    const mode = pickRun(run, 'workspace_mode', 'workspaceMode');
+    const root = workspaceRoot || (mode === 'read_only'
+      ? missionRoot : pickRun(run, 'worktree_path', 'worktreePath'));
+    if (!root) deny('Run 没有可用于产物检查的工作区');
+    if (!missionRoot) deny('Mission 缺少可用于证明工作区归属的根目录');
+    const containedRoot = await resolveContainedPath(
+      missionRoot,root,'Run workspace'
+    );
+    const resolvedResourcePath = await resolveContainedPath(
+      containedRoot, relative, 'artifact.storageRef'
+    );
+    return { allowed: true, permissionScope, relativeResourcePath:relative,
+      resolvedResourcePath };
   }
   return { allowed: true, permissionScope };
 }

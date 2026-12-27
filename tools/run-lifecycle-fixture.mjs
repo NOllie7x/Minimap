@@ -11,6 +11,7 @@ import { createMissionGovernanceService, createTrustedMissionContext } from '../
 import { createMissionRunLauncher, createTrustedMissionRunContext } from '../server/mission-run-launcher.js';
 import { createMissionRunLifecycleService } from '../server/mission-run-lifecycle-service.js';
 import { createMissionRunRecoveryService } from '../server/mission-run-recovery.js';
+import { resolveRequiredArtifact } from '../server/run-lifecycle-policy.js';
 import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, fixtureIdentity
@@ -129,9 +130,12 @@ export function deterministicVerifier({
         if (!passed) failures.push(artifact.id);
       }
       for (const required of context.workstream.expected_artifacts || []) {
-        if (!context.artifacts.some(artifact =>
-          artifact.name === required || artifact.storageRef === required)) {
-          failures.push(`missing:${required}`);
+        const resolution = resolveRequiredArtifact(context.artifacts,required);
+        if (resolution.invalid || resolution.matches.length !== 1) {
+          failures.push(
+            resolution.matches.length > 1
+              ? `ambiguous:${required}` : `missing:${required}`
+          );
         }
       }
       const accepted = failures.length === 0 && context.workspacePath !== null;

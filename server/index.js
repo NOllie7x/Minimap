@@ -1291,9 +1291,24 @@ async function route(req, res) {
       const trusted = createTrustedMissionRunContext({
         actor:subject,projectId:project.id,missionId,role:trustedRole,actions:[action]
       });
-      const result = await invoke(missionRunLifecycleService,trusted,{
-        ...input,missionId,runId,idempotencyKey,requestId:input.requestId ?? res.requestId
-      });
+      let result;
+      try {
+        result = await invoke(missionRunLifecycleService,trusted,{
+          ...input,missionId,runId,idempotencyKey,requestId:input.requestId ?? res.requestId
+        });
+      } catch (caught) {
+        if (['PERMISSION_DENIED','RUN_LEASE_NOT_HELD'].includes(caught?.code)) {
+          await auditDeniedMissionRunRequest({
+            repository, projectId:project.id, missionId, runId,
+            actor:subject,
+            generation:Number.isSafeInteger(input.expectedGeneration)
+              && input.expectedGeneration >= 0 ? input.expectedGeneration : null,
+            action:`run.command.${commandName}`,
+            error:caught
+          });
+        }
+        throw caught;
+      }
       return send(res,200,{result,request_id:res.requestId});
     }
     const missionRunLifecycleStatusMatch =
@@ -1482,6 +1497,9 @@ async function route(req, res) {
       }
       let authorization;
       try {
+        const effectivePermissionScope = run.runType === 'execution'
+          ? repository.getRunExecutionPolicy(ids).policy.permissionScope
+          : null;
         authorization = await authorizeMissionRunRequest({
           run: { ...run, project_id: run.projectId, mission_id: run.missionId },
           dispatch,
@@ -1490,7 +1508,10 @@ async function route(req, res) {
           expectedGeneration,
           action,
           tool: suffix === 'artifacts' ? 'create_artifact' : 'mcp_tool',
-          resourcePath
+          resourcePath,
+          effectivePermissionScope,
+          artifactStorageKind: suffix === 'artifacts'
+            ? (input.artifact.storage_kind ?? 'relative_path') : 'relative_path'
         });
       } catch (caught) {
         await auditDeniedMissionRunRequest({
@@ -1600,25 +1621,37 @@ async function route(req, res) {
       if (Object.keys(artifactInput).some(key => !allowedArtifact.includes(key))) {
         return error(res, 400, 'INVALID_REQUEST', 'artifact 包含不支持字段');
       }
-      const artifact = repository.createWorkerArtifact({
-        projectId: project.id,
-        missionId,
-        runId,
-        actor: subject,
-        expectedGeneration,
-        artifact: {
-          id: artifactInput.id,
-          artifactType: artifactInput.artifact_type,
-          name: artifactInput.name,
-          storageKind: artifactInput.storage_kind ?? 'relative_path',
-          storageRef: artifactInput.storage_ref,
-          checksum: artifactInput.checksum,
-          sizeBytes: artifactInput.size_bytes,
-          mimeType: artifactInput.mime_type ?? null,
-          commitId: artifactInput.commit_id ?? null,
-          metadata: artifactInput.metadata ?? {}
+      let artifact;
+      try {
+        artifact = repository.createWorkerArtifact({
+          projectId: project.id,
+          missionId,
+          runId,
+          actor: subject,
+          expectedGeneration,
+          artifact: {
+            id: artifactInput.id,
+            artifactType: artifactInput.artifact_type,
+            name: artifactInput.name,
+            storageKind: artifactInput.storage_kind ?? 'relative_path',
+            storageRef: artifactInput.storage_ref,
+            checksum: artifactInput.checksum,
+            sizeBytes: artifactInput.size_bytes,
+            mimeType: artifactInput.mime_type ?? null,
+            commitId: artifactInput.commit_id ?? null,
+            metadata: artifactInput.metadata ?? {}
+          }
+        });
+      } catch (caught) {
+        if (['PERMISSION_DENIED','PATH_OUTSIDE_WORKSPACE','RUN_NOT_ACTIVE',
+          'RUN_LEASE_NOT_HELD'].includes(caught?.code)) {
+          await auditDeniedMissionRunRequest({
+            repository, projectId:project.id, missionId, runId,
+            actor:subject, generation:expectedGeneration, action:'run.artifact', error:caught
+          });
         }
-      });
+        throw caught;
+      }
       return respondCommittedResult(req, res, 201, {
         artifact,
         request_id: res.requestId

@@ -77,5 +77,10 @@ process.stdin.on('end', () => {
     setInterval(() => {}, 1000);
     return;
   }
+  if (scenario === 'output-limit') {
+    process.stdout.write('x'.repeat(256 * 1024));
+    setInterval(() => {}, 1000);
+    return;
+  }
   process.exitCode = 2;
 });

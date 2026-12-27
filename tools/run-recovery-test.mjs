@@ -13,9 +13,14 @@ import {
 import { createRepository } from '../server/repository.js';
 import { createMissionRunRecoveryService } from '../server/mission-run-recovery.js';
 import { createGitWorkspaceObserver } from '../server/git-workspace-observer.js';
-import { createTrustedMissionRunContext } from '../server/mission-run-launcher.js';
 import {
-  completeSupportedStatuses, createFixtureRuntimeMatrix
+  createMissionRunLauncher, createTrustedMissionRunContext
+} from '../server/mission-run-launcher.js';
+import { createMissionRunLifecycleService } from '../server/mission-run-lifecycle-service.js';
+import { createCliAdapter } from '../server/runtime-adapters.js';
+import { spawnWindowsJobProcess } from '../server/windows-job-runner.js';
+import {
+  baseExecutionPolicy, completeSupportedStatuses, createFixtureRuntimeMatrix, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
 import {
   inspectOwnedProcesses, sameProcessIdentity, terminateOwnedProcesses
@@ -699,6 +704,420 @@ async function windowsProcessTreeCase() {
   console.log('ok: H07 Windows parent/child/grandchild processes are observed and stopped without unrelated PID damage');
 }
 
+function detachedTreeScripts() {
+  const leaf = [
+    "const fs=require('node:fs');",
+    'let i=0;const timer=setInterval(()=>{',
+    "fs.appendFileSync('beat.txt','x');",
+    'if(++i===120)clearInterval(timer);',
+    '},50);',
+    'setTimeout(()=>{},8000);'
+  ].join('');
+  const middle = [
+    "const cp=require('node:child_process');",
+    "const fs=require('node:fs');",
+    `const leaf=cp.spawn(process.execPath,['-e',${JSON.stringify(leaf)}],`,
+    "{windowsHide:true,detached:true,stdio:'ignore'});",
+    "leaf.unref();fs.writeFileSync('middle-ready.txt','ok');"
+  ].join('');
+  const parent = [
+    "const cp=require('node:child_process');",
+    "const fs=require('node:fs');",
+    `const middle=cp.spawn(process.execPath,['-e',${JSON.stringify(middle)}],`,
+    "{windowsHide:true,stdio:'ignore'});",
+    "middle.on('exit',()=>fs.writeFileSync('middle-ended.txt','ok'));",
+    'process.stdin.resume();setTimeout(()=>{},12000);'
+  ].join('');
+  return { parent };
+}
+
+function countedCliAdapter(options = {}) {
+  const actual = createCliAdapter(options);
+  const wrapper = {
+    identity:actual.identity,
+    requiresCredential:actual.requiresCredential,
+    requiredTools:actual.requiredTools,
+    enforcement:actual.enforcement,
+    calls:0,
+    async execute(context) {
+      wrapper.calls += 1;
+      return actual.execute(context);
+    }
+  };
+  return wrapper;
+}
+
+async function prepareCliAttempt(setup,label) {
+  const created = setup.lifecycle.createExecutionRun(manager(setup,'create-run'),{
+    missionId:setup.mission.id,taskId:setup.taskA.id,
+    idempotencyKey:`create-${label}`
+  });
+  const worktree = path.join(setup.root,`cli-tree-${label}`);
+  mkdirSync(worktree,{ recursive:true });
+  const bound = await setup.lifecycle.bindWorkspace(
+    manager(setup,'bind-workspace'),{
+      missionId:setup.mission.id,runId:created.runId,
+      expectedVersion:created.version,worktreePath:worktree,
+      branch:`fixture/${created.runId}`,baseCommit:setup.mission.baseCommit,
+      idempotencyKey:`bind-${label}`
+    }
+  );
+  const queued = setup.lifecycle.enqueueExecutionRun(
+    manager(setup,'enqueue-run'),{
+      missionId:setup.mission.id,runId:created.runId,
+      expectedVersion:bound.version,idempotencyKey:`enqueue-${label}`
+    }
+  );
+  const claimed = setup.lifecycle.claimExecutionRun(
+    worker(setup,'claim-run'),{
+      missionId:setup.mission.id,runId:created.runId,ttlSeconds:60,
+      idempotencyKey:`claim-${label}`
+    }
+  );
+  return {
+    runId:created.runId,worktree,claimed,queued,
+    launchKey:`launch-${label}`
+  };
+}
+
+async function cliManagedTreeBoundaryCase() {
+  if (process.platform !== 'win32') {
+    console.log('note: H07 CLI Job Object boundary requires win32; skipped on this host');
+    return;
+  }
+  const scripts = detachedTreeScripts();
+  const enforcement = createCountingAdapter({
+    execute: async () => exitedResult('unused','unused')
+  }).adapter.enforcement;
+
+  {
+    const identity = fixtureIdentity({ executorType:'cli' });
+    const adapter = countedCliAdapter({
+      identity,
+      executable:process.execPath,
+      args:['-e',scripts.parent],
+      enforcement
+    });
+    const setup = createRunFixture({
+      name:'cli-job-cancel',
+      identity,
+      adapters:[adapter],
+      workerExecutionPolicy:baseExecutionPolicy({ timeout_seconds:5 })
+    });
+    let unrelated = null;
+    try {
+      unrelated = spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{
+        shell:false,windowsHide:true,stdio:'ignore'
+      });
+      const attempt = await prepareCliAttempt(setup,'cancel');
+      const launch = setup.launcher.launch(worker(setup,'launch'),{
+        runId:attempt.runId,expectedGeneration:attempt.claimed.generation,
+        idempotencyKey:attempt.launchKey
+      });
+      const beatFile = path.join(attempt.worktree,'beat.txt');
+      const middleEnded = path.join(attempt.worktree,'middle-ended.txt');
+      await waitFor(
+        () => existsSync(beatFile) && existsSync(middleEnded),
+        Boolean,
+        'detached CLI process tree'
+      );
+      await waitFor(
+        () => setup.lifecycle.status(worker(setup,'status'),{
+          missionId:setup.mission.id,runId:attempt.runId
+        }),
+        status => status.runState === 'running',
+        'CLI Job run to enter running'
+      );
+      const before = readFileSync(beatFile);
+      const requested = await setup.lifecycle.cancelRun(worker(setup,'cancel'),{
+        missionId:setup.mission.id,runId:attempt.runId,
+        expectedGeneration:attempt.claimed.generation,
+        idempotencyKey:'cli-job-cancel'
+      });
+      assert.equal(requested.status,'cancel_requested');
+      assert.equal(requested.signalSent,true);
+      const result = await launch;
+      assert.equal(adapter.calls,1);
+      assert.equal(result.runState,'cancelled');
+      assert.equal(result.processStatus,'cancelled');
+      assert.equal(result.dispatchStatus,'closed');
+      await new Promise(resolve => setTimeout(resolve,250));
+      const after = readFileSync(beatFile);
+      assert.ok(after.length >= before.length);
+      assert.equal(readFileSync(beatFile,'utf8'),after.toString('utf8'));
+      await new Promise(resolve => setTimeout(resolve,150));
+      assert.equal(sha256(readFileSync(beatFile)),sha256(after));
+      assert.equal(existsSync(attempt.worktree),true);
+      assert.equal(unrelated.exitCode,null);
+      const status = setup.lifecycle.status(worker(setup,'status'),{
+        missionId:setup.mission.id,runId:attempt.runId
+      });
+      assert.equal(status.runState,'cancelled');
+      assert.equal(status.processStatus,'closed');
+      assert.equal(status.cancellation.requested,true);
+      assert.equal(status.cancellation.confirmed,true);
+      assert.equal(status.recoveryRequired,false);
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId
+      }).length,0);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'run.cancel.requested',limit:20
+      }).length,1);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'run.cancel.confirmed',limit:20
+      }).length,1);
+      const replay = await setup.lifecycle.cancelRun(worker(setup,'cancel'),{
+        missionId:setup.mission.id,runId:attempt.runId,
+        expectedGeneration:attempt.claimed.generation,
+        idempotencyKey:'cli-job-cancel'
+      });
+      assert.equal(replay.replayed,true);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'run.cancel.requested',limit:20
+      }).length,1);
+      assert.equal(adapter.calls,1);
+    } finally {
+      if (unrelated && unrelated.exitCode === null) {
+        const exited = new Promise(resolve => unrelated.once('exit',resolve));
+        unrelated.kill();
+        await Promise.race([
+          exited,new Promise(resolve => setTimeout(resolve,2000))
+        ]);
+      }
+      setup.cleanup();
+    }
+  }
+
+  {
+    const identity = fixtureIdentity({ executorType:'cli' });
+    const adapter = countedCliAdapter({
+      identity,
+      executable:process.execPath,
+      args:['-e',scripts.parent],
+      enforcement
+    });
+    const directory = path.join(ROOT,'cli-job-timeout');
+    mkdirSync(directory,{ recursive:true });
+    const file = path.join(directory,'timeout.db');
+    const setup = createRunFixture({
+      name:'cli-job-timeout',
+      directory,
+      databaseFile:file,
+      identity,
+      adapters:[adapter],
+      workerExecutionPolicy:baseExecutionPolicy({ timeout_seconds:1 })
+    });
+    try {
+      const attempt = await prepareCliAttempt(setup,'timeout');
+      const launch = setup.launcher.launch(worker(setup,'launch'),{
+        runId:attempt.runId,expectedGeneration:attempt.claimed.generation,
+        idempotencyKey:attempt.launchKey
+      });
+      const beatFile = path.join(attempt.worktree,'beat.txt');
+      const middleEnded = path.join(attempt.worktree,'middle-ended.txt');
+      await waitFor(
+        () => existsSync(beatFile) && existsSync(middleEnded),
+        Boolean,
+        'timed CLI process tree'
+      );
+      const result = await launch;
+      assert.equal(adapter.calls,1);
+      assert.equal(result.error.code,'RUN_TIMEOUT');
+      assert.equal(result.processStatus,'timed_out');
+      assert.equal(result.error.details.stopConfirmed,true);
+      assert.equal(result.runState,'failed');
+      assert.equal(result.dispatchStatus,'closed');
+      assert.equal(result.exitCode,null);
+      const after = readFileSync(beatFile);
+      await new Promise(resolve => setTimeout(resolve,250));
+      assert.equal(sha256(readFileSync(beatFile)),sha256(after));
+      const status = setup.lifecycle.status(manager(setup,'status'),{
+        missionId:setup.mission.id,runId:attempt.runId
+      });
+      assert.equal(status.runState,'failed');
+      assert.equal(status.processStatus,'closed');
+      assert.equal(status.failureCode,'RUN_TIMEOUT');
+      assert.equal(status.recoveryRequired,false);
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'clarification'
+      }).length,1);
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'run_recovery'
+      }).length,0);
+      setup.database.close();
+      const reopened = openLifecycleDatabase(file);
+      try {
+        const repository = createRepository({
+          database:reopened,clock:setup.clock,runtimeMatrix:setup.runtimeMatrix
+        });
+        const launcher = createMissionRunLauncher({
+          repository,runtimeMatrix:setup.runtimeMatrix,adapters:[],
+          currentTime:() => setup.clock().toISOString()
+        });
+        const lifecycle = createMissionRunLifecycleService({
+          repository,runtimeMatrix:setup.runtimeMatrix,launcher,verifier:null,clock:setup.clock
+        });
+        const restarted = lifecycle.status(manager(setup,'status'),{
+          missionId:setup.mission.id,runId:attempt.runId
+        });
+        assert.equal(restarted.runState,'failed');
+        assert.equal(restarted.processStatus,'closed');
+        assert.equal(restarted.failureCode,'RUN_TIMEOUT');
+        assert.equal(restarted.exitCode,null);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      try { setup.database.close(); } catch { /* closed for restart check */ }
+      rmSync(directory,{ recursive:true,force:true });
+    }
+  }
+
+  {
+    const identity = fixtureIdentity({ executorType:'cli' });
+    const adapter = countedCliAdapter({
+      identity,
+      executable:process.execPath,
+      args:['-e',scripts.parent],
+      enforcement
+    });
+    const setup = createRunFixture({
+      name:'cli-job-start-confirmation-failure',
+      identity,
+      adapters:[adapter],
+      workerExecutionPolicy:baseExecutionPolicy({ timeout_seconds:5 })
+    });
+    try {
+      setup.database.exec(`CREATE TRIGGER inject_start_confirmation
+        BEFORE INSERT ON run_events WHEN NEW.type='run.started'
+        BEGIN SELECT RAISE(ABORT,'injected_start_confirmation'); END;`);
+      const attempt = await prepareCliAttempt(setup,'start-confirm');
+      const result = await setup.launcher.launch(worker(setup,'launch'),{
+        runId:attempt.runId,expectedGeneration:attempt.claimed.generation,
+        idempotencyKey:attempt.launchKey
+      });
+      assert.equal(adapter.calls,1);
+      assert.equal(result.error.code,'START_CONFIRMATION_FAILED');
+      assert.equal(result.error.details.stopConfirmed,true);
+      assert.equal(result.processStatus,'unknown');
+      assert.equal(result.runState,'blocked');
+      const status = setup.lifecycle.status(manager(setup,'status'),{
+        missionId:setup.mission.id,runId:attempt.runId
+      });
+      assert.equal(status.runState,'blocked');
+      assert.equal(status.processStatus,'uncertain');
+      assert.equal(status.recoveryRequired,true);
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'run_recovery'
+      }).length,1);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:attempt.runId,
+        type:'run.started',limit:20
+      }).length,0);
+      assert.equal(existsSync(attempt.worktree),true);
+      const beatFile = path.join(attempt.worktree,'beat.txt');
+      const after = existsSync(beatFile) ? readFileSync(beatFile) : Buffer.alloc(0);
+      await new Promise(resolve => setTimeout(resolve,250));
+      if (existsSync(beatFile)) {
+        assert.equal(sha256(readFileSync(beatFile)),sha256(after));
+      }
+    } finally {
+      setup.database.exec('DROP TRIGGER IF EXISTS inject_start_confirmation');
+      setup.cleanup();
+    }
+  }
+
+  {
+    const directory = path.join(ROOT,'cli-job-natural-exit-race');
+    const worktree = path.join(directory,'workspace');
+    mkdirSync(worktree,{ recursive:true });
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+    let job = null;
+    try {
+      job = await spawnWindowsJobProcess({
+        executable:process.execPath,
+        args:['-e','setTimeout(()=>{},80)'],
+        env:{
+          SystemRoot:systemRoot,
+          WINDIR:systemRoot,
+          PATH:'',
+          TEMP:directory,
+          TMP:directory
+        },
+        cwd:worktree,
+        directory
+      });
+      const natural = await job.exited;
+      assert.equal(natural.code,0);
+      const stopped = await job.stop();
+      assert.equal(stopped.result,'exited-confirmed');
+      assert.equal(stopped.naturalExit,true);
+      assert.equal(stopped.confirmed,true);
+    } finally {
+      if (job?.child?.exitCode === null) {
+        try { job.child.kill(); } catch { /* owned helper */ }
+      }
+      rmSync(directory,{ recursive:true,force:true });
+    }
+  }
+
+  {
+    const directory = path.join(ROOT,'cli-job-lost-handle');
+    const worktree = path.join(directory,'workspace');
+    mkdirSync(worktree,{ recursive:true });
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+    const env = {
+      SystemRoot:systemRoot,
+      WINDIR:systemRoot,
+      PATH:'',
+      TEMP:directory,
+      TMP:directory
+    };
+    let job = null;
+    try {
+      job = await spawnWindowsJobProcess({
+        executable:process.execPath,
+        args:['-e',scripts.parent],
+        env,
+        cwd:worktree,
+        directory
+      });
+      const beatFile = path.join(worktree,'beat.txt');
+      const middleEnded = path.join(worktree,'middle-ended.txt');
+      await waitFor(
+        () => existsSync(beatFile) && existsSync(middleEnded),
+        Boolean,
+        'job runner detached tree'
+      );
+      const helperExit = new Promise(resolve => job.child.once('exit',resolve));
+      job.child.kill();
+      await Promise.race([
+        helperExit,new Promise(resolve => setTimeout(resolve,2000))
+      ]);
+      await job.exited;
+      const after = readFileSync(beatFile);
+      await new Promise(resolve => setTimeout(resolve,250));
+      assert.equal(sha256(readFileSync(beatFile)),sha256(after));
+      const stop = await job.stop();
+      assert.equal(stop.confirmed,false);
+      assert.notEqual(job.result(),'stopped-confirmed');
+    } finally {
+      if (job?.child?.exitCode === null) {
+        try { job.child.kill(); } catch { /* owned helper */ }
+      }
+      rmSync(directory,{ recursive:true,force:true });
+    }
+  }
+
+  console.log('ok: H07 real Launcher CLI Job boundary confirms cancellation/timeout and rejects lost-handle proof');
+}
+
 async function runRecoveryConcurrent(entries) {
   const workers = entries.map(entry => new Worker(new URL(import.meta.url),{ workerData:entry }));
   try {
@@ -1132,6 +1551,7 @@ async function main() {
   await probeIdentityAndRetirementCase();
   await diagnosticsCase();
   await windowsProcessTreeCase();
+  await cliManagedTreeBoundaryCase();
   await recoveryConcurrentCase();
   await gitWorkspaceCase();
   console.log('Run recovery tests passed');

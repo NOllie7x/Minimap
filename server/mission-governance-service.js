@@ -3,7 +3,7 @@ import {
   PLAN_SCHEMA_VERSION, validateMissionPlan, validatePlannerProfile
 } from './mission-plan-validator.js';
 
-const TRUSTED_CONTEXT = Symbol('minimap.trusted-mission-context');
+const TRUSTED_CONTEXTS = new WeakSet();
 const MANAGEMENT_ROLES = new Set(['owner', 'manager']);
 const TRUSTED_ROLES = new Set(['owner', 'manager', 'planner', 'member', 'system']);
 const RISK_LEVELS = new Set(['low', 'medium', 'high', 'critical']);
@@ -37,18 +37,13 @@ export function createTrustedMissionContext({
   if (role === 'planner' && (typeof plannerProfileId !== 'string' || !plannerProfileId)) {
     throw serviceError('INVALID_MISSION_CONTEXT', 400, 'Planner 上下文需要 plannerProfileId');
   }
-  const context = { actor, projectId, role, plannerProfileId };
-  Object.defineProperty(context,TRUSTED_CONTEXT,{
-    value:true,
-    enumerable:false,
-    writable:false,
-    configurable:false
-  });
-  return Object.freeze(context);
+  const context = Object.freeze({ actor, projectId, role, plannerProfileId });
+  TRUSTED_CONTEXTS.add(context);
+  return context;
 }
 
 function requireTrusted(trusted, roles = MANAGEMENT_ROLES) {
-  if (!trusted || trusted[TRUSTED_CONTEXT] !== true) {
+  if (!trusted || typeof trusted !== 'object' || !TRUSTED_CONTEXTS.has(trusted)) {
     throw serviceError('PERMISSION_DENIED', 403, '缺少服务端生成的受信 Mission 上下文');
   }
   if (!roles.has(trusted.role)) {

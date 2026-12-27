@@ -3,13 +3,17 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
 import {
   createTrustedMissionRunContext, createMissionRunLauncher
 } from '../server/mission-run-launcher.js';
 import { createApiAdapter, createCliAdapter } from '../server/runtime-adapters.js';
+import { createRepository } from '../server/repository.js';
 import {
   baseBudget, basePermission, closePreparedRun, completeSupportedStatuses,
-  createFixtureRuntimeMatrix, createPreparedRun, disabledSubagentPolicy, fixtureIdentity
+  createFixtureRuntimeMatrix, createPreparedRun, disabledSubagentPolicy, fixtureIdentity,
+  TEST_NOW
 } from './runtime-integration-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./mission-cli-fixture.mjs', import.meta.url));
@@ -425,6 +429,30 @@ async function cliCases() {
     } finally { closePreparedRun(prepared); }
   }
   {
+    const prepared = createPreparedRun({
+      root:newRoot('cli-output-limit'),runtimeMatrix:matrix,identity,
+      executionPolicy:{
+        schema_version:2,timeout_seconds:5,max_retries:0,
+        retry_backoff_seconds:0,cancellation:'immediate'
+      }
+    });
+    prepared.runtimeMatrix = matrix;
+    const adapter = cliAdapter({ scenario:'output-limit' });
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const result = await launcher.launch(context(),launchRequest(prepared.run.id));
+      assert.equal(result.processStatus,'crashed');
+      assert.equal(result.error.code,'RUNTIME_OUTPUT_LIMIT');
+      assert.equal(result.error.details.stopConfirmed,true);
+      assert.equal(result.runState,'failed');
+      assert.equal(prepared.repository.getRunDispatch({
+        projectId:'p',missionId:'m',runId:prepared.run.id
+      }).status,'closed');
+    } finally { closePreparedRun(prepared); }
+  }
+  {
     const prepared = createPreparedRun({ root: newRoot('cli-duplicate'), runtimeMatrix: matrix, identity });
     prepared.runtimeMatrix = matrix;
     const adapter = cliAdapter({ scenario: 'duplicate' });
@@ -609,11 +637,378 @@ async function apiCases() {
   console.log('ok: injectable API success, zero-call rejection, missing pid/exit code and auth error');
 }
 
+async function apiTimeoutAndLateResultCases() {
+  const identity = fixtureIdentity({ executorType: 'api' });
+  const matrix = createFixtureRuntimeMatrix({
+    identity,
+    statuses: completeSupportedStatuses()
+  });
+  const enforcement = {
+    workspaceContainment: true, environmentWhitelist: true, outputLimit: true,
+    cancellation: true, commandPolicy: true, networkDenial: true,
+    subagentBounds: true, budgetEnforcement: true
+  };
+  const apiAdapter = (request, decode = raw => raw, options = {}) => createApiAdapter({
+    identity,
+    request,
+    decode,
+    requiresCredential: false,
+    requiredTools: ['run_tests'],
+    enforcement,
+    ...options
+  });
+  const preparedFor = (name,options = {}) => {
+    const prepared = createPreparedRun({
+      root:options.root || newRoot(name),
+      databasePath:options.databasePath || ':memory:',
+      runtimeMatrix:matrix,
+      executorType:'api',
+      identity,
+      executionPolicy:{
+        schema_version:2,
+        timeout_seconds:1,
+        max_retries:0,
+        retry_backoff_seconds:0,
+        cancellation:'immediate'
+      }
+    });
+    prepared.runtimeMatrix = matrix;
+    return prepared;
+  };
+  const runEvents = (prepared,runId,type) =>
+    prepared.repository.listRunEventsAfterCursor({
+      projectId:'p',missionId:'m',runId,type,limit:100
+    });
+  const decisionCount = (prepared,runId) =>
+    prepared.repository.listHumanDecisions({
+      projectId:'p',missionId:'m',runId
+    }).length;
+
+  for (const mode of ['timeout-ignore','timeout-late-success','timeout-late-reject']) {
+    const root = newRoot(`api-${mode}`);
+    const databasePath = path.join(root,'api-timeout.db');
+    const prepared = preparedFor(mode,{ root,databasePath });
+    let databaseClosed = false;
+    let calls = 0;
+    let seen = false;
+    let settled = false;
+    const adapter = apiAdapter(async ({ signal }) => {
+      calls += 1;
+      signal.addEventListener('abort',() => { seen = true; },{ once:true });
+      if (mode === 'timeout-ignore') {
+        await sleep(1700);
+      } else {
+        await new Promise(resolve => {
+          const release = () => setTimeout(resolve,25);
+          if (signal.aborted) release();
+          else signal.addEventListener('abort',release,{ once:true });
+        });
+      }
+      settled = true;
+      if (mode === 'timeout-late-reject') throw new Error('late transport failure');
+      return {};
+    });
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const result = await launcher.launch(context(),launchRequest(prepared.run.id));
+      assert.equal(calls,1,mode);
+      assert.equal(seen,true,mode);
+      assert.equal(result.error.code,'RUN_TIMEOUT',mode);
+      assert.equal(result.runState,'blocked',mode);
+      assert.equal(result.processStatus,'unknown',mode);
+      assert.equal(prepared.repository.getAgentRun({
+        projectId:'p',missionId:'m',id:prepared.run.id
+      }).state,'blocked',mode);
+      assert.equal(prepared.repository.getRunDispatch({
+        projectId:'p',missionId:'m',runId:prepared.run.id
+      }).status,'uncertain',mode);
+      assert.equal(prepared.database.prepare(`SELECT count(*) n FROM run_dispatches
+        WHERE mission_id='m' AND status IN ('claimed','starting','running','uncertain')`).get().n,
+      1,mode);
+      assert.equal(decisionCount(prepared,prepared.run.id),1,mode);
+      assert.equal(runEvents(prepared,prepared.run.id,'run.recovery_required').length,1,mode);
+      assert.equal(runEvents(prepared,prepared.run.id,'executor.exited').length,0,mode);
+      assert.equal(prepared.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id='m' AND run_id=? AND operation='launch'`).get(
+        prepared.run.id).n,1,mode);
+      const replay = await launcher.launch(
+        context(),launchRequest(prepared.run.id)
+      );
+      assert.equal(replay.replayed,true,mode);
+      assert.equal(calls,1,mode);
+      for (let wait = 0; wait < 200 && !settled; wait += 1) await sleep(10);
+      assert.equal(settled,true,mode);
+      await sleep(40);
+      assert.equal(prepared.repository.getAgentRun({
+        projectId:'p',missionId:'m',id:prepared.run.id
+      }).state,'blocked',mode);
+      assert.equal(decisionCount(prepared,prepared.run.id),1,mode);
+      if (mode === 'timeout-ignore') {
+        prepared.database.close();
+        databaseClosed = true;
+        const reopened = new DatabaseSync(databasePath);
+        reopened.exec('PRAGMA foreign_keys=ON;');
+        try {
+          const repository = createRepository({
+            database:reopened,clock:() => new Date(TEST_NOW),runtimeMatrix:matrix
+          });
+          const restarted = createMissionRunLauncher({
+            repository,runtimeMatrix:matrix,adapters:[]
+          }).status(context(),{ runId:prepared.run.id });
+          assert.equal(restarted.runState,'blocked');
+          assert.equal(restarted.processStatus,'uncertain');
+          assert.equal(restarted.recoveryRequired,true);
+          assert.equal(repository.listHumanDecisions({
+            projectId:'p',missionId:'m',runId:prepared.run.id
+          }).length,1);
+          assert.equal(repository.listRunEventsAfterCursor({
+            projectId:'p',missionId:'m',runId:prepared.run.id,limit:200
+          }).filter(event => event.type === 'run.recovery_required').length,1);
+        } finally {
+          reopened.close();
+        }
+      }
+    } finally {
+      if (!databaseClosed) closePreparedRun(prepared);
+    }
+  }
+
+  {
+    const prepared = preparedFor('api-timeout-confirmed-failure');
+    const adapter = apiAdapter(async ({ signal }) => {
+      await new Promise(resolve => {
+        const release = () => setTimeout(resolve,25);
+        if (signal.aborted) release();
+        else signal.addEventListener('abort',release,{ once:true });
+      });
+      return { transport:'failed' };
+    },raw => ({
+      processStatus:raw.transport === 'failed' ? 'failed' : 'exited',
+      error:null
+    }));
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const result = await launcher.launch(context(),launchRequest(prepared.run.id));
+      assert.equal(result.processStatus,'crashed');
+      assert.equal(result.error.code,'RUN_TIMEOUT');
+      assert.equal(result.runState,'failed');
+      assert.equal(prepared.repository.getRunDispatch({
+        projectId:'p',missionId:'m',runId:prepared.run.id
+      }).status,'closed');
+      assert.equal(decisionCount(prepared,prepared.run.id),0);
+      assert.equal(prepared.repository.getAgentRun({
+        projectId:'p',missionId:'m',id:prepared.run.id
+      }).failureCode,'RUN_TIMEOUT');
+    } finally {
+      closePreparedRun(prepared);
+    }
+  }
+
+  {
+    const prepared = preparedFor('api-cancel-ignore');
+    let calls = 0;
+    let settled = false;
+    const adapter = apiAdapter(async () => {
+      calls += 1;
+      await sleep(800);
+      settled = true;
+      return {};
+    });
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const pending = launcher.launch(context(),launchRequest(prepared.run.id));
+      for (let index = 0; index < 100; index += 1) {
+        if (launcher.status(context(),{ runId:prepared.run.id }).activeInvocation) break;
+        await sleep(10);
+      }
+      const requested = await launcher.cancel(context(),{
+        runId:prepared.run.id,expectedGeneration:1,idempotencyKey:'api-cancel-ignore'
+      });
+      assert.equal(requested.status,'cancel_requested');
+      const result = await pending;
+      assert.equal(calls,1);
+      assert.equal(result.processStatus,'unknown');
+      assert.equal(result.error.code,'CANCEL_NOT_CONFIRMED');
+      assert.equal(result.runState,'blocked');
+      const status = launcher.status(context(),{ runId:prepared.run.id });
+      assert.equal(status.processStatus,'uncertain');
+      assert.equal(status.cancellation.requested,true);
+      assert.equal(status.cancellation.confirmed,false);
+      assert.equal(decisionCount(prepared,prepared.run.id),1);
+      assert.equal(runEvents(prepared,prepared.run.id,'run.cancel.requested').length,1);
+      assert.equal(runEvents(prepared,prepared.run.id,'run.cancel.confirmed').length,0);
+      for (let wait = 0; wait < 150 && !settled; wait += 1) await sleep(10);
+      assert.equal(settled,true);
+      assert.equal(prepared.repository.getAgentRun({
+        projectId:'p',missionId:'m',id:prepared.run.id
+      }).state,'blocked');
+    } finally {
+      closePreparedRun(prepared);
+    }
+  }
+
+  {
+    const prepared = preparedFor('api-timely-success');
+    let calls = 0;
+    const adapter = apiAdapter(async () => {
+      calls += 1;
+      await sleep(15);
+      return { status:'ok' };
+    },raw => ({ processStatus:raw.status === 'ok' ? 'exited' : 'failed' }));
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const result = await launcher.launch(context(),launchRequest(prepared.run.id));
+      assert.equal(calls,1);
+      assert.equal(result.error,null);
+      assert.equal(result.runState,'blocked');
+      assert.equal(result.dispatchStatus,'exited');
+      assert.equal(decisionCount(prepared,prepared.run.id),0);
+    } finally {
+      closePreparedRun(prepared);
+    }
+  }
+
+  for (const order of ['cancel-first','timeout-first']) {
+    const prepared = preparedFor(`api-race-${order}`);
+    let calls = 0;
+    let settled = false;
+    const adapter = apiAdapter(async ({ signal }) => {
+      calls += 1;
+      await new Promise(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort',resolve,{ once:true });
+      });
+      await sleep(300);
+      settled = true;
+      return {};
+    });
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const pending = launcher.launch(context(),launchRequest(prepared.run.id));
+      await sleep(order === 'cancel-first' ? 850 : 1050);
+      const requested = await launcher.cancel(context(),{
+        runId:prepared.run.id,expectedGeneration:1,
+        idempotencyKey:`cancel-${order}`
+      });
+      assert.equal(requested.status,'cancel_requested');
+      const result = await pending;
+      assert.equal(calls,1,order);
+      assert.equal(result.processStatus,'unknown',order);
+      assert.equal(result.runState,'blocked',order);
+      assert.equal(result.error.code,order === 'cancel-first'
+        ? 'CANCEL_NOT_CONFIRMED' : 'RUN_TIMEOUT',order);
+      const status = launcher.status(context(),{ runId:prepared.run.id });
+      assert.equal(status.processStatus,'uncertain',order);
+      assert.equal(status.cancellation.requested,true,order);
+      assert.equal(status.cancellation.confirmed,false,order);
+      assert.equal(status.failureCode,order === 'cancel-first'
+        ? 'CANCEL_NOT_CONFIRMED' : 'RUN_TIMEOUT',order);
+      assert.equal(decisionCount(prepared,prepared.run.id),1,order);
+      assert.equal(runEvents(prepared,prepared.run.id,'run.cancel.requested').length,1,order);
+      assert.equal(runEvents(prepared,prepared.run.id,'run.cancel.confirmed').length,0,order);
+      assert.equal(runEvents(prepared,prepared.run.id,'executor.exited').length,0,order);
+      for (let wait = 0; wait < 120 && !settled; wait += 1) await sleep(10);
+      assert.equal(settled,true,order);
+      assert.equal(prepared.repository.getAgentRun({
+        projectId:'p',missionId:'m',id:prepared.run.id
+      }).state,'blocked',order);
+    } finally {
+      closePreparedRun(prepared);
+    }
+  }
+
+  {
+    const prepared = preparedFor('api-timeout-late-cancelled-claim');
+    const adapter = apiAdapter(async ({ signal }) => {
+      await new Promise(resolve => {
+        const release = () => setTimeout(resolve,25);
+        if (signal.aborted) release();
+        else signal.addEventListener('abort',release,{ once:true });
+      });
+      return { cancelled:true };
+    },raw => ({
+      processStatus:raw.cancelled ? 'cancelled' : 'exited',
+      error:null
+    }));
+    const launcher = createMissionRunLauncher({
+      repository:prepared.repository,runtimeMatrix:matrix,adapters:[adapter]
+    });
+    try {
+      const result = await launcher.launch(context(),launchRequest(prepared.run.id));
+      assert.equal(result.error.code,'RUN_TIMEOUT');
+      assert.equal(result.processStatus,'unknown');
+      assert.equal(result.runState,'blocked');
+      const status = launcher.status(context(),{ runId:prepared.run.id });
+      assert.equal(status.processStatus,'uncertain');
+      assert.equal(status.cancellation.requested,false);
+      assert.equal(status.cancellation.confirmed,false);
+      assert.equal(decisionCount(prepared,prepared.run.id),1);
+    } finally {
+      closePreparedRun(prepared);
+    }
+  }
+
+  {
+    let calls = 0;
+    const adapter = apiAdapter(async () => {
+      calls += 1;
+      return {};
+    });
+    const controller = new AbortController();
+    const baseContext = {
+      runId:'direct-api-cancel',
+      model:'fixture',
+      reasoningLevel:'high',
+      credential:null,
+      budget:{ tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 },
+      permissionScope:basePermission(),
+      subagents:null,
+      timeoutSeconds:2,
+      workspaceMode:'write',
+      signal:controller.signal
+    };
+    const cancelled = await adapter.execute({
+      ...baseContext,
+      async onStarted() {
+        controller.abort('cancel-before-request');
+        await sleep(10);
+      }
+    });
+    assert.equal(calls,0);
+    assert.equal(cancelled.processStatus,'cancelled');
+    const timeoutController = new AbortController();
+    const timedOut = await adapter.execute({
+      ...baseContext,
+      runId:'direct-api-timeout',
+      signal:timeoutController.signal,
+      timeoutSeconds:1,
+      async onStarted() {
+        await sleep(1100);
+      }
+    });
+    assert.equal(calls,0);
+    assert.equal(timedOut.processStatus,'timed_out');
+    assert.equal(timedOut.error.code,'RUN_TIMEOUT');
+  }
+  console.log('ok: API timeout/cancel lock the cause, keep unknown results uncertain and prevent duplicate calls');
+}
+
 try {
   await profileContractCases();
   await capabilityGateCases();
   await cliCases();
   await apiCases();
+  await apiTimeoutAndLateResultCases();
   console.log('Runtime Profile and Adapter contract passed');
 } finally {
   rmSync(ROOT, { recursive: true, force: true });

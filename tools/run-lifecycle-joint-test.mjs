@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
+  appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync,
+  writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -31,6 +32,731 @@ function managerAction(setup, action, actor = 'owner') {
 
 function workerAction(setup, action, actor = 'worker') {
   return trustedRun(setup,action,{ actor,role:'worker' });
+}
+
+async function trustedContextAndCancellationCase() {
+  {
+    const { adapter,counter } = createCountingAdapter({
+      execute: async () => {
+        throw new Error('forged context must not reach Adapter');
+      }
+    });
+    const setup = createRunFixture({
+      name:'forged-context-identity',adapters:[adapter]
+    });
+    try {
+      const worker = workerAction(setup,'create-run');
+      const manager = managerAction(setup,'create-run');
+      const managerFields = { ...manager };
+      const forged = [
+        { ...worker,role:'manager',actions:['create-run'] },
+        Object.create(worker,Object.getOwnPropertyDescriptors(managerFields)),
+        Object.create(Object.prototype,{
+          ...Object.getOwnPropertyDescriptors(worker),
+          ...Object.getOwnPropertyDescriptors(managerFields)
+        }),
+        new Proxy(worker,{
+          get(target,property,receiver) {
+            if (property === 'role') return 'manager';
+            if (property === 'actions') return Object.freeze(['create-run']);
+            return Reflect.get(target,property,receiver);
+          }
+        })
+      ];
+      for (const context of forged) {
+        assert.throws(() => setup.lifecycle.createExecutionRun(context,{
+          missionId:setup.mission.id,taskId:setup.taskA.id,
+          idempotencyKey:'forged-context-create'
+        }),{ code:'PERMISSION_DENIED' });
+      }
+      const wrongAction = trustedRun(setup,'status',{
+        actor:'owner',role:'manager'
+      });
+      assert.throws(() => setup.lifecycle.createExecutionRun(wrongAction,{
+        missionId:setup.mission.id,taskId:setup.taskA.id,
+        idempotencyKey:'wrong-action-create'
+      }),{ code:'PERMISSION_DENIED' });
+      assert.equal(setup.repository.listMissionRuns({
+        projectId:setup.projectId,missionId:setup.mission.id,limit:20
+      }).length,0);
+      assert.equal(setup.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id=?`).get(setup.mission.id).n,0);
+      assert.equal(counter.calls,0);
+      const created = setup.lifecycle.createExecutionRun(manager,{
+        missionId:setup.mission.id,taskId:setup.taskA.id,
+        idempotencyKey:'trusted-manager-create'
+      });
+      assert.equal(setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:created.runId
+      }).state,'pending');
+      assert.equal(setup.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id=? AND run_id=?`).get(setup.mission.id,created.runId).n,1);
+    } finally { setup.cleanup(); }
+  }
+
+  {
+    const setup = createRunFixture({ name:'pending-cancel-authority',adapters:[] });
+    try {
+      const created = setup.lifecycle.createExecutionRun(
+        managerAction(setup,'create-run'),{
+          missionId:setup.mission.id,taskId:setup.taskA.id,
+          idempotencyKey:'pending-cancel-run'
+        }
+      );
+      const before = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:created.runId
+      });
+      const beforeReceipts = setup.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id=?`).get(setup.mission.id).n;
+      await assert.rejects(
+        setup.lifecycle.cancelRun(workerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:created.version,idempotencyKey:'worker-pending-cancel'
+        }),{ code:'PERMISSION_DENIED' }
+      );
+      const afterDenied = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:created.runId
+      });
+      assert.equal(afterDenied.state,'pending');
+      assert.equal(afterDenied.version,before.version);
+      assert.equal(setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:created.runId
+      }),null);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:created.runId,
+        type:'run.cancelled',limit:20
+      }).length,0);
+      assert.equal(setup.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id=?`).get(setup.mission.id).n,beforeReceipts);
+      const cancelled = await setup.lifecycle.cancelRun(
+        managerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:created.version,idempotencyKey:'manager-pending-cancel'
+        }
+      );
+      assert.equal(cancelled.status,'closed');
+      assert.equal(setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:created.runId
+      }).state,'cancelled');
+      const replay = await setup.lifecycle.cancelRun(
+        managerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:created.version,idempotencyKey:'manager-pending-cancel'
+        }
+      );
+      assert.equal(replay.replayed,true);
+      await assert.rejects(setup.lifecycle.cancelRun(
+        trustedRun(setup,'cancel',{ actor:'owner',role:'worker' }),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:created.version,idempotencyKey:'manager-pending-cancel'
+        }
+      ),{ code:'IDEMPOTENCY_KEY_CONFLICT' });
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:created.runId,
+        type:'run.cancelled',limit:20
+      }).length,1);
+      await assert.rejects(setup.lifecycle.cancelRun(
+        managerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:created.version,idempotencyKey:'manager-pending-cancel-2'
+        }
+      ),{ code:'RUN_ALREADY_TERMINAL' });
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:created.runId,
+        type:'run.cancelled',limit:20
+      }).length,1);
+    } finally { setup.cleanup(); }
+  }
+
+  for (const phase of ['before','equal','after','wrong-holder']) {
+    const setup = createRunFixture({ name:`claimed-cancel-${phase}`,adapters:[] });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,`claimed-cancel-${phase}`);
+      const claimed = claimRun(setup,prepared.runId,'worker',`claim-${phase}`);
+      const expiresAt = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      }).leaseExpiresAt;
+      if (phase === 'before' || phase === 'wrong-holder') {
+        setup.setNow(new Date(Date.parse(expiresAt) - 1).toISOString());
+      } else if (phase === 'equal') {
+        setup.setNow(expiresAt);
+      } else {
+        setup.setNow(new Date(Date.parse(expiresAt) + 1).toISOString());
+      }
+      const beforeRun = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      });
+      const beforeReceipts = setup.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id=? AND run_id=?`).get(setup.mission.id,prepared.runId).n;
+      const actor = phase === 'wrong-holder' ? 'other' : 'worker';
+      let outcome = null;
+      let error = null;
+      try {
+        outcome = await setup.lifecycle.cancelRun(
+          workerAction(setup,'cancel',actor),{
+            missionId:setup.mission.id,runId:prepared.runId,
+            expectedVersion:claimed.version,expectedGeneration:claimed.generation,
+            idempotencyKey:`cancel-${phase}`
+          }
+        );
+      } catch (caught) {
+        error = caught;
+      }
+      const afterRun = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      });
+      const afterDispatch = setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId
+      });
+      if (phase === 'before') {
+        assert.equal(outcome.status,'closed');
+        assert.equal(afterRun.state,'cancelled');
+        assert.equal(afterDispatch.status,'closed');
+      } else {
+        assert.equal(error?.code,phase === 'wrong-holder'
+          ? 'PERMISSION_DENIED' : 'RUN_LEASE_NOT_HELD');
+        assert.equal(afterRun.state,'dispatching');
+        assert.equal(afterRun.version,beforeRun.version);
+        assert.equal(afterRun.leaseGeneration,beforeRun.leaseGeneration);
+        assert.equal(afterDispatch.status,'claimed');
+        assert.equal(setup.repository.listRunEventsAfterCursor({
+          projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+          type:'run.cancel.requested',limit:20
+        }).length,0);
+        assert.equal(setup.database.prepare(`SELECT count(*) n FROM execution_commands
+          WHERE mission_id=? AND run_id=?`).get(setup.mission.id,prepared.runId).n,
+        beforeReceipts);
+      }
+    } finally { setup.cleanup(); }
+  }
+
+  {
+    const setup = createRunFixture({ name:'claimed-reclaim-generation',adapters:[] });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'claimed-reclaim');
+      const first = claimRun(setup,prepared.runId,'worker','claim-first-generation');
+      const released = setup.repository.releaseRunLease({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        actor:'worker',expectedGeneration:first.generation,
+        idempotencyKey:'release-first-generation'
+      });
+      assert.equal(released.status,'queued');
+      const second = claimRun(setup,prepared.runId,'worker','claim-second-generation');
+      assert.equal(second.generation,first.generation + 1);
+      const before = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      });
+      await assert.rejects(setup.lifecycle.cancelRun(
+        workerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedVersion:second.version,expectedGeneration:first.generation,
+          idempotencyKey:'stale-generation-cancel'
+        }
+      ),{ code:'DISPATCH_CONFLICT' });
+      assert.equal(setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      }).version,before.version);
+      const cancelled = await setup.lifecycle.cancelRun(
+        workerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedVersion:second.version,expectedGeneration:second.generation,
+          idempotencyKey:'current-generation-cancel'
+        }
+      );
+      assert.equal(cancelled.status,'closed');
+    } finally { setup.cleanup(); }
+  }
+
+  {
+    const setup = createRunFixture({ name:'manager-expired-claimed',adapters:[] });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'manager-expired');
+      const claimed = claimRun(setup,prepared.runId);
+      const expiresAt = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      }).leaseExpiresAt;
+      setup.setNow(expiresAt);
+      const cancelled = await setup.lifecycle.cancelRun(
+        managerAction(setup,'cancel'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedVersion:claimed.version,expectedGeneration:claimed.generation,
+          idempotencyKey:'manager-expired-cancel'
+        }
+      );
+      assert.equal(cancelled.status,'closed');
+    } finally { setup.cleanup(); }
+  }
+
+  {
+    const setup = createRunFixture({ name:'legacy-claimed-cancel-fence',adapters:[] });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'legacy-claimed-cancel');
+      const claimed = claimRun(setup,prepared.runId);
+      const expiresAt = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      }).leaseExpiresAt;
+      setup.setNow(new Date(Date.parse(expiresAt) - 1).toISOString());
+      assert.throws(() => setup.repository.cancelClaimedRun({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        actor:'other',expectedVersion:claimed.version,
+        expectedGeneration:claimed.generation,idempotencyKey:'legacy-wrong-holder'
+      }),{ code:'RUN_LEASE_NOT_HELD' });
+      setup.setNow(expiresAt);
+      assert.throws(() => setup.repository.cancelClaimedRun({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        actor:'worker',expectedVersion:claimed.version,
+        expectedGeneration:claimed.generation,idempotencyKey:'legacy-expired'
+      }),{ code:'RUN_LEASE_NOT_HELD' });
+      assert.equal(setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId
+      }).status,'claimed');
+    } finally { setup.cleanup(); }
+  }
+  console.log('ok: V07-V11/V15 trusted context and role/Lease-aware cancellation boundaries');
+}
+
+async function artifactAuthorizationAndVerificationCase() {
+  const scenarios = [
+    { name:'path-ok',mode:'ok' },
+    { name:'display-alias',mode:'alias' },
+    { name:'outside-scope',mode:'outside' },
+    { name:'missing-tool',mode:'noTool' },
+    { name:'opaque-ref',mode:'opaque' },
+    { name:'missing-write-scope',mode:'noWrite' },
+    { name:'logical-name',mode:'logical' },
+    { name:'normalized-path',mode:'normalized',
+      expected:process.platform === 'win32'
+        ? ['SRC\\A\\OUTPUT.TXT'] : ['src/a/output.txt'] }
+  ];
+  for (const scenario of scenarios) {
+    let registration = null;
+    const { adapter } = createCountingAdapter({
+      requiredTools:[],
+      execute: async (ctx,{ session }) => {
+        let artifact;
+        if (scenario.mode === 'alias') {
+          artifact = writeArtifactFixture(
+            ctx.workspacePath,'src/a/other.txt','actual other path',
+            `artifact_${ctx.runId}`
+          );
+          artifact.name = 'src/a/output.txt';
+        } else if (scenario.mode === 'outside') {
+          artifact = writeArtifactFixture(
+            ctx.workspacePath,'src/b/output.txt','outside write scope',
+            `artifact_${ctx.runId}`
+          );
+          artifact.name = 'src/a/output.txt';
+        } else if (scenario.mode === 'opaque') {
+          artifact = {
+            id:`artifact_${ctx.runId}`,artifactType:'opaque',name:'src/a/output.txt',
+            storageKind:'opaque_ref',storageRef:'provider:artifact-1',
+            checksum:sha256('opaque'),sizeBytes:6,mimeType:null,metadata:{}
+          };
+        } else if (scenario.mode === 'logical') {
+          artifact = writeArtifactFixture(
+            ctx.workspacePath,'src/a/report.txt','logical report',
+            `artifact_${ctx.runId}`
+          );
+          artifact.name = 'report';
+        } else {
+          artifact = writeArtifactFixture(
+            ctx.workspacePath,'src/a/output.txt','authorized output',
+            `artifact_${ctx.runId}`
+          );
+        }
+        try {
+          registration = await ctx.createArtifact(artifact);
+        } catch (error) {
+          registration = { error:error?.code || 'UNKNOWN' };
+        }
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    const selectedWorkstream = scenario.mode === 'noTool'
+      ? { tools:['read_file','write_file','run_tests'] }
+      : scenario.mode === 'noWrite'
+        ? { tools:['read_file','create_artifact'],write_scope:[] }
+        : scenario.mode === 'logical'
+          ? { expected_artifacts:['report'] }
+          : scenario.expected
+            ? { expected_artifacts:scenario.expected }
+            : {};
+    const setup = createRunFixture({
+      name:`artifact-${scenario.name}`,
+      workstreams:current => [
+        workstream(current,'A',selectedWorkstream)
+      ],
+      adapters:[adapter],
+      verifier:deterministicVerifier()
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,`artifact-${scenario.name}`);
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:`launch-${scenario.name}`
+      });
+      const artifactCount = setup.repository.listRunArtifacts({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        runId:prepared.runId,limit:20
+      }).length;
+      const createdEvents = setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        type:'artifact.created',limit:20
+      }).length;
+      const securityAudits = setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        type:'security.permission_denied',limit:50
+      }).filter(event => event.payload?.action === 'run.artifact');
+      if (['outside','noTool','opaque','noWrite'].includes(scenario.mode)) {
+        assert.equal(registration?.error,'PERMISSION_DENIED',scenario.name);
+        assert.equal(artifactCount,0,scenario.name);
+        assert.equal(createdEvents,0,scenario.name);
+        assert.equal(securityAudits.length,1,scenario.name);
+      } else {
+        assert.ok(registration?.id,scenario.name);
+        assert.equal(artifactCount,1,scenario.name);
+        assert.equal(createdEvents,1,scenario.name);
+        assert.equal(securityAudits.length,0,scenario.name);
+      }
+      const verified = await setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedGeneration:claimed.generation,expectedAttempt:1,
+          verificationId:`verify-${scenario.name}`,
+          idempotencyKey:`verify-${scenario.name}`
+        }
+      );
+      if (['ok','logical','normalized'].includes(scenario.mode)) {
+        assert.equal(verified.outcome,'passed',scenario.name);
+      } else {
+        assert.equal(verified.outcome,'failed',scenario.name);
+        assert.equal(setup.repository.listRunEventsAfterCursor({
+          projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+          type:'run.verified',limit:20
+        }).length,0,scenario.name);
+      }
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    const { adapter } = createCountingAdapter({
+      requiredTools:[],
+      execute: async (ctx,{ session }) => {
+        const first = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','same file',`artifact_one_${ctx.runId}`
+        );
+        const second = { ...first,id:`artifact_two_${ctx.runId}` };
+        await ctx.createArtifact(first);
+        await ctx.createArtifact(second);
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    const setup = createRunFixture({
+      name:'artifact-ambiguous',adapters:[adapter],verifier:deterministicVerifier()
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'artifact-ambiguous');
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-artifact-ambiguous'
+      });
+      const before = snapshotVerificationState(setup,prepared.runId);
+      await assert.rejects(setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedGeneration:claimed.generation,expectedAttempt:1,
+          verificationId:'ambiguous-artifact',
+          idempotencyKey:'ambiguous-artifact'
+        }
+      ),{ code:'RUN_REQUIRED_ARTIFACT_AMBIGUOUS' });
+      assert.deepEqual(snapshotVerificationState(setup,prepared.runId),before);
+      assert.equal(before.artifacts.every(artifact =>
+        artifact.verificationStatus === 'pending'),true);
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  for (const mode of ['duplicate','renamed','failure-reason']) {
+    const verifier = deterministicVerifier({
+      mutate(result) {
+        if (mode === 'duplicate') {
+          result.acceptance.push({ ...result.acceptance[0],passed:false });
+        } else if (mode === 'renamed') {
+          result.acceptance[0].test = 'renamed-required-test';
+        } else {
+          result.failureReason = 'contradictory failure reason';
+        }
+        return result;
+      }
+    });
+    const { adapter } = createCountingAdapter({
+      execute: async (ctx,{ session }) => {
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','acceptance fixture',
+          `artifact_${ctx.runId}`
+        );
+        await ctx.createArtifact(artifact);
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    const setup = createRunFixture({
+      name:`acceptance-${mode}`,adapters:[adapter],verifier
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,`acceptance-${mode}`);
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:`launch-acceptance-${mode}`
+      });
+      const before = snapshotVerificationState(setup,prepared.runId);
+      await assert.rejects(setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedGeneration:claimed.generation,expectedAttempt:1,
+          verificationId:`verification-${mode}`,
+          idempotencyKey:`verification-${mode}`
+        }
+      ),{
+        code:mode === 'renamed'
+          ? 'RUN_ACCEPTANCE_EVIDENCE_INCOMPLETE'
+          : 'RUN_ACCEPTANCE_EVIDENCE_CONFLICT'
+      });
+      assert.deepEqual(snapshotVerificationState(setup,prepared.runId),before);
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    let repair = false;
+    const verifier = deterministicVerifier({
+      mutate(result) {
+        if (!repair) result.acceptance.push({ ...result.acceptance[0] });
+        else result.acceptance.reverse();
+        return result;
+      }
+    });
+    const { adapter } = createCountingAdapter({
+      execute: async (ctx,{ session }) => {
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','repair evidence',
+          `artifact_${ctx.runId}`
+        );
+        await ctx.createArtifact(artifact);
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    const setup = createRunFixture({
+      name:'acceptance-repair',
+      workstreams:current => [
+        workstream(current,'A',{ acceptance_tests:['test-A','test-A2'] })
+      ],
+      adapters:[adapter],
+      verifier
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'acceptance-repair');
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-acceptance-repair'
+      });
+      const command = {
+        missionId:setup.mission.id,runId:prepared.runId,
+        expectedGeneration:claimed.generation,expectedAttempt:1,
+        verificationId:'acceptance-repair',idempotencyKey:'acceptance-repair'
+      };
+      await assert.rejects(setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),command
+      ),{ code:'RUN_ACCEPTANCE_EVIDENCE_CONFLICT' });
+      assert.equal(setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      }).state,'blocked');
+      assert.equal(setup.database.prepare(`SELECT count(*) n FROM execution_commands
+        WHERE mission_id=? AND run_id=? AND operation='verify'`).get(
+        setup.mission.id,prepared.runId).n,0);
+      repair = true;
+      const verified = await setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),command
+      );
+      assert.equal(verified.outcome,'passed');
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        type:'run.verified',limit:20
+      }).length,1);
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    const outside = path.join(ROOT,'artifact-workspace-outside');
+    rmSync(outside,{ recursive:true,force:true });
+    mkdirSync(outside,{ recursive:true });
+    let registration = null;
+    const { adapter } = createCountingAdapter({
+      requiredTools:[],
+      execute: async (ctx,{ session }) => {
+        rmSync(ctx.workspacePath,{ recursive:true,force:true });
+        symlinkSync(
+          outside,ctx.workspacePath,process.platform === 'win32' ? 'junction' : 'dir'
+        );
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','outside replacement',
+          `artifact_${ctx.runId}`
+        );
+        try {
+          registration = await ctx.createArtifact(artifact);
+        } catch (error) {
+          registration = { error:error?.code || 'UNKNOWN' };
+        }
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    const setup = createRunFixture({
+      name:'artifact-workspace-replaced',adapters:[adapter]
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'artifact-workspace-replaced');
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-artifact-workspace-replaced'
+      });
+      assert.equal(registration?.error,'PATH_OUTSIDE_WORKSPACE');
+      assert.equal(setup.repository.listRunArtifacts({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        runId:prepared.runId,limit:20
+      }).length,0);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        type:'security.permission_denied',limit:20
+      }).some(event => event.payload?.action === 'run.artifact'
+        && event.payload?.reason === 'PATH_OUTSIDE_WORKSPACE:authenticated'),true);
+    } finally {
+      setup.cleanup();
+      rmSync(outside,{ recursive:true,force:true });
+    }
+  }
+
+  {
+    let registration = null;
+    const { adapter } = createCountingAdapter({
+      requiredTools:[],
+      execute: async (ctx,{ session }) => {
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/b/output.txt','audit failure still denies',
+          `artifact_${ctx.runId}`
+        );
+        artifact.name = 'src/a/output.txt';
+        try {
+          registration = await ctx.createArtifact(artifact);
+        } catch (error) {
+          registration = { error:error?.code || 'UNKNOWN' };
+        }
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    const setup = createRunFixture({
+      name:'artifact-audit-failure',adapters:[adapter]
+    });
+    try {
+      setup.database.exec(`CREATE TRIGGER inject_artifact_denial_audit
+        BEFORE INSERT ON run_events WHEN NEW.type='security.permission_denied'
+        BEGIN SELECT RAISE(ABORT,'injected_audit_failure'); END;`);
+      const prepared = await prepareRun(setup,setup.taskA,'artifact-audit-failure');
+      const claimed = claimRun(setup,prepared.runId);
+      const launched = await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-artifact-audit-failure'
+      });
+      assert.equal(registration?.error,'PERMISSION_DENIED');
+      assert.equal(launched.runState,'blocked');
+      assert.equal(setup.repository.listRunArtifacts({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        runId:prepared.runId,limit:20
+      }).length,0);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        type:'security.permission_denied',limit:20
+      }).length,0);
+    } finally {
+      setup.database.exec('DROP TRIGGER IF EXISTS inject_artifact_denial_audit');
+      setup.cleanup();
+    }
+  }
+  console.log('ok: V01-V06 artifact scope, required-path identity and unique acceptance evidence');
+}
+
+async function cancelScanBoundaryRaceCase() {
+  const directory = path.join(ROOT,'cancel-scan-race');
+  const file = path.join(directory,'race.db');
+  const setup = createRunFixture({
+    name:'cancel-scan-race',
+    directory,
+    databaseFile:file,
+    adapters:[]
+  });
+  try {
+    const prepared = await prepareRun(setup,setup.taskA,'cancel-scan-worktree');
+    const claimed = claimRun(setup,prepared.runId,'worker','claim-cancel-scan');
+    const expiresAt = setup.repository.getAgentRun({
+      projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+    }).leaseExpiresAt;
+    const identity = setup.identity;
+    setup.database.close();
+    const results = await runConcurrent([
+      {
+        kind:'cancel',file,projectId:setup.projectId,missionId:setup.mission.id,
+        actor:'worker',role:'worker',runId:prepared.runId,
+        expectedVersion:claimed.version,expectedGeneration:claimed.generation,
+        idempotencyKey:'race-expired-cancel',now:expiresAt,identity
+      },
+      {
+        kind:'scan',file,projectId:setup.projectId,missionId:setup.mission.id,
+        actor:'owner',role:'manager',idempotencyKey:'race-expiry-scan',
+        now:expiresAt,identity
+      }
+    ]);
+    const cancel = results[0];
+    const scan = results[1];
+    assert.equal(cancel.ok,false);
+    assert.ok(['RUN_LEASE_NOT_HELD','RUN_ALREADY_TERMINAL','DISPATCH_CONFLICT']
+      .includes(cancel.code),
+      JSON.stringify({ cancel,scan }));
+    assert.equal(scan.ok,true);
+    assert.equal(scan.result.mutations,1);
+    assert.equal(scan.result.startedProcesses,0);
+    const database = openLifecycleDatabase(file);
+    try {
+      const run = database.prepare(
+        'SELECT state,lease_owner FROM agent_runs WHERE id=?'
+      ).get(prepared.runId);
+      assert.equal(run.state,'dispatching');
+      assert.equal(run.lease_owner,null);
+      assert.equal(database.prepare(`SELECT status FROM run_dispatches WHERE run_id=?`)
+        .get(prepared.runId).status,'queued');
+      assert.equal(database.prepare(`SELECT count(*) n FROM human_decisions
+        WHERE mission_id=? AND type='run_recovery'`).get(setup.mission.id).n,0);
+      assert.equal(database.prepare(`SELECT count(*) n FROM run_events
+        WHERE mission_id=? AND run_id=? AND type='run.cancel.requested'`).get(
+        setup.mission.id,prepared.runId).n,0);
+      assert.equal(database.prepare(`SELECT count(*) n FROM agent_runs
+        WHERE mission_id=?`).get(setup.mission.id).n,1);
+    } finally {
+      database.close();
+    }
+  } finally {
+    try { setup.database.close(); } catch { /* already closed */ }
+    rmSync(directory,{ recursive:true,force:true });
+  }
+  console.log('ok: B exact-expiry cancel and recovery scan arbitrate without duplicate effects');
 }
 
 function lifecycleErrorTaxonomyCase() {
@@ -1252,6 +1978,7 @@ async function httpLifecycleAndLegacyIsolationCase() {
   };
   const setup = createRunFixture({
     name:'joint-http',directory,databaseFile:file,adapters:[],
+    workstreams:current => [workstream(current,'A'),workstream(current,'B')],
     runtimeMatrix:productionRuntimeMatrix,identity:productionIdentity
   });
   const prefix = setup.prefix;
@@ -1342,6 +2069,32 @@ async function httpLifecycleAndLegacyIsolationCase() {
     const recovery = await httpJson(`${base}/recovery/scan`,'POST',{},'owner');
     assert.equal(recovery.status,200);
     assert.equal(recovery.body.result.startedProcesses,0);
+    const pending = await httpJson(`${base}/runs`,'POST',{
+      taskId:setup.taskB.id,idempotencyKey:'http-pending-b'
+    },'owner');
+    assert.equal(pending.status,201);
+    const pendingRunId = pending.body.result.runId;
+    const pendingVersion = pending.body.result.version;
+    const deniedPending = await httpJson(
+      `${base}/runs/${pendingRunId}/commands/cancel`,'POST',{
+        expectedVersion:pendingVersion,idempotencyKey:'http-worker-pending-cancel'
+      },'worker'
+    );
+    assert.equal(deniedPending.status,403);
+    assert.equal(deniedPending.body.error.code,'PERMISSION_DENIED');
+    const pendingStatus = await httpJson(
+      `${base}/runs/${pendingRunId}/lifecycle-status`,'GET',undefined,'worker'
+    );
+    assert.equal(pendingStatus.status,200);
+    assert.equal(pendingStatus.body.result.runState,'pending');
+    assert.equal(pendingStatus.body.result.processStatus,'not_dispatched');
+    const managerPending = await httpJson(
+      `${base}/runs/${pendingRunId}/commands/cancel`,'POST',{
+        expectedVersion:pendingVersion,idempotencyKey:'http-manager-pending-cancel'
+      },'owner'
+    );
+    assert.equal(managerPending.status,200);
+    assert.equal(managerPending.body.result.status,'closed');
     assertionsPassed = true;
   } finally {
     await local.stop();
@@ -1356,6 +2109,22 @@ async function httpLifecycleAndLegacyIsolationCase() {
           missionId,run.id).n,0);
         assert.equal(database.prepare(`SELECT lease_owner FROM tasks
           WHERE id=?`).get(taskA.id).lease_owner,null);
+        const runB = database.prepare(`SELECT id,state,version FROM agent_runs
+          WHERE mission_id=? AND task_id=?`).get(missionId,setup.taskB.id);
+        assert.ok(runB?.id);
+        assert.equal(runB.state,'cancelled');
+        assert.equal(database.prepare(`SELECT count(*) n FROM run_events
+          WHERE mission_id=? AND run_id=? AND type='run.cancelled'`).get(
+          missionId,runB.id).n,1);
+        assert.equal(database.prepare(`SELECT count(*) n FROM execution_commands
+          WHERE mission_id=? AND run_id=? AND operation='cancel-flow'`).get(
+          missionId,runB.id).n,1);
+        const deniedAudit = database.prepare(`SELECT payload_json FROM run_events
+          WHERE mission_id=? AND source='security' AND type='security.permission_denied'`)
+          .all(missionId).map(row => JSON.parse(row.payload_json));
+        assert.equal(deniedAudit.some(event =>
+          event.action === 'run.command.cancel'
+            && event.reason === 'PERMISSION_DENIED:authenticated'),true);
       } finally {
         database.close();
       }
@@ -1363,6 +2132,116 @@ async function httpLifecycleAndLegacyIsolationCase() {
     rmSync(directory,{ recursive:true,force:true });
   }
   console.log('ok: J02/J03 HTTP lifecycle, role boundaries, empty registry and legacy Task isolation');
+}
+
+async function httpArtifactNarrowedPolicyCase() {
+  const directory = path.join(ROOT,'http-artifact-policy');
+  const file = path.join(directory,'minimap.db');
+  const { adapter } = createCountingAdapter({
+    execute: async (ctx,{ session }) =>
+      await new Promise(resolve => {
+        ctx.signal.addEventListener('abort',() => resolve(exitedResult(
+          ctx.runId,session,{ exitCode:null,processStatus:'cancelled' }
+        )),{ once:true });
+        if (ctx.signal.aborted) resolve(exitedResult(
+          ctx.runId,session,{ exitCode:null,processStatus:'cancelled' }
+        ));
+      })
+  });
+  const setup = createRunFixture({
+    name:'joint-http-artifact-policy',
+    directory,
+    databaseFile:file,
+    workstreams:current => [
+      workstream(current,'A',{
+        write_scope:['src/a/**'],
+        read_only_scope:['src/a/**']
+      })
+    ],
+    adapters:[adapter]
+  });
+  setup.database.exec('PRAGMA journal_mode=WAL');
+  setup.setNow('2099-01-02T00:00:00.000Z');
+  let local = null;
+  let launch = null;
+  let activeRunId = null;
+  let activeGeneration = null;
+  try {
+    const prepared = await prepareRun(setup,setup.taskA,'http-artifact-worktree');
+    const claimed = claimRun(setup,prepared.runId);
+    activeRunId = prepared.runId;
+    activeGeneration = claimed.generation;
+    launch = setup.launcher.launch(workerAction(setup,'launch'),{
+      runId:prepared.runId,expectedGeneration:claimed.generation,
+      idempotencyKey:'launch-http-artifact-policy'
+    });
+    await waitFor(() => setup.lifecycle.status(workerAction(setup,'status'),{
+      missionId:setup.mission.id,runId:prepared.runId
+    }),status => status.runState === 'running','running before HTTP artifacts');
+    const allowedFile = writeArtifactFixture(
+      prepared.worktree,'src/a/output.txt','http allowed artifact','never-written'
+    );
+    local = await startLocalServer(file,directory);
+    const base = `http://127.0.0.1:${local.port}/api/v1/projects/${setup.prefix}` +
+      `/missions/${setup.mission.id}/runs/${prepared.runId}/artifacts`;
+    const allowed = await httpJson(base,'POST',{
+      expected_generation:claimed.generation,
+      artifact:{
+        id:'http-allowed-artifact',artifact_type:'file',
+        name:'src/a/output.txt',storage_kind:'relative_path',
+        storage_ref:'src/a/output.txt',checksum:allowedFile.checksum,
+        size_bytes:allowedFile.sizeBytes,mime_type:'text/plain',metadata:{}
+      }
+    },'worker');
+    assert.equal(allowed.status,201);
+    const denied = await httpJson(base,'POST',{
+      expected_generation:claimed.generation,
+      artifact:{
+        id:'http-denied-artifact',artifact_type:'file',
+        name:'src/a/output.txt',storage_kind:'relative_path',
+        storage_ref:'src/b/output.txt',checksum:sha256('denied'),
+        size_bytes:6,mime_type:'text/plain',metadata:{}
+      }
+    },'worker');
+    assert.equal(denied.status,403);
+    assert.equal(denied.body.error.code,'PERMISSION_DENIED');
+    const artifacts = setup.repository.listRunArtifacts({
+      projectId:setup.projectId,missionId:setup.mission.id,
+      runId:prepared.runId,limit:20
+    });
+    assert.equal(artifacts.length,1);
+    assert.equal(artifacts[0].id,'http-allowed-artifact');
+    const audit = setup.repository.listRunEventsAfterCursor({
+      projectId:setup.projectId,missionId:setup.mission.id,
+      type:'security.permission_denied',limit:20
+    });
+    assert.equal(audit.some(event =>
+      event.payload?.action === 'run.artifact'
+        && event.payload?.reason === 'PERMISSION_DENIED:authenticated'),true);
+    const cancelled = await setup.lifecycle.cancelRun(
+      managerAction(setup,'cancel'),{
+        missionId:setup.mission.id,runId:prepared.runId,
+        expectedGeneration:claimed.generation,idempotencyKey:'cancel-http-artifact'
+      }
+    );
+    assert.equal(cancelled.status,'cancel_requested');
+    const result = await launch;
+    assert.equal(result.runState,'cancelled');
+  } finally {
+    if (local) await local.stop();
+    if (launch) {
+      try {
+        setup.launcher.signalCancellation(managerAction(setup,'cancel'),{
+          runId:activeRunId,expectedGeneration:activeGeneration
+        });
+      } catch { /* cleanup only for the fixture-owned active invocation */ }
+      try { await Promise.race([launch,new Promise(resolve => setTimeout(resolve,1000))]); }
+      catch { /* failure already under test; cleanup below */ }
+    }
+    try { setup.database.close(); } catch { /* already closed */ }
+    rmSync(directory,{ recursive:true,force:true });
+  }
+  console.log('ok: C HTTP Artifact path reuses narrowed execution policy and audits denial');
 }
 
 async function dispatchWorker() {
@@ -1379,7 +2258,9 @@ async function dispatchWorker() {
       missionId:workerData.missionId,
       role:workerData.role,
       actions:[workerData.kind === 'claim' ? 'claim-run'
-        : workerData.kind === 'retry' ? 'retry-run' : 'launch']
+        : workerData.kind === 'retry' ? 'retry-run'
+          : workerData.kind === 'cancel' ? 'cancel'
+            : workerData.kind === 'scan' ? 'recovery-scan' : 'launch']
     });
     const launcher = createMissionRunLauncher({
       repository,runtimeMatrix,
@@ -1415,6 +2296,9 @@ async function dispatchWorker() {
     const lifecycle = createMissionRunLifecycleService({
       repository,runtimeMatrix,launcher,verifier:null,clock
     });
+    const recovery = createMissionRunRecoveryService({
+      repository,runtimeMatrix,clock
+    });
     parentPort.postMessage({ type:'ready' });
     await new Promise(resolve => parentPort.once('message',resolve));
     let result;
@@ -1428,6 +2312,22 @@ async function dispatchWorker() {
         runId:workerData.runId,expectedGeneration:workerData.expectedGeneration,
         idempotencyKey:workerData.idempotencyKey
       });
+    } else if (workerData.kind === 'cancel') {
+      result = await lifecycle.cancelRun(trusted,{
+        missionId:workerData.missionId,runId:workerData.runId,
+        expectedVersion:workerData.expectedVersion,
+        expectedGeneration:workerData.expectedGeneration,
+        idempotencyKey:workerData.idempotencyKey
+      });
+    } else if (workerData.kind === 'scan') {
+      const scanned = await recovery.scanMission(trusted,{
+        missionId:workerData.missionId
+      });
+      result = {
+        scanned:scanned.scanned,
+        mutations:scanned.mutations.length,
+        startedProcesses:scanned.startedProcesses
+      };
     } else {
       result = lifecycle.retryRun(trusted,{
         missionId:workerData.missionId,runId:workerData.runId,
@@ -1449,6 +2349,9 @@ async function dispatchWorker() {
 
 async function main() {
   lifecycleErrorTaxonomyCase();
+  await trustedContextAndCancellationCase();
+  await cancelScanBoundaryRaceCase();
+  await artifactAuthorizationAndVerificationCase();
   await localProcessRestartCase();
   await enqueueFaultAndReplayCase();
   await staleAuthorityAndProfileCase();
@@ -1458,6 +2361,7 @@ async function main() {
   await attemptAndTaskArtifactIsolationCase();
   await waitingRestartAndExactExpiryCase();
   await httpLifecycleAndLegacyIsolationCase();
+  await httpArtifactNarrowedPolicyCase();
   console.log('Run lifecycle joint acceptance passed');
 }
 

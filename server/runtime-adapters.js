@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRuntimeError, classifyRuntimeError } from './runtime-errors.js';
+import { spawnWindowsJobProcess } from './windows-job-runner.js';
 
 const OUTPUT_LIMIT = 128 * 1024;
 const RECORD_LIMIT = 64 * 1024;
@@ -107,33 +108,8 @@ function waitForExit(child) {
   });
 }
 
-async function terminateProcessTree(child) {
+async function terminateLegacyProcessTree(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return true;
-  if (process.platform === 'win32') {
-    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
-    const taskkill = systemRoot && path.join(systemRoot, 'System32', 'taskkill.exe');
-    if (taskkill && existsSync(taskkill)) {
-      await new Promise((resolve) => {
-        const killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
-          shell: false,
-          windowsHide: true,
-          stdio: 'ignore',
-          env: { SystemRoot: systemRoot, WINDIR: systemRoot, TEMP: tmpdir(), TMP: tmpdir() },
-          timeout: 1500
-        });
-        killer.once('exit', resolve);
-        killer.once('error', resolve);
-      });
-      if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGKILL'); } catch { /* Exit state remains authoritative. */ }
-        await Promise.race([
-          waitForExit(child),
-          new Promise(resolve => setTimeout(resolve, 2000))
-        ]);
-      }
-      return child.exitCode !== null || child.signalCode !== null;
-    }
-  }
   try { child.kill('SIGKILL'); } catch { /* The exit event remains authoritative. */ }
   await Promise.race([
     waitForExit(child),
@@ -209,53 +185,81 @@ export function createCliAdapter({
       let child;
       let started = false;
       let sessionId = null;
-      let timedOut = false;
-      let cancelled = false;
-      let outputExceeded = false;
+      let stopCause = null;
       let credential = null;
+      let stopProcess = null;
+      let stopPromise = null;
+      let settlementClosed = false;
+      let boundary = null;
       const stdoutChunks = [];
       const stderrChunks = [];
       let stdoutBytes = 0;
       let stderrBytes = 0;
-      let stdoutLine = '';
-      const output = [];
       try {
         credential = requiresCredential ? ctx.credential : null;
         const env = childEnvFor(ctx, scratch, credential);
-        child = spawn(resolvedExecutable, fixedArgs, {
-          cwd: ctx.workspacePath,
-          env,
-          shell: false,
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          detached: process.platform !== 'win32'
-        });
-        const exited = waitForExit(child);
-        const spawned = await new Promise((resolve, reject) => {
-          child.once('spawn', () => resolve(true));
-          child.once('error', reject);
-        }).catch((error) => {
-          throw classifyRuntimeError(error, 'RUNTIME_CRASHED', [credential]);
-        });
-        started = spawned === true;
+        let exited;
+        let targetPid;
+        if (process.platform === 'win32') {
+          boundary = await spawnWindowsJobProcess({
+            executable:resolvedExecutable,
+            args:fixedArgs,
+            env,
+            cwd:ctx.workspacePath,
+            directory:scratch
+          });
+          child = boundary.child;
+          exited = boundary.exited;
+          targetPid = boundary.pid;
+          stopProcess = () => boundary.stop();
+          started = true;
+        } else {
+          child = spawn(resolvedExecutable, fixedArgs, {
+            cwd: ctx.workspacePath,
+            env,
+            shell: false,
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            detached: true
+          });
+          exited = waitForExit(child);
+          const spawned = await new Promise((resolve, reject) => {
+            child.once('spawn', () => resolve(true));
+            child.once('error', reject);
+          }).catch((error) => {
+            throw classifyRuntimeError(error, 'RUNTIME_CRASHED', [credential]);
+          });
+          started = spawned === true;
+          targetPid = child.pid ?? null;
+          stopProcess = async () => ({
+            confirmed:await terminateLegacyProcessTree(child),
+            result:null,
+            timedOut:false
+          });
+        }
+        const requestStop = () => {
+          if (!stopPromise) stopPromise = Promise.resolve(stopProcess());
+          return stopPromise;
+        };
         const abort = () => {
-          if (cancelled || child.exitCode !== null) return;
-          cancelled = true;
-          terminateProcessTree(child).catch(() => {});
+          if (settlementClosed || stopCause !== null) return;
+          stopCause = 'cancel';
+          requestStop().catch(() => {});
         };
         ctx.signal?.addEventListener('abort', abort, { once: true });
+        if (ctx.signal?.aborted) abort();
         const timeoutMs = Math.max(1, Number(ctx.timeoutSeconds) || 300) * 1000;
         const timeout = setTimeout(() => {
-          if (child.exitCode !== null) return;
-          timedOut = true;
-          terminateProcessTree(child).catch(() => {});
+          if (settlementClosed || stopCause !== null) return;
+          stopCause = 'timeout';
+          requestStop().catch(() => {});
         }, timeoutMs);
         child.stdout.on('data', (chunk) => {
           stdoutBytes += chunk.length;
           if (stdoutBytes > OUTPUT_LIMIT) {
-            if (!outputExceeded) {
-              outputExceeded = true;
-              terminateProcessTree(child).catch(() => {});
+            if (stopCause === null) {
+              stopCause = 'output';
+              requestStop().catch(() => {});
             }
             return;
           }
@@ -264,9 +268,9 @@ export function createCliAdapter({
         child.stderr.on('data', (chunk) => {
           stderrBytes += chunk.length;
           if (stderrBytes > STDERR_KEEP) {
-            if (!outputExceeded) {
-              outputExceeded = true;
-              terminateProcessTree(child).catch(() => {});
+            if (stopCause === null) {
+              stopCause = 'output';
+              requestStop().catch(() => {});
             }
             return;
           }
@@ -284,17 +288,23 @@ export function createCliAdapter({
         else child.stdin.end();
 
         try {
-          await ctx.onStarted({ runtimeSessionId: null, processId: child.pid ?? null });
+          await ctx.onStarted({ runtimeSessionId: null, processId: targetPid });
         } catch (error) {
-          await terminateProcessTree(child);
+          const stopped = await requestStop().catch(() => ({
+            confirmed:false,result:null,timedOut:false
+          }));
           const wrapped = createRuntimeError('START_CONFIRMATION_FAILED', '启动确认写入失败', {
-            details: { causeCode: error?.code || 'START_CONFIRM_FAILED' }
+            details: {
+              causeCode: error?.code || 'START_CONFIRM_FAILED',
+              stopConfirmed: stopped.confirmed === true
+            }
           });
           wrapped.started = true;
           wrapped.processStatus = 'unknown';
           throw wrapped;
         }
         const exit = await exited;
+        settlementClosed = true;
         clearTimeout(timeout);
         ctx.signal?.removeEventListener('abort', abort);
         const stdout = Buffer.concat(stdoutChunks).toString('utf8');
@@ -303,32 +313,55 @@ export function createCliAdapter({
         const base = {
           runId: ctx.runId,
           runtimeSessionId: sessionId,
-          processId: child.pid ?? null,
+          processId: targetPid,
           events: parsed.events,
           usage: null,
           verification: { status: 'pending' }
         };
-        if (outputExceeded) {
-          return { ...base, processStatus: 'crashed', exitCode: exit.code,
-            exitSignal: exit.signal, error: {
-              code: 'RUNTIME_OUTPUT_LIMIT', message: '执行器输出超过上限，已停止',
-              details: { limitBytes: OUTPUT_LIMIT }
-            } };
+        if (stopCause !== null) {
+          const stopped = await requestStop();
+          const confirmed = stopped?.confirmed === true;
+          const visibleExitCode = confirmed
+            && (process.platform !== 'win32' || stopped?.naturalExit === true)
+            ? exit.code : null;
+          const visibleExitSignal = confirmed && process.platform !== 'win32'
+            ? exit.signal : null;
+          const naturalAfterCancel = stopCause === 'cancel'
+            && stopped?.naturalExit === true;
+          if (stopCause === 'output') {
+            return { ...base, processStatus: confirmed ? 'crashed' : 'unknown',
+              exitCode:visibleExitCode,exitSignal:visibleExitSignal,
+              error: {
+                code:'RUNTIME_OUTPUT_LIMIT',
+                message:confirmed ? '执行器输出超过上限，已确认停止'
+                  : '执行器输出超过上限，但尚未确认整个进程边界停止',
+                details:{ limitBytes:OUTPUT_LIMIT,stopConfirmed:confirmed }
+              } };
+          }
+          if (stopCause === 'timeout') {
+            return { ...base, processStatus: confirmed ? 'timed_out' : 'unknown',
+              exitCode:visibleExitCode,exitSignal:visibleExitSignal,
+              error: {
+                code:'RUN_TIMEOUT',
+                message:confirmed ? '执行器超时，已确认停止'
+                  : '执行器超时，但尚未确认整个进程边界停止',
+                details:{ timeoutSeconds:ctx.timeoutSeconds,stopConfirmed:confirmed }
+              } };
+          }
+          if (!naturalAfterCancel) {
+            return { ...base, processStatus: confirmed ? 'cancelled' : 'unknown',
+              exitCode:visibleExitCode,exitSignal:visibleExitSignal,
+              error: confirmed ? null : {
+                code:'CANCEL_NOT_CONFIRMED',message:'取消请求尚未得到停止确认',
+                details:{ stopConfirmed:false }
+              } };
+          }
+          stopCause = null;
         }
-        if (timedOut) {
-          return { ...base, processStatus: 'timed_out', exitCode: exit.code,
-            exitSignal: exit.signal, error: {
-              code: 'RUN_TIMEOUT', message: '执行器超时，已请求停止',
-              details: { timeoutSeconds: ctx.timeoutSeconds }
-            } };
-        }
-        if (cancelled || ctx.signal?.aborted) {
-          const stopped = child.exitCode !== null || child.signalCode !== null;
-          return { ...base, processStatus: stopped ? 'cancelled' : 'unknown',
-            exitCode: exit.code, exitSignal: exit.signal,
-            error: stopped ? null : {
-              code: 'CANCEL_NOT_CONFIRMED', message: '取消请求尚未得到停止确认'
-            } };
+        if (process.platform === 'win32' && boundary?.result() !== 'exited-confirmed') {
+          return { ...base, processStatus:'unknown',exitCode:null,exitSignal:null,
+            error:{ code:'EXECUTION_UNCERTAIN',
+              message:'主进程已退出，但受管进程边界未能确认全部后代已停止' } };
         }
         if (exit.error) {
           const code = classifyRuntimeError(exit.error, 'RUNTIME_CRASHED', [credential]);
@@ -345,7 +378,11 @@ export function createCliAdapter({
         }
         return { ...base, processStatus: 'exited', exitCode: 0, exitSignal: null, error: null };
       } catch (error) {
-        if (child && (child.exitCode === null && child.signalCode === null)) await terminateProcessTree(child);
+        if (stopProcess) {
+          await Promise.resolve(stopProcess()).catch(() => ({
+            confirmed:false,result:null,timedOut:false
+          }));
+        }
         if (!started && !error.started) {
           error.started = false;
           error.processStatus = error.processStatus || 'failed_to_start';
@@ -397,18 +434,70 @@ export function createApiAdapter({
     async execute(ctx) {
       if (ctx.signal?.aborted) throw createRuntimeError('RUN_CANCELLED', '调用前已收到取消请求');
       const controller = new AbortController();
-      const relay = () => controller.abort(ctx.signal.reason || 'parent_cancelled');
+      let cause = null;
+      const relay = () => {
+        if (cause !== null) return;
+        cause = 'cancel';
+        controller.abort(ctx.signal.reason || 'parent_cancelled');
+      };
       ctx.signal?.addEventListener('abort', relay, { once: true });
-      let timedOut = false;
       const timeout = setTimeout(() => {
-        timedOut = true;
+        if (cause !== null) return;
+        cause = 'timeout';
         controller.abort('timeout');
       }, Math.max(1, Number(ctx.timeoutSeconds) || 300) * 1000);
       const credential = requiresCredential ? ctx.credential : null;
+      const makeResult = (decoded = {}, overrides = {}) => {
+        const status = decoded.processStatus || (decoded.error ? 'failed' : 'exited');
+        return {
+          runId: ctx.runId,
+          runtimeSessionId: decoded.runtimeSessionId ?? null,
+          processId: null,
+          processStatus: status === 'failed' ? 'crashed' : status,
+          exitCode: null,
+          exitSignal: null,
+          events: decoded.events ?? [],
+          usage: decoded.usage ?? null,
+          verification: decoded.verification ?? { status: 'pending' },
+          error: decoded.error ?? null,
+          ...overrides
+        };
+      };
+      const unconfirmed = (code,details = {}) => {
+        const mapped = createRuntimeError(
+          code,
+          code === 'RUN_TIMEOUT'
+            ? 'API 调用超时且未确认停止'
+            : 'API 调用尚未确认停止',
+          { details:{ abortSent:true,stopConfirmed:false,...details } }
+        );
+        mapped.started = true;
+        mapped.processStatus = 'unknown';
+        return mapped;
+      };
       try {
-        let started = false;
-        await ctx.onStarted({ runtimeSessionId: null, processId: null });
-        started = true;
+        try {
+          await ctx.onStarted({ runtimeSessionId: null, processId: null });
+        } catch (error) {
+          const wrapped = createRuntimeError('START_CONFIRMATION_FAILED', '启动确认写入失败', {
+            details: { causeCode: error?.code || 'START_CONFIRM_FAILED' }
+          });
+          wrapped.started = true;
+          wrapped.processStatus = 'unknown';
+          throw wrapped;
+        }
+        if (cause === 'cancel') {
+          return makeResult({}, { processStatus:'cancelled', error:null });
+        }
+        if (cause === 'timeout') {
+          return makeResult({}, {
+            processStatus:'timed_out',
+            error:{ code:'RUN_TIMEOUT',
+              message:'API 调用在发出前已超时',
+              details:{ timeoutSeconds:ctx.timeoutSeconds,abortSent:true,
+                transportSettled:false,stopConfirmed:true,requestStarted:false } }
+          });
+        }
         const invocation = Promise.resolve().then(() => request({
           runId: ctx.runId,
           model: ctx.model,
@@ -419,52 +508,91 @@ export function createApiAdapter({
           permission: structuredClone(ctx.permissionScope),
           subagents: ctx.subagents || null
         }));
-        const ABORT_UNCONFIRMED = Symbol('abort-unconfirmed');
+        const observed = invocation.then(
+          value => ({ kind:'value',value }),
+          error => ({ kind:'error',error })
+        );
         let abortTimer = null;
         const abortNotice = new Promise((resolve) => {
-          controller.signal.addEventListener('abort', () => {
-            abortTimer = setTimeout(() => resolve(ABORT_UNCONFIRMED), 250);
-          }, { once: true });
+          const schedule = () => {
+            abortTimer = setTimeout(() => resolve({ kind:'unconfirmed' }),250);
+          };
+          if (controller.signal.aborted) schedule();
+          else controller.signal.addEventListener('abort',schedule,{ once:true });
         });
-        const raw = await Promise.race([invocation, abortNotice]);
+        const outcome = await Promise.race([observed,abortNotice]);
         if (abortTimer) clearTimeout(abortTimer);
-        if (raw === ABORT_UNCONFIRMED) {
-          throw createRuntimeError(ctx.signal?.aborted ? 'CANCEL_NOT_CONFIRMED' : 'RUN_TIMEOUT',
-            ctx.signal?.aborted ? 'API 调用尚未确认停止' : 'API 调用超时且未确认停止');
+        if (outcome.kind === 'unconfirmed') {
+          throw unconfirmed(cause === 'cancel' ? 'CANCEL_NOT_CONFIRMED' : 'RUN_TIMEOUT',{
+            transportSettled:false
+          });
         }
-        const decoded = decode(raw);
+        if (outcome.kind === 'error') {
+          if (cause === 'cancel') throw unconfirmed('CANCEL_NOT_CONFIRMED',{
+            transportSettled:true,transportError:true
+          });
+          if (cause === 'timeout') throw unconfirmed('RUN_TIMEOUT',{
+            transportSettled:true,transportError:true
+          });
+          const mapped = classifyRuntimeError(outcome.error, 'RUNTIME_CRASHED', [credential]);
+          mapped.started = true;
+          mapped.processStatus = 'crashed';
+          throw mapped;
+        }
+        let decoded;
+        try {
+          decoded = decode(outcome.value);
+        } catch (error) {
+          if (cause === 'cancel') throw unconfirmed('CANCEL_NOT_CONFIRMED',{
+            transportSettled:true,decoded:false
+          });
+          if (cause === 'timeout') throw unconfirmed('RUN_TIMEOUT',{
+            transportSettled:true,decoded:false
+          });
+          throw error;
+        }
         if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
           throw adapterContractError('API 解码器必须返回规范对象');
         }
-        const result = {
-          runId: ctx.runId,
-          runtimeSessionId: decoded.runtimeSessionId ?? null,
-          processId: null,
-          processStatus: decoded.processStatus || (decoded.error ? 'failed' : 'exited'),
-          exitCode: null,
-          exitSignal: null,
-          events: decoded.events ?? [],
-          usage: decoded.usage ?? null,
-          verification: decoded.verification ?? { status: 'pending' },
-          error: decoded.error ?? null
-        };
-        if (ctx.signal?.aborted && result.processStatus !== 'cancelled') {
-          result.processStatus = 'unknown';
-          result.error = { code: 'CANCEL_NOT_CONFIRMED', message: 'API 调用尚未确认取消' };
+        if (cause === 'cancel') {
+          if (decoded.processStatus === 'cancelled') {
+            return makeResult(decoded,{ processStatus:'cancelled',error:decoded.error ?? null });
+          }
+          throw unconfirmed('CANCEL_NOT_CONFIRMED',{
+            transportSettled:true,
+            transportStatus:decoded.processStatus ?? null
+          });
         }
-        return result;
+        if (cause === 'timeout') {
+          if (['timed_out','failed','crashed'].includes(decoded.processStatus)) {
+            return makeResult(decoded,{
+              error:{ code:'RUN_TIMEOUT',
+                message:'API 调用超时，传输层返回明确失败结束状态',
+                details:{ timeoutSeconds:ctx.timeoutSeconds,
+                  abortSent:true,transportSettled:true,stopConfirmed:true,
+                  transportStatus:decoded.processStatus } }
+            });
+          }
+          return makeResult(decoded,{
+            processStatus:'unknown',
+            error:{ code:'RUN_TIMEOUT',
+              message:'API 调用超时后未提供可信停止证据',
+              details:{ timeoutSeconds:ctx.timeoutSeconds,
+                abortSent:true,transportSettled:true,stopConfirmed:false,
+                transportStatus:decoded.processStatus ?? null } }
+          });
+        }
+        return makeResult(decoded);
       } catch (error) {
-        if (ctx.signal?.aborted) {
-          const mapped = createRuntimeError('CANCEL_NOT_CONFIRMED', 'API 调用尚未确认停止');
-          mapped.started = true;
-          mapped.processStatus = 'unknown';
-          throw mapped;
+        if (error?.code && ['RUN_TIMEOUT','CANCEL_NOT_CONFIRMED',
+          'START_CONFIRMATION_FAILED','RUN_CANCELLED'].includes(error.code)) {
+          throw error;
         }
-        if (timedOut) {
-          const mapped = createRuntimeError('RUN_TIMEOUT', 'API 调用超时');
-          mapped.started = true;
-          mapped.processStatus = 'timed_out';
-          throw mapped;
+        if (cause === 'cancel') {
+          throw unconfirmed('CANCEL_NOT_CONFIRMED');
+        }
+        if (cause === 'timeout') {
+          throw unconfirmed('RUN_TIMEOUT');
         }
         const mapped = classifyRuntimeError(error, 'RUNTIME_CRASHED', [credential]);
         mapped.started = true;

@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson, isJsonObject } from './mission-domain.js';
-import { PLAN_VALIDATOR_VERSION } from './mission-plan-validator.js';
-import { validateRelativeAgentPath } from './security-policy.js';
 import {
-  assessFailurePolicy, digestJson, verifyBoundExecutionPolicy
+  canonicalJson, isJsonObject, normalizeStrictPermissionScope
+} from './mission-domain.js';
+import { PLAN_VALIDATOR_VERSION } from './mission-plan-validator.js';
+import {
+  authorizeFileAccess, authorizeTool, validateRelativeAgentPath
+} from './security-policy.js';
+import {
+  acceptanceEvidenceProblem, assessFailurePolicy, digestJson, resolveRequiredArtifact,
+  verifyBoundExecutionPolicy
 } from './run-lifecycle-policy.js';
 
 // Trust boundary: actor is the authenticated principal supplied by the service.
@@ -56,6 +61,16 @@ export function createDispatchRepository({
     }
     conflict(sawEvidence ? 'RUN_EXECUTION_POLICY_INVALID' : 'RUN_EXECUTION_POLICY_MISSING',
       sawEvidence ? 'execution Run 的有效策略绑定已失效' : 'execution Run 缺少服务端有效策略绑定');
+  }
+
+  function artifactPermissionScope(run) {
+    if (run.run_type !== 'execution'
+        || executionPolicyRows([run.project_id,run.mission_id],run.id).length === 0) {
+      // Legacy v10/dispatch fixtures predate the immutable policy event.
+      return null;
+    }
+    const bound = loadBoundExecutionPolicy(run);
+    return normalizeStrictPermissionScope(bound.policy.permissionScope);
   }
 
   function latestUsageByRun(ids, logicalRunKey = null) {
@@ -518,6 +533,10 @@ export function createDispatchRepository({
           || run.version !== version || run.lease_generation !== generation) {
         conflict('DISPATCH_CONFLICT', '只能取消版本与代际一致的 claimed Run');
       }
+      if (run.lease_owner !== input.actor || !run.lease_expires_at
+          || run.lease_expires_at <= now) {
+        conflict('RUN_LEASE_NOT_HELD','claimed Run 只能由有效租约持有人取消');
+      }
       if (run.version >= Number.MAX_SAFE_INTEGER) conflict('RUN_VERSION_EXHAUSTED','Run 版本已达上限');
       const updated = db.prepare(`UPDATE agent_runs
         SET state='cancelled',version=version+1,updated_at=?,ended_at=?,
@@ -525,9 +544,10 @@ export function createDispatchRepository({
           failure_code='RUN_CANCELLED',failure_summary='取消尚未发出启动许可的 Attempt'
         WHERE project_id=? AND mission_id=? AND id=? AND version=?
           AND state='dispatching' AND lease_generation=? AND lease_owner IS NOT NULL
-          AND lease_expires_at IS NOT NULL
+          AND lease_owner=? AND lease_expires_at IS NOT NULL AND lease_expires_at>?
         RETURNING version`).get(
-        now,now,run.project_id,run.mission_id,run.id,version,generation);
+        now,now,run.project_id,run.mission_id,run.id,version,generation,
+        input.actor,now);
       if (!updated) conflict('RUN_VERSION_CONFLICT','Run 状态或版本已变化');
       const movedToQueue = db.prepare(`UPDATE run_dispatches
         SET status='queued',updated_at=? WHERE run_id=? AND status='claimed'`).run(now,run.id);
@@ -545,19 +565,23 @@ export function createDispatchRepository({
     });
 
   const cancelRunLifecycle = command('cancel-flow',
-    'runId expectedGeneration expectedVersion leaseOwnerOnly', (input,row) => {
+    'runId expectedGeneration expectedVersion leaseOwnerOnly pendingManagerOnly', (input,row) => {
       const {run,dispatch,now} = row;
       const expectedVersion = input.expectedVersion == null
         ? null : integer(input.expectedVersion,'expectedVersion');
       const expectedGeneration = input.expectedGeneration == null
         ? null : integer(input.expectedGeneration,'expectedGeneration',0);
       const leaseOwnerOnly = input.leaseOwnerOnly === true;
+      const pendingManagerOnly = input.pendingManagerOnly === true;
       if (leaseOwnerOnly && dispatch
           && ['claimed','starting','running'].includes(dispatch.status)
           && run.lease_owner !== input.actor) {
         fail(403,'PERMISSION_DENIED','只有当前 Run 租约持有人可以取消该活动尝试');
       }
       if (!dispatch) {
+        if (run.state === 'pending' && pendingManagerOnly) {
+          fail(403,'PERMISSION_DENIED','无派发 pending Run 只能由 manager/admin 取消');
+        }
         if (['completed','failed','cancelled','rejected'].includes(run.state)) {
           conflict('RUN_ALREADY_TERMINAL','Run 已结束，不能再次取消');
         }
@@ -583,6 +607,9 @@ export function createDispatchRepository({
         if (expectedVersion === null || expectedGeneration === null
             || run.version !== expectedVersion || run.lease_generation !== expectedGeneration) {
           conflict('DISPATCH_CONFLICT','claimed Run 取消需要匹配的版本与租约代际');
+        }
+        if (leaseOwnerOnly && (!run.lease_expires_at || run.lease_expires_at <= now)) {
+          conflict('RUN_LEASE_NOT_HELD','claimed Run 租约已过期，必须走恢复路径');
         }
         if (run.version >= Number.MAX_SAFE_INTEGER) {
           conflict('RUN_VERSION_EXHAUSTED','Run 版本已达上限');
@@ -1100,6 +1127,31 @@ export function createDispatchRepository({
       if (!workstream) {
         conflict('RUN_VERIFICATION_PLAN_REQUIRED','来源 Workstream 不存在');
       }
+      if (input.evidence.schemaVersion !== 1
+          || input.evidence.verifierId !== verifierId
+          || input.evidence.runId !== run.id
+          || input.evidence.attempt !== run.attempt
+          || input.evidence.generation !== run.lease_generation
+          || input.evidence.exitEventId !== exitEvent.id
+          || input.evidence.exitCode !== exitPayload.exitCode
+          || input.evidence.outcome !== input.outcome
+          || canonicalJson(input.evidence.artifactChecks ?? null)
+            !== canonicalJson(input.artifactChecks)
+          || canonicalJson(input.evidence.workspace ?? null)
+            !== canonicalJson(input.workspaceSummary)) {
+        conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+          '独立验证证据与当前 Run、退出事实或提交结果不一致');
+      }
+      const acceptanceProblem = acceptanceEvidenceProblem(
+        input.evidence.acceptance,{
+          requiredTests:workstream.acceptance_tests || [],
+          outcome:input.outcome,
+          failureReason:input.evidence.failureReason ?? null
+        }
+      );
+      if (acceptanceProblem) {
+        conflict(acceptanceProblem.code,acceptanceProblem.message);
+      }
       const artifacts = db.prepare(`SELECT * FROM artifacts
         WHERE project_id=? AND mission_id=? AND run_id=? ORDER BY id`).all(
         run.project_id,run.mission_id,run.id);
@@ -1132,14 +1184,26 @@ export function createDispatchRepository({
       }
       const requiredArtifacts = workstream.expected_artifacts || [];
       const requiredIds = [];
+      const requiredIdSet = new Set();
       for (const required of requiredArtifacts) {
-        const artifact = artifacts.find(item =>
-          item.name === required || item.storage_ref === required) || null;
+        const resolution = resolveRequiredArtifact(artifacts,required);
+        if (resolution.matches.length > 1) {
+          conflict('RUN_REQUIRED_ARTIFACT_AMBIGUOUS',
+            `必需产物 ${required} 在当前 Attempt 中存在多个候选`);
+        }
+        if (resolution.invalid && input.outcome === 'passed') {
+          conflict('RUN_REQUIRED_ARTIFACT_INVALID',
+            `必需产物 ${required} 不是可证明的受管相对路径`);
+        }
+        const artifact = resolution.matches[0] || null;
         if (!artifact && input.outcome === 'passed') {
           conflict('RUN_REQUIRED_ARTIFACT_MISSING','完成验证缺少 Workstream 必需产物');
         }
         if (artifact) {
-          requiredIds.push(artifact.id);
+          if (!requiredIdSet.has(artifact.id)) {
+            requiredIdSet.add(artifact.id);
+            requiredIds.push(artifact.id);
+          }
           const check = checks.find(item => item.artifactId === artifact.id);
           if (input.outcome === 'passed'
               && (!check || check.passed !== true
@@ -1281,7 +1345,24 @@ export function createDispatchRepository({
       }
       // Callers must supply stable IDs even when the first response is lost.
       text(data.id, field + '.id');
-      return apply({...data,projectId:input.projectId,missionId:input.missionId,runId:input.runId,
+      let workerData = data;
+      if (field === 'artifact') {
+        const scope = artifactPermissionScope(row.run);
+        if (scope) {
+          if (row.run.workspace_mode === 'read_only') {
+            fail(403,'PERMISSION_DENIED','只读 Run 不能登记可写产物');
+          }
+          authorizeTool(scope,'create_artifact','create_artifact');
+          const storageKind = data.storageKind ?? 'relative_path';
+          if (storageKind !== 'relative_path') {
+            fail(403,'PERMISSION_DENIED',
+              'opaque_ref 不能证明产物路径在当前写范围内');
+          }
+          const storageRef = authorizeFileAccess(scope,'write',data.storageRef);
+          workerData = { ...data,storageKind:'relative_path',storageRef };
+        }
+      }
+      return apply({...workerData,projectId:input.projectId,missionId:input.missionId,runId:input.runId,
         ...(field === 'event' ? {source:'worker'} : {createdBy:input.actor})}, true);
     });
   }
@@ -1330,11 +1411,16 @@ export function createDispatchRepository({
       });
     }
     const decisionId = generatedId('decision');
+    const recoveryEvidence = {
+      ...evidence,
+      failureCode,
+      stopConfirmed:false
+    };
     const decision = db.prepare(`INSERT INTO human_decisions
       (id,project_id,mission_id,run_id,task_id,plan_id,type,title,question,context_json,requested_by,requested_at)
       VALUES (?,?,?,?,?,?,'run_recovery','执行状态待核实','确认旧进程和会话均已停止，且工作区已保留？',?,'system:recovery',?)`)
       .run(decisionId,input.projectId,input.missionId,row.run.id,row.run.task_id,row.run.plan_id,
-        canonicalJson(evidence),row.now);
+        canonicalJson(recoveryEvidence),row.now);
     if (decision.changes !== 1) conflict('RECOVERY_FAILED','未创建恢复决策');
     const receipt = change(row,{...clearLease,state:'blocked',failure_code:failureCode,
       failure_summary:failureSummary},'uncertain',decisionId);
