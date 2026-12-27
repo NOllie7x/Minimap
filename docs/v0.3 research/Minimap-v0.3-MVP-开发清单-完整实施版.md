@@ -234,6 +234,8 @@ schema，复用已有实体和字段；不要仅为满足命名而重复建立�
 
 ## 3. 阶段 2：Runtime 能力模型、Provider Adapter 与安全边界
 
+> [阶段 2 收尾复核（2026-12-27）](../stage-2-closure.md)确认本地工程范围通过，合计 50/54 项已勾选。其余 4 项保留原状态，覆盖 UI 展示、两项真实 Subagent 行为研究和部署级脱敏。后续可开展离线规划与审批，真实执行仍关闭。
+
 ### 3.1 Runtime Capability Matrix
 
 > **子阶段 2.1 验收记录（2026-12-26）：** 见[Runtime 能力矩阵验收报告](../runtime-capability-matrix-report.md)与 [ADR-0003](../adr/0003-runtime-capability-evidence.md)。后端已实现 16 项能力声明、三态证据门槛、Profile/Run 不可变绑定、Codex 离线探测和 Runtime Matrix 命令。本节 17 项已验收；最后一项前端未知/聚合展示保留至阶段 10，不提前勾选。

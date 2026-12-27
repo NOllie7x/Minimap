@@ -14,7 +14,7 @@ import {
 import {
   classifyRuntimeError, createRuntimeError, serializeRuntimeError
 } from './runtime-errors.js';
-import { resolveContainedPath } from './security-policy.js';
+import { assertWorkspacePermissions, resolveContainedPath } from './security-policy.js';
 import {
   createSubagentBudgetController, evaluateSubagentPolicy
 } from './subagent-policy.js';
@@ -246,6 +246,7 @@ export function createMissionRunLauncher({
           version: row.version }
       });
     }
+    assertWorkspacePermissions(run.workspaceMode, permissionScope);
     const missingTools = (adapter.requiredTools || []).filter(tool => !permissionScope.tools.includes(tool));
     if (missingTools.length) {
       throw createRuntimeError('PERMISSION_DENIED', 'Profile 未授权 Adapter 所需工具', {

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCredentialStore, credentialScopeDigest } from '../server/credential-store.js';
 import { normalizeStrictPermissionScope } from '../server/mission-domain.js';
+import { authorizeMissionRunRequest } from '../server/mission-run-access.js';
 import {
   createMissionRunLauncher, createTrustedMissionRunContext
 } from '../server/mission-run-launcher.js';
@@ -240,6 +241,7 @@ async function preGrantHostileCases() {
     const matrix = createFixtureRuntimeMatrix({ identity, statuses: base });
     const prepared = createPreparedRun({
       root: newRoot(name), runtimeMatrix: matrix, identity,
+      runType: options.runType,
       executorType: options.executorType || 'cli',
       permissionScope: options.permissionScope || basePermission(),
       missionBudget: options.missionBudget
@@ -249,6 +251,52 @@ async function preGrantHostileCases() {
     const adapter = options.adapter || counted(cliAdapter(identity));
     return { identity, matrix, prepared, adapter };
   };
+  {
+    const { prepared, adapter, matrix } = await scenario('read-only-conflict', { runType: 'planner' });
+    const launcher = createMissionRunLauncher({
+      repository: prepared.repository, runtimeMatrix: matrix, adapters: [adapter]
+    });
+    try {
+      assert.equal(prepared.run.workspaceMode, 'read_only');
+      await expectCode(() => launcher.launch(trusted(), request(prepared.run.id)),
+        'PERMISSION_DENIED', 403);
+      assert.equal(adapter.calls, 0);
+      assert.equal(prepared.repository.getRunDispatch({
+        projectId: 'p', missionId: 'm', runId: prepared.run.id
+      }).status, 'claimed');
+      const access = {
+        run: { ...prepared.run, state: 'running' }, dispatch: { ...prepared.dispatch, status: 'running' },
+        mission: { ...prepared.mission, state: 'planning' }, actor: prepared.actor,
+        expectedGeneration: 1, action: 'run.context', now: prepared.clock()
+      };
+      await expectCode(() => authorizeMissionRunRequest(access), 'PERMISSION_DENIED', 403);
+      const snapshot = access.run.profileSnapshot;
+      for (const override of [{ tools: ['mcp_tool'] }, { tools: ['mcp_tool', 'write_file'], write: [] },
+        { tools: ['mcp_tool', 'edit_file'], write: [] }]) {
+        access.run.profileSnapshot = { ...snapshot, permission_scope: basePermission(override) };
+        await expectCode(() => authorizeMissionRunRequest(access), 'PERMISSION_DENIED', 403);
+      }
+      access.run.profileSnapshot = { ...snapshot, permission_scope: basePermission({
+        tools: ['read_file', 'mcp_tool'], write: []
+      }) };
+      const allowed = await authorizeMissionRunRequest(access);
+      assert.deepEqual(allowed.permissionScope.write, []);
+    } finally { closePreparedRun(prepared); }
+  }
+  {
+    const { prepared, adapter, matrix } = await scenario('read-only-compatible', {
+      runType: 'planner', permissionScope: basePermission({ tools: ['read_file', 'run_tests'], write: [] })
+    });
+    const launcher = createMissionRunLauncher({
+      repository: prepared.repository, runtimeMatrix: matrix, adapters: [adapter]
+    });
+    try {
+      const result = await launcher.launch(trusted(), request(prepared.run.id));
+      assert.equal(result.started, true);
+      assert.equal(adapter.calls, 1);
+    } finally { closePreparedRun(prepared); }
+    console.log('ok: read-only Planner rejects write scopes and tools while compatible profiles still launch');
+  }
   {
     const { prepared, adapter, matrix } = await scenario('missing-permission', {
       permissionScope: basePermission({ tools: ['read_file'] })
@@ -633,6 +681,29 @@ async function productionEntryFailsClosedCase() {
       await new Promise(resolve => setTimeout(resolve, 40));
     }
     assert.match(log, /Minimap running at/);
+    const projectUrl = `http://127.0.0.1:${port}/api/v1/projects`;
+    const runPath = `missions/m/runs/${encodeURIComponent(prepared.run.id)}`;
+    const invalidRequests = [
+      ['MISSING', 'context?expected_generation=1', 'GET', 404, 'NOT_FOUND'],
+      ['MISSING', 'adapter/status', 'GET', 404, 'NOT_FOUND'],
+      ['FIX', 'adapter/launch', 'POST', 400, 'INVALID_ADAPTER_REQUEST'],
+      ['FIX', 'events', 'POST', 400, 'INVALID_REQUEST'],
+      ['FIX', 'artifacts', 'POST', 400, 'INVALID_REQUEST'],
+      ...['', '?expected_generation=', '?expected_generation=1e0',
+        '?expected_generation=1&expected_generation=2'].map(query =>
+        ['FIX', `context${query}`, 'GET', 400, 'PERMISSION_DENIED'])
+    ];
+    for (const [project, action, method, status, code] of invalidRequests) {
+      const result = await fetch(`${projectUrl}/${project}/${runPath}/${action}`, {
+        method,
+        headers: { 'content-type': 'application/json', 'x-minimap-actor': 'fixture-worker' },
+        ...(method === 'POST' ? { body: 'null' } : {}),
+        signal: AbortSignal.timeout(5000)
+      });
+      assert.equal(result.status, status, action);
+      assert.equal((await result.json()).error.code, code, action);
+    }
+    console.log('ok: missing projects, null bodies and ambiguous lease generations fail before dispatch');
     const response = await fetch(
       `http://127.0.0.1:${port}/api/v1/projects/FIX/missions/m/runs/${encodeURIComponent(prepared.run.id)}/adapter/launch`,
       {

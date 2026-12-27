@@ -15,11 +15,11 @@
 | 平台 | Windows；当前用户范围 DPAPI 可用 |
 | 开始时工作区 | 无已暂存或已修改的跟踪文件；仅有受保护未跟踪讨论记录 |
 | 受保护讨论记录 | `docs/Minimap-产品定位与Agent平台讨论记录-2026-12-26.md` 未读取、修改、暂存或提交 |
-| 基线 `npm.cmd test` | 24/24 套件通过，退出码 0 |
+| 基线 `npm.cmd test` | 原自审记录退出码 0，核对 `7d1059a` 测试入口共 23 组 |
 | 基线 `npm.cmd run verify:persistence` | v11→v11；20 张表摘要一致；完整性 ok；外键违规 0 |
 | 测试隔离 | 临时目录、临时 SQLite、随机回环端口；未读取个人密钥文件或真实环境 Key |
 
-开始时完整清单 §3.1 的旧报告记为 23 组测试，而实际 `tools/test-all.mjs` 已注册 Runtime capability matrix 为第 24 组。本轮保留原 24 组，新增 4 组，最终为 28 组。
+收尾复核更正了自审的套件计数。`7d1059a` 的 `tools/test-all.mjs` 中 Runtime capability matrix 是第 23 组。本轮保留原 23 组，新增 4 组，共 27 组。后续修复及独立复测见[阶段 2 收尾报告](stage-2-closure.md)。
 
 ## 二、实际调用顺序
 
@@ -92,7 +92,7 @@ Profile 输入
 | `server/index.js` | 生产 Adapter 入口、Mission Run 授权路由、统一错误详情 |
 | `mcp/tools.mjs` | 三个 Mission Run 工具与严格参数校验 |
 | `mcp-integration.mjs` | 既有回归扩展到 12 个工具，原普通 Task 路径保持不变 |
-| `tools/test-all.mjs` | 24 组原覆盖 + 4 组新覆盖 = 28 组 |
+| `tools/test-all.mjs` | 23 组原覆盖 + 4 组新覆盖 = 27 组 |
 | `package.json` | 4 个专项测试脚本；无新增依赖 |
 
 ### 3.3 测试与文档
@@ -286,7 +286,7 @@ git diff --cached --check
 | `npm.cmd run runtime:subagent:test` | 退出码 0；默认关闭、显式开启、隔离、上限、竞争、取消、迟到重复全部通过 |
 | `npm.cmd run runtime:security:test` | 退出码 0；DPAPI、路径、命令、高风险、环境白名单、泄漏、MCP 授权与审计全部通过 |
 | `npm.cmd run runtime:joint:test` | 退出码 0；跨模块正例、并发、许可前拒绝、Profile 演进、恢复和生产失败关闭全部通过 |
-| `npm.cmd test` | 退出码 0；28/28 套件；原 24 组全部保留 |
+| `npm.cmd test` | 退出码 0，27/27 套件，原 23 组全部保留 |
 | `npm.cmd run verify:persistence` | 退出码 0；Schema v11；20 张表摘要一致；完整性 ok；外键 0 |
 | `npm.cmd run runtime:matrix` / `--json` | 退出码 0；3 个已审查 Runtime 目录行，16 项能力 |
 | 正式版 `--probe-codex` | 退出码 0；Codex `0.180.0`，5 项 observed，`differences=[]`，指纹非空 |

@@ -1188,7 +1188,7 @@ async function route(req, res) {
     const adapterMatch = /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/adapter\/(launch|cancel|status)$/.exec(pathname);
     if (adapterMatch) {
       const project = projectByPrefix(decodeURIComponent(adapterMatch[1]).toUpperCase());
-      if (!project || !checkRead(res, project, subject)) return;
+      if (!checkRead(res, project, subject)) return;
       const missionId = decodeURIComponent(adapterMatch[2]);
       const runId = decodeURIComponent(adapterMatch[3]);
       const action = adapterMatch[4];
@@ -1198,7 +1198,7 @@ async function route(req, res) {
       }
       if (!isStatus && !checkWrite(res, project, subject)) return;
       const input = isStatus ? null : await body(req);
-      if (input && (typeof input !== 'object' || Array.isArray(input)
+      if (!isStatus && (input === null || typeof input !== 'object' || Array.isArray(input)
           || Object.getPrototypeOf(input) !== Object.prototype
           || Object.keys(input).some(key =>
             !['expected_generation', 'idempotency_key', 'request_id'].includes(key)))) {
@@ -1251,7 +1251,7 @@ async function route(req, res) {
     const missionRunMatch = /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/(context|events|artifacts)$/.exec(pathname);
     if (missionRunMatch) {
       const project = projectByPrefix(decodeURIComponent(missionRunMatch[1]).toUpperCase());
-      if (!project || !checkRead(res, project, subject)) return;
+      if (!checkRead(res, project, subject)) return;
       const missionId = decodeURIComponent(missionRunMatch[2]);
       const runId = decodeURIComponent(missionRunMatch[3]);
       const suffix = missionRunMatch[4];
@@ -1262,7 +1262,7 @@ async function route(req, res) {
       }
       if (needsWrite && !checkWrite(res, project, subject)) return;
       const input = needsWrite ? await body(req) : null;
-      if (input && (typeof input !== 'object' || Array.isArray(input)
+      if (needsWrite && (input === null || typeof input !== 'object' || Array.isArray(input)
           || Object.getPrototypeOf(input) !== Object.prototype)) {
         return error(res, 400, 'INVALID_REQUEST', '请求体必须是 JSON 对象');
       }
@@ -1274,9 +1274,15 @@ async function route(req, res) {
           return error(res, 400, 'INVALID_REQUEST', 'Mission Run 入口不接受调用方覆盖受信字段');
         }
       }
-      const rawGeneration = needsWrite
-        ? input.expected_generation
-        : Number(url.searchParams.get('expected_generation'));
+      let rawGeneration;
+      if (needsWrite) {
+        rawGeneration = input.expected_generation;
+      } else {
+        const values = url.searchParams.getAll('expected_generation');
+        if (values.length === 1 && /^(0|[1-9]\d*)$/.test(values[0])) {
+          rawGeneration = Number(values[0]);
+        }
+      }
       const expectedGeneration = Number.isSafeInteger(rawGeneration) && rawGeneration >= 0
         ? rawGeneration
         : null;

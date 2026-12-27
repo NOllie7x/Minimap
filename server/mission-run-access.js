@@ -1,5 +1,7 @@
 import { normalizeStrictPermissionScope, PROFILE_CONFIG_VERSION } from './mission-domain.js';
-import { authorizeFileAccess, authorizeTool, resolveContainedPath } from './security-policy.js';
+import {
+  assertWorkspacePermissions, authorizeFileAccess, authorizeTool, resolveContainedPath
+} from './security-policy.js';
 import { createRuntimeError } from './runtime-errors.js';
 
 const MISSION_PHASES = Object.freeze({
@@ -73,6 +75,7 @@ export async function authorizeMissionRunRequest({
     deny('Mission 阶段不允许该 Run 操作');
   }
   const { snapshot, permissionScope } = assertSnapshotConfig(run);
+  assertWorkspacePermissions(pickRun(run, 'workspace_mode', 'workspaceMode'), permissionScope);
   if (run.provider !== snapshot.provider
       || pickRun(run, 'executor_type', 'executorType') !== snapshot.executor_type
       || run.model !== snapshot.model

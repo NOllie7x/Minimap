@@ -3,6 +3,13 @@ import path from 'node:path';
 import { highRiskOperations, strictOperations, strictToolNames } from './runtime-definitions.js';
 import { createRuntimeError } from './runtime-errors.js';
 
+export function assertWorkspacePermissions(mode, permissionScope) {
+  if (mode === 'read_only' && (permissionScope.write.length > 0
+      || permissionScope.tools.some(tool => tool === 'write_file' || tool === 'edit_file'))) {
+    throw createRuntimeError('PERMISSION_DENIED', '只读 Run 不允许配置可写路径或文件写入工具');
+  }
+}
+
 function invalidPath(message) {
   return createRuntimeError('PATH_OUTSIDE_WORKSPACE', message);
 }
