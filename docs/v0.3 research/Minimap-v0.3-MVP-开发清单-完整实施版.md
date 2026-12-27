@@ -461,39 +461,41 @@ pending
 异常 / 终止态：blocked / failed / cancelled
 ```
 
--   [ ] 实现合法 Run 状态转换表。
--   [ ] Run 状态由 Supervisor 根据进程、Runtime
+-   [x] 实现合法 Run 状态转换表。
+-   [x] Run 状态由 Supervisor 根据进程、Runtime
     结果、事件和验证条件判定。
--   [ ] Agent 可以提交完成请求，但不能自行宣布服务端 Run 成功。
--   [ ] `completed` 必须满足进程结束、必要产物提交、工作区状态合格和 Run
+-   [x] Agent 可以提交完成请求，但不能自行宣布服务端 Run 成功。
+-   [x] `completed` 必须满足进程结束、必要产物提交、工作区状态合格和 Run
     验收条件。
--   [ ] `waiting_input` 关联明确的 Human Decision 或外部输入请求。
--   [ ] 每次重试创建新的 Attempt，保留前一次 Attempt 的日志和结果。
--   [ ] Run 记录进程 ID / Runtime Session
+-   [x] `waiting_input` 关联明确的 Human Decision 或外部输入请求。
+-   [x] 每次重试创建新的 Attempt，保留前一次 Attempt 的日志和结果。
+-   [x] Run 记录进程 ID / Runtime Session
     ID、启动时间、结束时间、退出码和最后心跳。
--   [ ] Run 使用租约（Lease）和过期时间，防止 Worker
+-   [x] Run 使用租约（Lease）和过期时间，防止 Worker
     崩溃后永久占用资源。
--   [ ] 单 Run 失败不直接终止 Mission，由策略决定重试、替换
+-   [x] 单 Run 失败不直接终止 Mission，由策略决定重试、替换
     Agent、豁免或等待人工。
--   [ ] 取消 Run 时终止相关进程树和可中断 Runtime 子 Agent。
--   [ ] 取消后保留 Worktree 和日志，等待清理策略处理。
--   [ ] 对无法中断的 Runtime 明确标记取消请求状态，不伪造已停止。
+-   [x] 取消 Run 时终止相关进程树和可中断 Runtime 子 Agent。
+-   [x] 取消后保留 Worktree 和日志，等待清理策略处理。
+-   [x] 对无法中断的 Runtime 明确标记取消请求状态，不伪造已停止。
 
 ### 4.5 Worker / 服务重启后的恢复
 
--   [ ] 服务启动时扫描过期 Lease、未完成 Run 和遗留进程记录。
--   [ ] 区分可恢复 Runtime Session、可安全重试 Run 和必须人工处理的
+-   [x] 服务启动时扫描过期 Lease、未完成 Run 和遗留进程记录。
+-   [x] 区分可恢复 Runtime Session、可安全重试 Run 和必须人工处理的
     Run。
--   [ ] 避免服务重启后对同一 Run 自动重复 Dispatch。
--   [ ] 恢复前核对进程、Session、Worktree 和数据库状态。
--   [ ] 对孤儿进程、孤儿 Worktree 和孤儿 Lease 生成诊断记录。
--   [ ] 恢复失败时将 Run 标记为 blocked / failed，并提供原因。
--   [ ] 取消操作应尽可能级联终止子进程；Windows
+-   [x] 避免服务重启后对同一 Run 自动重复 Dispatch。
+-   [x] 恢复前核对进程、Session、Worktree 和数据库状态。
+-   [x] 对孤儿进程、孤儿 Worktree 和孤儿 Lease 生成诊断记录。
+-   [x] 恢复失败时将 Run 标记为 blocked / failed，并提供原因。
+-   [x] 取消操作应尽可能级联终止子进程；Windows
     环境下验证进程树终止行为。
--   [ ] 进程结束但 Worktree 有未提交文件时，不自动丢弃修改。
+-   [x] 进程结束但 Worktree 有未提交文件时，不自动丢弃修改。
 
 **阶段验收：** Mission / Plan / Run
 状态转换合法；服务端拥有状态权威；Attempt、Lease、恢复和取消机制可通过故障注入测试。
+
+> **子阶段 3.4–3.5 开发自测（2026-12-27）：** 上述 20 项已由 `server/mission-run-lifecycle-service.js`、`server/dispatch-repository.js`、`server/mission-run-recovery.js`、`server/process-tree.js` 与 `server/git-workspace-observer.js` 实现，并纳入 `run:lifecycle:test`、`run:recovery:test`、`run:joint:test`。开发自测覆盖真实本地 Node 子进程、独立连接同步屏障、故障回滚/COMMIT、精确 Lease 到期、Windows 三层进程树和临时真实 Git 仓库。生产 Adapter 仍为空、独立 verifier 未接线、真实 Runtime Session 重新附着与真实原生 Subagent 均未做行为实验；本段结论是本地工程自测，等待首席架构师独立复验。阶段 4 的 Worktree Manager、阶段 5 的 Scheduler / Run Supervisor、阶段 8 的真实 Worker 接线仍未开始。
 
 ------------------------------------------------------------------------
 

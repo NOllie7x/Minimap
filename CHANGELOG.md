@@ -6,6 +6,14 @@ All notable changes to Minimap are documented here.
 
 ### Changed
 
+- Added the Schema-v11 execution Run lifecycle service: approved-Plan/Task policy narrowing, immutable `run.execution_policy_bound` events, one-shot launch permits, waiting input, exit evidence, independent verification, bounded retry, cancellation states and terminal replay.
+- Mission Run completion requests and executor exit code 0 now remain `blocked/exited` until a trusted verifier proves current-Attempt artifacts, workspace, exit and acceptance; production verifier wiring remains unavailable and fail-closed.
+- Explicit Retry now creates a new Run ID and incremented Attempt only from `failed/closed`, revalidating current Plan/Profile/Policy, side effects, budget, backoff and Mission concurrency.
+- Cancellation now records request, signal delivery and confirmed stop separately; `starting` cannot be written directly to `closed`, Worker cancellation is lease-owner scoped, and unconfirmed stop retains an uncertain slot.
+- Startup and explicit recovery scans classify pending/unmanaged, queued, claimed, starting, running, waiting input, uncertain, awaiting verification and closed Runs without spawning; exact same-session identity is candidate-only.
+- Windows process-tree tests use a random ownership token and PID/CreationDate/command-line revalidation; read-only Git observation preserves dirty/untracked files and distinguishes branch, HEAD and base-commit drift.
+- Mission and Mission Run trusted contexts now use non-enumerable private markers, so object-spread copies cannot retain authority while changing role/actor fields.
+- Runtime error taxonomy now classifies lifecycle, input, retry, verification, recovery and persistence codes with stable categories, retryability, redaction and HTTP status.
 - Added server-authoritative Mission commands and strict transition table over the existing Schema v11; no timestamp-based version lock or new migration is used.
 - Mission planning, Plan validation and Plan Approval now use project-scoped `mission-v1-` idempotency receipts in `idempotency_keys`, with replay authorization and same-key/different-body conflict handling.
 - Plan v2 validation now computes deterministic topology, parallel batches, path conflict analysis, Profile permission/Runtime checks, budget aggregation and evidence fingerprints on the server.
@@ -59,6 +67,10 @@ All notable changes to Minimap are documented here.
 
 ### Added
 
+- `server/run-lifecycle-policy.js`, `mission-run-lifecycle-service.js`, `mission-run-recovery.js`, `git-workspace-observer.js` and the ownership-token Windows process-tree utility.
+- Mission Run HTTP create/command/status/recovery routes with role checks, allowlisted commands, idempotent receipts and no arbitrary PID/state/verification input.
+- `run:lifecycle:test`, `run:recovery:test` and `run:joint:test`; local fault injection covers enqueue, state/event/artifact/Decision/receipt/COMMIT rollback, independent-connection races, real local Node process restart, HTTP/legacy isolation and dirty Git retention. `npm test` now registers 31 suites.
+- ADR-0006 and `docs/run-lifecycle-recovery-report.md` with L01–L12, H01–H08 and J01–J10 implementation evidence and real-runtime limitations.
 - Mission governance HTTP endpoints for Mission create/read and allowlisted commands; successful commands reload the legacy in-memory Task read model from SQLite.
 - Structured Plan v2 validator and deterministic Planner/Reviewer substitute orchestration with at most two Reviewers and one persisted Planner revision.
 - Mission Task/ticket allocation and dependency materialization with original `source_plan_id` and `workstream_key`, plus legacy Task API/Lease isolation.

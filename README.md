@@ -53,6 +53,24 @@ npm run mission:governance:test
 
 详见 [Mission 规划与治理报告](docs/mission-planning-governance-report.md)和 [ADR-0005](docs/adr/0005-mission-planning-command-authority.md)。
 
+## Agent Run 生命周期与重启恢复
+
+v0.3 子阶段 3.4–3.5 已把批准 Plan 生成的 Mission Task 接入可调用的 execution Run 服务。新 Attempt 从 Plan、Task、Workstream 与不可变 Profile 快照派生“只收窄”的有效执行策略，以服务端事件固化策略摘要；同键重放不重复许可，异键并发由 SQLite 写锁和条件更新仲裁。
+
+Run 覆盖 pending、queued、claimed、starting、running、waiting_input、blocked/exited、blocked/uncertain 和终态。完成请求不等于验收；只有受信退出事实、当前 Attempt 的必需产物/摘要、工作区证据和独立 verifier 全部通过，才进入 `completed/closed`。生产独立 verifier 尚未接线，因此生产验证返回 `RUN_VERIFIER_UNAVAILABLE`。显式 Retry 创建新 Run ID 并递增 Attempt；取消请求、信号发送和停止确认分开记录，无法确认时保留名额与工作区。
+
+服务启动以及显式 `scan`/`inspect`/`diagnose` 会分类未完成 Run、Lease、取消、待验证和 uncertain 记录。恢复候选必须具备同一 host、Run、Attempt、generation、Session、新鲜探测、可恢复协议和 `supports_resume=supported`，且仍只是候选，不会自动重连、自动重试或创建新 Attempt。精确 `run_recovery` Decision 批准后，只有显式 retire 才释放 uncertain 名额。Windows 进程树测试使用随机 ownership token 核对实例身份；Git 观察器仅在显式受信路径下执行只读命令并保留 dirty/untracked 文件。
+
+生产 Adapter 注册表继续为空、真实模型调用预算为 0；本阶段不包含自动调度循环、常驻 Run Supervisor、Worktree Manager、SSE 或前端。
+
+```powershell
+npm run run:lifecycle:test
+npm run run:recovery:test
+npm run run:joint:test
+```
+
+详见 [Agent Run 生命周期与恢复报告](docs/run-lifecycle-recovery-report.md)和 [ADR-0006](docs/adr/0006-run-lifecycle-and-recovery.md)。
+
 ## 环境与启动
 
 - Node.js 24（使用内置 `node:sqlite`，无需第三方运行依赖）
@@ -78,6 +96,8 @@ node server/index.js
 - Agent Profile v2、统一 Run 启动门禁、规范 Adapter 事件与错误分类，以及 CLI/API 两类 Adapter 边界。
 - 默认关闭的原生 Subagent 策略、深度/并发/总数/工具/预算限制、聚合可观测性与单 Agent 兼容。
 - Windows DPAPI 安全凭证引用、路径/Junction 包含检查、命令与高风险操作授权、Mission Run 的 MCP/HTTP 授权及拒绝审计。
+- Mission execution Run 生命周期：有效策略绑定、Lease/Generation、等待输入、显式 Retry、独立验证、保守取消和 uncertain 人工退休。
+- Worker/服务重启分类、只读 Git 工作区观察、受管根诊断，以及基于随机 ownership token 的 Windows 父/子/孙进程树测试工具。
 - API、MCP 和 Worker 支持 OIDC Bearer JWT、JWKS 缓存、issuer/audience 和过期时间校验。
 - 浏览器支持 OIDC Authorization Code + PKCE 登录、签名 HttpOnly 会话和退出登录。
 - 项目和任务支持安全归档与恢复；“管理”页面不会删除底层数据。
@@ -177,6 +197,10 @@ API 前缀为 `/api/v1`。常用路由：
 | GET/POST | `/api/v1/projects/{prefix}/missions` | 列出或创建项目 Mission 草稿 |
 | GET | `/api/v1/projects/{prefix}/missions/{missionId}` | 读取 Mission、Plan、Decision、Task 与依赖 |
 | POST | `/api/v1/projects/{prefix}/missions/{missionId}/commands/{command}` | 经白名单命令启动规划、提交/审查/批准 Plan、阻塞/恢复、取消或处理 Decision；不接受任意目标状态 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs` | 为当前批准 Plan 下 ready Task 创建 execution Run；拒绝历史证据、旧 Profile、未解依赖和重复 Attempt |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/commands/{bind-workspace\|enqueue\|claim\|completion-request\|deliver-input\|verify\|retry\|cancel}` | 白名单 Run 命令；按当前操作者角色、Lease 代际、版本、Decision 与幂等回执执行 |
+| GET | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/lifecycle-status` | 从持久化状态、退出事件、取消、验证与失败策略重建 Run 视图 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/recovery/{scan\|inspect\|diagnose\|retire}` | 运行期恢复扫描、观测、诊断与精确决定后的 uncertain 显式退休；不会启动新进程 |
 
 本地开发版用 `x-minimap-actor` 请求头区分主体，`local-dev` 是开发管理员。该身份机制不提供登录或可信身份校验；不要直接暴露到公网或共享网络。正式多人部署前必须接入 OIDC/可信网关身份、CSRF 与速率限制，并完成权限和部署审查。
 
@@ -184,7 +208,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收和 Mission 规划治理等 28 组测试；Mission 规划治理套件当前输出 22 行行为结果，包含 UTF-16 路径一致性、递归目录边界、Runtime 要求冲突、Planner 硬要求、审查来源、完成态重放、阻塞审批恢复、畸形输入和全连接屏障并发。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收、Mission 规划治理、Agent Run 生命周期、恢复和联合验收等 31 组测试；Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复与联合套件分别输出 8、6、10 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 

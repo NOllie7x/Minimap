@@ -1,0 +1,203 @@
+# Minimap v0.3 阶段 3.4–3.5 Agent Run 生命周期与重启恢复报告
+
+**结论（开发自测，等待独立复验）：** 起点为 `e2bfca1f462fd6a6579da093842c63c9e6ef53a3`，本轮代码提交为 `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c`。完整实施清单 §4.4 的 L01～L12（12 项）和 §4.5 的 H01～H08（8 项）在本地工程范围均为“通过”；J01～J10（10 项）为 10/10 开发自测通过。`npm.cmd test` 实际注册并完成 31/31 套件（原 28 组 + 新增 3 组）。本结论不是首席架构师独立验收，也不表示真实模型、外部 MCP、生产 Adapter 或真实 Runtime Session 恢复已经验证。
+
+Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产独立 verifier 仍为 `null`，本轮真实模型、真实外部 MCP、原生 Subagent 和真实人工审批调用次数为 0。所有测试只使用临时数据库、临时工作区、回环 HTTP、可控 Node 子进程、测试矩阵或确定性替身。
+
+## 一、起点、环境与代码边界
+
+| 项目 | 实测 |
+| --- | --- |
+| 工作目录 / 分支 | `D:/Minimap` / `main` |
+| 起点 | `e2bfca1f462fd6a6579da093842c63c9e6ef53a3` |
+| 本轮代码提交 | `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c` |
+| 文档提交 | 本报告提交后的最终 HEAD；按约定不在仓库内自引用文档提交哈希 |
+| Schema | v11；原迁移未改写 |
+| 环境 | Windows / Node.js `v24.18.0` / npm `11.16.0` / Git `2.56.1.windows.1` |
+| 外部调用预算 | 真实 Provider 0、真实外部 MCP 0、真实原生 Subagent 0、生产执行器 0 |
+| 保护项 | `AGENTS.md`、私人讨论记录和仓库内外部指令材料均未修改、暂存或提交 |
+
+本轮新增或调整的主要生产入口：
+
+- [`server/run-lifecycle-policy.js`](../server/run-lifecycle-policy.js)：收窄有效策略、策略摘要、失败策略和状态/命令表。
+- [`server/mission-run-lifecycle-service.js`](../server/mission-run-lifecycle-service.js)：创建、绑定、领取、等待输入、完成请求、独立验证、Retry、取消和状态查询。
+- [`server/dispatch-repository.js`](../server/dispatch-repository.js)：v11 Run/Dispatch 条件更新、Lease/Generation、等待、验证、取消、重试、恢复与回执。
+- [`server/mission-run-launcher.js`](../server/mission-run-launcher.js)：受控上下文、只读预检、唯一许可、受租约 Adapter 调用、输入投递和迟到身份。
+- [`server/mission-run-recovery.js`](../server/mission-run-recovery.js)：启动/运行期扫描、精确探测、候选分类、诊断和显式退休。
+- [`server/process-tree.js`](../server/process-tree.js)：Windows ownership token 进程树观察与停止。
+- [`server/git-workspace-observer.js`](../server/git-workspace-observer.js)：只读 Git/Worktree 状态观察。
+- [`server/index.js`](../server/index.js)：Mission Run 和恢复的最小 HTTP 接线；不安全/未授权路径失败关闭。
+
+## 二、实际调用链与事务边界
+
+```text
+Mission 治理服务批准 Plan
+→ Mission Task（ready / waiting）与 source_plan_id
+→ createExecutionRun
+  → 当前 Plan/Profile/章程/能力重新验证
+  → buildBoundExecutionPolicy（取 Profile 与 Workstream 交集）
+  → agent_runs(pending) + run.execution_policy_bound + execution_commands
+→ bindWorkspace
+  → resolveContainedPath + 目录存在性（事务外）
+  → agent_runs 工作区绑定 + 回执
+→ enqueueExecutionRun
+  → checkEligibility + run_dispatches(queued) + run.queued + 回执
+→ claimExecutionRun
+  → 写锁内检查并发名额 + Lease generation 递增 + claimed
+→ Launcher.preflight（事务外）
+  → 只读资格快速检查 → Runtime/权限/预算/Subagent/工作区/凭证绑定
+  → 可信 Adapter 身份与平台/模型/版本核对
+→ beginRunLaunch（短写事务）
+  → 再次检查可变 DB 事实 + claimed → starting
+  → 只返回一次 launchGranted:true
+→ Adapter.execute（事务外）
+  → started / running / waiting_input / 取消 / 失败 / 退出
+→ blocked/exited
+→ 独立 verifier（事务外）
+→ recordRunVerification（短写事务）
+  → completed/closed 或 failed/closed + Artifact/事件/回执
+```
+
+显式失败/恢复分支：
+
+```text
+failed/closed + 策略允许 → retryRun → 新 Run ID、同 logical key、attempt+1
+starting/running/waiting_input + 不可信停止 → blocked/uncertain + 精确 run_recovery Decision
+已批准 stop/workspacePreserved 证据 → retireUncertain → failed/closed
+```
+
+进程创建、Adapter `preflight/execute`、文件系统、Git、进程探测和 verifier 均不在 SQLite 事务内。状态、Dispatch、Artifact 验证状态、Decision、事件与命令回执在短 `BEGIN IMMEDIATE` 事务中一起提交，任何一步失败一起回滚。
+
+## 三、命令与运行记录
+
+下列记录均为真实施工环境执行结果，不使用用例数代替 L/H/J 清单完成数。
+
+| 运行记录 ID | 实际命令 | 环境 / 代码版本 | 退出码、真实输出摘要 |
+| --- | --- | --- | --- |
+| `R35-BASE-01` | `npm.cmd test` | 起点 `e2bfca1` | `0`；既有 28/28 套件通过 |
+| `R35-BASE-02` | `npm.cmd run verify:persistence` | 起点 `e2bfca1` | `0`；v11→v11，20 表摘要一致，完整性 `ok`，外键违规 `0` |
+| `R35-MISSION-01` | `npm.cmd run mission:governance:test` | 起点 `e2bfca1` | `0`；22 行 `ok` |
+| `R35-CAPS-01` | `node tools/runtime-capabilities-test.mjs` | `b6811ce` / Node 24.18.0 | `0`；5 行 `ok` |
+| `R35-LIFE-01` | `npm.cmd run run:lifecycle:test` | `b6811ce` | `0`；8 行 `ok`，L01～L12 定向与回归 |
+| `R35-REC-01` | `npm.cmd run run:recovery:test` | `b6811ce` / Windows | `0`；6 行 `ok`，含真实三层进程树与临时 Git 仓库 |
+| `R35-JOINT-01` | `npm.cmd run run:joint:test` | `b6811ce` / Windows | `0`；10 行 `ok`，含真实本地 Node 进程、HTTP、故障注入和独立连接屏障 |
+| `R35-TEST-01` | `npm.cmd test` | `b6811ce` / Windows | `0`；注册 31 组，31/31 实际完成 |
+| `R35-PERSIST-01` | `npm.cmd run verify:persistence` | `b6811ce` / 交付前 | `0`；`source/restored_schema_version=11`、`digests_match=true`、`integrity=ok`、`foreign_key_violations=0`、20 表计数完整、负向约束 `ok` |
+| `R35-MATRIX-01` | `npm.cmd run runtime:matrix -- --json` | `b6811ce` | `0`；3 条目录行 × 16 能力；Codex 两个版本仅 `mcp_config=supported`，其余能力保持 `unknown` 或接口说明 |
+| `R35-MATRIX-02` | `npm.cmd run runtime:matrix` | `b6811ce` | `0`；可视化输出与 JSON 一致 |
+| `R35-GIT-01` | `git diff --check` | 交付工作区 | `0`；仅有 Git LF/CRLF 提示，无 whitespace 错误 |
+| `R35-GIT-02` | `git diff --check e2bfca1..b6811ce` | 代码提交区间 | `0`；24 个代码/测试文件，`8573 insertions, 34 deletions` |
+| `R35-GIT-03` | `git diff --cached --check` | 文档提交前 | `0`；仅 LF/CRLF 提示，无 whitespace 错误；暂存 5 个文档文件、`412 insertions, 21 deletions` |
+
+本轮仍执行但没有单独计为 L/H/J 的回归：`runtime:adapter:test`、`runtime:subagent:test`、`runtime:security:test`、`runtime:joint:test`、`mission:governance:test`、`dispatch-consistency-test.mjs`、`execution-repository-test.mjs`、`data-layer-acceptance-test.mjs`。安全套件明确记录：本机策略拒绝创建 Windows 文件 symlink，但 Junction 越界已实际覆盖；未降低断言或跳过套件。
+
+## 四、L01～L12 逐项证据
+
+| 编号 | 状态 | 入口文件与函数 | 测试文件和用例 | 前置事实 | 预期 | 实际值或错误码 | 数据库及外部副作用计数 | 命令记录 ID | 残余风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| L01 | 通过 | `run-lifecycle-policy.js: RUN_LIFECYCLE_COMMANDS`；`dispatch-repository.js: change/command/cancelRunLifecycle/beginRunLaunch/confirmRunStarted/recordRunExit/recordRunVerification` | `run-lifecycle-test`: command matrix、normal Attempt、illegal edges；`dispatch-consistency-test` | 已批准 Plan、真实 Mission Task、v11 Run/Dispatch | 合法边唯一提交；越级、逆转和错误配对拒绝 | `pending→completed` 等无入口；终态再取消为 `RUN_ALREADY_TERMINAL`；`starting` 不能确认取消，返回 `CANCEL_CONFIRMATION_REQUIRES_RECOVERY` | 拒绝路径 0 新 Run/Dispatch/事件/回执；合法边各一次 | `R35-LIFE-01` | 本批命令表不是数据库枚举；生产 Adapter 仍空 |
+| L02 | 通过 | `mission-run-launcher.js: status`；`mission-run-lifecycle-service.js: status` | `run-lifecycle-test`: normal Attempt/post-restart query；`run-recovery-test`: startup scan | 持久化 Run/Event/Artifact/Lease | 重启且无内存 active 映射后仍从 DB 得出正确状态 | 验证前 `blocked/exited`、verification `pending`；验证后 `completed/closed`、`activeInvocation=false`、exitCode 0 | 重启不新增 Run/Dispatch；查询只读 | `R35-LIFE-01`、`R35-JOINT-01` | 前端/SSE 不在本批；状态查询本身不替代 Supervisor 长驻循环 |
+| L03 | 通过 | `dispatch-repository.js: requestRunCompletion`；`adapter-contract.js`；`execution-repository.js` Worker 保留事件 | `run-lifecycle-test`: nested-forgery、completion conflict；`run-joint`: forged authority | 活动 `running` Run、有效 Lease | 完成请求可幂等重传，不能宣布成功；嵌套伪造只存为普通 worker 事件 | 同 `completionId` 异内容返回 `RUN_COMPLETION_CONFLICT`；嵌套 `passed:true/source:server` 后 Run 仍 `running`、verification `passed=false`；保留事件写入被拒 | 成功完成请求 1 事件；冲突/伪造拒绝不增 Event/Receipt；本批 Adapter 物理调用 0 | `R35-LIFE-01`、`R35-JOINT-01` | 真实 Provider 私有载荷翻译未做行为实验 |
+| L04 | 通过 | `mission-run-lifecycle-service.js: verifyRun/normalizeVerifierResult`；`dispatch-repository.js: recordRunVerification` | `run-lifecycle-test`: normal、missing/tampered、API null exit；`run-joint`: production verifier、throwing verifier、old Attempt/other Task artifact | `blocked/exited`，可信 `executor.exited` 与当前 Attempt Artifact | 仅完整证据进入 `completed/closed`；缺证据失败关闭 | 零退出仍 `blocked`；缺/篡改/旧 Attempt/其他 Task 产物为 failed 或不通过；调用方 `passed:true` 无效；生产返回 `RUN_VERIFIER_UNAVAILABLE`(503) | 成功验证 1 Run 终态、1 verified 事件、1 verify 回执；拒绝 0 成功事件/回执 | `R35-LIFE-01`、`R35-JOINT-01` | 生产无独立 verifier；真实 Runtime 验收证据未接 |
+| L05 | 通过 | `dispatch-repository.js: beginRunInputWait/beginRunInputDelivery/confirmRunInputDelivery`；`mission-run-launcher.js: requestInput/deliverInput/acknowledgeInput` | `run-lifecycle-test`: waiting_input、other blocker、foreign decision、replay；`run-joint`: restart waiting/session unavailable | 运行中 Lease 有效；绑定 Run/Attempt/generation 的 clarification | 等待保留名额；仅已批准、归属匹配的输入在原会话确认一次后恢复 | 普通事件返回 `RUN_NOT_ACTIVE`；错误/外国 Decision 返回 `RUN_INPUT_SESSION_UNAVAILABLE`；未解阻塞返回 `RUN_INPUT_BLOCKED`；重复投递键失败，重复 requestKey 返回 `RUN_INPUT_REQUEST_REPLAYED` | 1 输入 Decision、1 delivery-request、1 delivered；回答原文在 Event/Receipt 中出现 0 次；重启实例投递 0 次 | `R35-LIFE-01`、`R35-JOINT-01` | 只支持可暂停 Adapter 协议；真实 Runtime 输入通道未接 |
+| L06 | 通过 | `mission-run-lifecycle-service.js: retryRun`；`dispatch-repository.js: createPreparedExecutionRun/retryFailedRun` | `run-lifecycle-test`: retry bounded Attempt；`run-joint`: concurrent retry、old artifact isolation | 上一 Attempt `failed/closed`；当前批准 Plan/Profile 与 retry 策略 | 新 Attempt 仅一个，旧日志/Artifact 保留且不复用 | 第 1 次 Retry 得 Attempt 2；同键重放返原回执；异键并发一方成功、一方 `RUN_RETRY_ALREADY_CREATED`；普通创建二次 Attempt 为 `RUN_RETRY_REQUIRED` | 物理执行 1 次；成功后恰有 1 个新 Run/策略事件/Retry 回执；并发保存者 1 | `R35-LIFE-01`、`R35-JOINT-01` | 自动调度未启用；Retry 需管理者显式命令 |
+| L07 | 通过 | `dispatch-repository.js: bindRunRuntimeIdentity/confirmRunStarted/bindRunLogReference`；`mission-run-launcher.js: onStarted/status` | `run-lifecycle-test`: late identity、API null exit、restart；`runtime-adapter-test`: CLI/API | `starting` 或 `running` Attempt、代际一致 | PID/Session 可后到但不能覆盖冲突身份；无 PID/退出码保持 null | 先绑定 Session/PID 后确认启动仍保留；异 Session 为 `RUN_SESSION_IDENTITY_CONFLICT`；API 无退出码保持 null；重启读出原 PID/Session/LogRef | 冲突无更新；正常身份各 1 事件和回执 | `R35-LIFE-01`、`R35-CAPS-01` | OS PID 不能单独证明进程实例；恢复另用探测身份 |
+| L08 | 通过 | `dispatch-repository.js: claimRunLease/renewRunLease/releaseRunLease/recoverExpiredRunLeases`；Launcher preflight/begin 双重资格检查 | `run-lifecycle-test`: stale Profile、lease boundary、exact now；`run-recovery-test`: claim active/expired；`run-joint`: concurrent claim | 已入队、generation、严格 UTC 到期时间 | `now >= expiresAt` 失效；旧 generation 不能续租/启动；无许可过期只可回队 | 过期精确时刻扫描回队；同人再领 generation 2/3；旧 generation 启动为 `RUN_LEASE_NOT_HELD`；Profile 变化在 Adapter preflight 前为 `RUN_PROFILE_CHANGED` | 过期回队 0 新 Attempt/0 外部调用；并发最后一名额只产生 1 claimed | `R35-LIFE-01`、`R35-REC-01`、`R35-JOINT-01` | 长运行 Worker 必须主动续租；长驻 Supervisor 属阶段 5 |
+| L09 | 通过 | `run-lifecycle-policy.js: assessFailurePolicy`；`dispatch-repository.js: recordFailurePolicy/retryFailedRun` | `run-lifecycle-test`: failure strategy matrix、retry limit；`run-joint`: retryable race | 已固化执行策略、失败分类、用量、预算与副作用模式 | 按策略给出 retry/人工处理；不自动终止 Mission | `retry_then_block` 可 Retry；`fail_fast`/`block_on_failure`/副作用未知/预算耗尽/上限均阻止自动重试并建 clarification；Mission 保持 `running` | 超限不再调用外部；1 个失败策略事件；人工决定至多 1 个 | `R35-LIFE-01`、`R35-JOINT-01` | Mission 全局预算编排与自动替换 Agent 属后续阶段 |
+| L10 | 通过 | `mission-run-lifecycle-service.js: cancelRun`；`dispatch-repository.js: cancelRunLifecycle/requestRunCancellation/confirmRunCancellation`；Launcher signal | `run-lifecycle-test`: pending/queued/claimed/running/waiting/starting/unconfirmed/double cancel；`runtime-adapter-test` CLI cancel；`run-recovery-test` H07 | 对应状态、版本、generation、Lease owner | 先请求、后发信号、再据真实停止确认；未确认不伪造 cancelled | pending/queued/claimed 原子关闭；running/waiting 只有确认才 cancelled；`starting` 取消进入 recovery；忽略中断为 `blocked/uncertain` | 拒绝取消 0 信号/0 新 Run；一次取消 1 signal、1 cancel.requested、最多 1 confirmed；无外部重复 | `R35-LIFE-01`、`R35-REC-01` | Windows 三层树使用测试进程；真实生产 Adapter 未接 |
+| L11 | 通过 | `dispatch-repository.js` 取消/失败/退休不清工作区；`mission-run-recovery.js` 观测、`git-workspace-observer.js` | `run-lifecycle-test`: retained file；`run-recovery-test` H08: retry/cancel/uncertain/restart | 临时工作区与真实 dirty/untracked Git 文件 | 保留工作区路径、branch、文件内容与脱敏引用 | 取消前后文件文本/SHA-256 相同；Git dirty/untracked 在 Retry、取消、uncertain 与重启后摘要一致 | 文件删除/reset/checkout/clean/stash 次数 0；日志引用保留 | `R35-LIFE-01`、`R35-REC-01` | 阶段 4 才实现 Worktree 清理策略 |
+| L12 | 通过 | `dispatch-repository.js: cancelRunLifecycle/confirmRunCancellation/markUncertainRow`；Launcher `signalCancellation` | `run-lifecycle-test`: cancel-unconfirmed、double cancel；`run-joint`: exact expiry + late worker | 可忽略中断 Adapter / 会话失联 | 持久 cancel_requested，未确认则 uncertain；重放不重复信号 | 忽略中断结果 `blocked/uncertain`、`cancellation.requested=true/confirmed=false`；manager 清理迟到结果后仍 uncertain；同 generation 第二取消 `reused=true, signalSent=false` | 外部执行 1 次；1 cancel.requested；确认事件 0；迟到事件不能改终态 | `R35-LIFE-01`、`R35-JOINT-01` | 真实 Runtime 是否支持中断当前为 unknown，不自动恢复 |
+
+## 五、H01～H08 逐项证据
+
+| 编号 | 状态 | 入口文件与函数 | 测试文件和用例 | 前置事实 | 预期 | 实际值或错误码 | 数据库及外部副作用计数 | 命令记录 ID | 残余风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| H01 | 通过 | `mission-run-recovery.js: baseClassification/recoverOnStartup/scanPages`；`dispatch-repository.js: recoverDispatchesOnStartup/listRunRecoveryRecords` | `run-recovery-test`: classificationAndStartupScanCase | 文件库中预置各合法非终态/终态记录 | 启动扫描全部关键类别；不 spawn；有效租约不抢占 | pending/unmanaged、queued、claimed active/expired、starting active/expired、running、waiting、uncertain、exited、closed 均分类；过期无许可 claimed 才回队 | 启动 `startedProcesses=0`；仅安全回队/uncertain 产生状态变化；有效 Lease 无变化 | `R35-REC-01` | 扫描是页式遍历，不是生产常驻 Supervisor |
+| H02 | 通过 | `mission-run-recovery.js: inspectProbe/resumeCapabilityAllowed/observe` | `run-recovery-test`: exact candidate、wrong identity、capability unknown、workspace accepted false | 持久 Run、Session、runtime matrix、精确 probe | 只给“可恢复候选”，不自动重连/启动；unknown 能力拒绝 | 精确匹配且 `supports_resume=supported` 才是 `recoverable_session_candidate`；unknown 为 `RESUME_CAPABILITY_UNKNOWN`；候选后 Run 仍 `running` | 候选 0 状态写入、0 新 Attempt、0 spawn；只写 1 观察事件 | `R35-REC-01` | 真实 Session 重新附着协议尚未实现 |
+| H03 | 通过 | `mission-run-recovery.js: scanMission/recoverOnStartup`；`dispatch-repository.js: recoverExpiredRunLeases` | `run-recovery-test`: independent-connection concurrent case；`run-joint`: launch/retry race | 独立 SQLite 连接全部 ready 后统一放行 | 启动/扫描/恢复不重复许可、决定或执行 | 两连接扫描仅 1 次 mutation；1 uncertain、1 run_recovery Decision、1 recovery event、仍 1 Run；启动总是 0 spawn | 外部启动 0；新 Attempt 0；恢复 Decision/event 各 1 | `R35-REC-01`、`R35-JOINT-01` | 不宣称支持多服务端实例共享 SQLite |
+| H04 | 通过 | `mission-run-recovery.js: normalizeProbe/inspectProbe/observe/inspectWorkspace`；`security-policy.js: resolveContainedPath` | `run-recovery-test`: wrong host/run/session、missing instance、stale、no-resume、PID/instance drift、workspace digest/accepted drift | 持久 host/session/attempt/generation/workspace | PID 复用、缺实例、错 Session、陈旧或工作区漂移均不接管 | 缺 `instanceId`/错误身份为 `PROBE_IDENTITY_MISMATCH`；漂移为 `PROBE_INSTANCE_DRIFT`；工作区不接受为 `WORKSPACE_NOT_REPOSITORY_ROOT` 或 `WORKSPACE_SNAPSHOT_DRIFT` | 所有拒绝 0 状态变化/0 spawn；只留脱敏摘要 | `R35-REC-01` | 真实进程探测提供者需后续实现并证明实例身份 |
+| H05 | 通过 | `mission-run-recovery.js: diagnose`；`git-workspace-observer.js: inspect` | `run-recovery-test`: diagnosticsCase，含 managed root、孤儿目录、孤儿进程、缺失/不可读根 | 仅服务端显式 `managedRoots` 与 Mission 包含路径 | 生成可复查诊断并去重，不自动处理 | 输出 manual/workspace_missing/orphan_workspace/process/orphan_lease 等类别、confidence、recommendedAction、autoHandlingAllowed=false；二次扫描数量不增 | 自动删除/清理 0；诊断事件幂等；扫描 limit 有界 | `R35-REC-01` | 诊断根为空时不扫描用户目录；生产需显式配置 |
+| H06 | 通过 | `mission-run-recovery.js: retireUncertain`；`dispatch-repository.js: markUncertainRow/retireUncertainRun` | `run-recovery-test`: recovery-retire；`run-joint`: decision insert rollback | uncertain + 绑定 Run/generation 的 pending `run_recovery` Decision | 未核实、过期、错 Run、普通 Decision 不解冻；精确批准和显式 retire 才关闭 | 未批准 `RECOVERY_NOT_CONFIRMED`；Decision 写失败回滚为原 `starting`；批准 stop/workspacePreserved 后 retire 为 `failed/closed`，重放原回执 | 未批准 0 状态变化；批准后 1 closed、1 retired event/回执；重放 0 新增 | `R35-REC-01`、`R35-JOINT-01` | 人工证据质量仍由受权人员负责；没有自动清理 |
+| H07 | 通过 | `process-tree.js: inspectOwnedProcesses/terminateOwnedProcesses/sameProcessIdentity`；fixture `run-process-tree-fixture.mjs` | `run-recovery-test`: windowsProcessTreeCase；本机 Windows 实际执行 | 独立父/子/孙 Node 进程、随机 ownership token、无关三层进程 | 确认整树停止；只影响匹配实例，不影响无关进程 | 观察 3 个进程；停止后 `confirmed=true`、`remaining=0`；无关 3 个进程仍全存活；PID/CreationDate 身份比较正确 | 终止匹配树 3/3；无关终止 0；二次确认使用再次枚举而非退出码 | `R35-REC-01` | 生产 Adapter 为空，该工具尚未绑定真实 Provider 进程；必须继续使用实例证据 |
+| H08 | 通过 | `git-workspace-observer.js: createGitWorkspaceObserver/inspect` | `run-recovery-test`: gitWorkspaceCase；临时真实 Git 仓库 | 临时 repo/worktree、clean/dirty/untracked、branch/HEAD/base drift、删除路径、非 Git 目录 | 区分状态；保留 dirty/untracked；不执行写命令 | clean/dirty/untracked/分支漂移/HEAD 漂移/缺 base/路径不存在/非仓库均按稳定 reason；Retry/取消/uncertain/重启后文件内容与 snapshotDigest 一致 | Git reset/checkout/clean/stash/hook 调用 0；文件删除 0 | `R35-REC-01` | 只读观察不是阶段 4 Worktree Manager；真实仓库的 Git 配置隔离仍需架构复核 |
+
+## 六、J01～J10 联合检查
+
+| 编号 | 状态 | 实际链路/注入点 | 关键实测 | 命令记录 ID | 剩余条件 |
+| --- | --- | --- | --- | --- | --- |
+| J01 | 通过 | 正式 3.3 批准 A→B；A ready/B waiting；真实本地 Node 子进程写 Artifact；退出后重开数据库验证 | 批准时 0 Run；A 物理启动恰好 1 次；零退出仍 `blocked/exited`；验证前 `pending`；独立验证后才该 Run `completed/closed`；B 无 Run/许可；Mission 仍 `running` | `R35-JOINT-01` | 使用本地 Node 测试 Adapter，不是生产 Runtime |
+| J02 | 通过 | Worker 伪造创建、跨 Mission 上下文、Profile 变化、其他 Worker 取消、空生产注册表、HTTP 畸形字段、旧 Mission Task 租约、历史治理/Adapter 套件 | 均为稳定领域错误，执行/Adapter/preflight 计数 0；空注册表 `ADAPTER_UNAVAILABLE`；旧 Task 路由 `MISSION_RUN_REQUIRED`；计划/目录/依赖漂移由 `mission:governance:test`、`runtime:joint:test` 与 `run:joint:test` 合并证明 | `R35-JOINT-01`、`R35-TEST-01` | 生产无真实 Adapter；目录真实行为证据继续保持 unknown |
+| J03 | 通过 | 独立 worker_threads 连接全部 ready 后统一放行：最后 1 个名额、同 Run 两启动键、同失败 Run 两 Retry 键；两连接恢复扫描 | 最后一次名额 1 胜 1 `MISSION_CONCURRENCY_LIMIT`；启动 1 胜 1 `RUN_LEASE_NOT_HELD`、外部调用文件 1 行；Retry 1 胜 1 `RUN_RETRY_ALREADY_CREATED`、只有 1 个 Attempt 2；恢复 Decision/event 各 1 | `R35-JOINT-01`、`R35-REC-01` | 是单 SQLite 多连接并发，不宣称多实例生产部署 |
+| J04 | 通过 | 等待中输入先审批但新实例无活动会话；输入投递后加入另一 pending Decision；取消、逾期等待、精确到期、迟到 Abort；外国 Decision 回答 | 新实例投递 0 次并 `RUN_INPUT_SESSION_UNAVAILABLE`；其他 pending 阻止确认 `RUN_INPUT_BLOCKED`，解除后恰确认一次；取消只生成 1 confirmed；等待 Lease 精确到期为 uncertain；迟到结果保持 unknown，不改成成功 | `R35-LIFE-01`、`R35-JOINT-01` | 真实 Runtime 输入协议与会话重新附着未验证 |
+| J05 | 通过 | 缺产物、篡改摘要、调用方 `passed:true`、verifier 抛错、生产无 verifier、API 无 PID/exitCode、旧 Attempt 或其他 Task 产物 | 所有缺证/错证保持 blocked 或明确 failed；成功仅有 1 verified 事件/回执；旧 Attempt 与其他 Task Artifact 都不满足当前验证；重启查询一致 | `R35-LIFE-01`、`R35-JOINT-01` | 生产独立 verifier 当前不可用，属有意的失败关闭 |
+| J06 | 通过 | enqueue 事件注入；preflight 前拒绝；许可事务前/内重检；同键重放；启动后异常与 uncertain；真实本地 Node 退出后关闭/重开数据库；验证写故障 | enqueue 失败全回滚，同键重试 1 次提交；Profile 变化 preflight/execute 0 次；同 launch 键重放 `launchGranted=false`；进程退出后重开仍 blocked/exited；许可后无证据不重发、不重开 | `R35-JOINT-01`、`R35-TEST-01` | 真实网络响应丢失/真实 Provider 启动时序仍待真实实验 |
+| J07 | 通过 | 排队/领取/运行/等待/starting 取消；取消不同键重复；自然退出；忽略中断；超时/不可观测；Windows 三层树与无关进程 | pending/queued/claimed 安全关闭；starting 不可直关；running/waiting 未确认进入 uncertain；重复取消 1 请求/1 信号；三层树停止确认且无关 3 进程存活；文件保留 | `R35-LIFE-01`、`R35-REC-01` | 真实 Provider 的内部子 Agent 级联暂无行为证据 |
+| J08 | 通过 | 可控时钟到期前/恰好/到期后；重复扫描/重启；无派发、active/expired、orphan、PID/instance 漂移；dirty Git | 到期前不处置，`now == expiresAt` 即过期；安全回队不建 Attempt；uncertain 仅 1 决定；启动 0 spawn；诊断去重；dirty/untracked 摘要保持 | `R35-REC-01`、`R35-JOINT-01` | 真实同 Session 恢复仍为候选，不自动执行 |
+| J09 | 通过 | 分别注入 agent state、run event、Artifact 验证、run_recovery Decision、execution_command receipt 和 Deferred FK COMMIT 失败 | 每次失败后状态、事件、Artifact、Decision、回执快照与失败前完全一致；去掉故障后同一 key 重试恰成功一次；Commit 失败由真实 deferred FK 触发 | `R35-JOINT-01` | verifier 是只读检查；若未来接入有副作用的外部验证器仍需持久任务设计 |
+| J10 | 通过 | 全部原套件、v11 持久化、Runtime 矩阵、错误分类、旧 Task/MCP/安全与兼容回归 | `npm.cmd test` 实际注册 31/31；原 28 组保留；v11 摘要、完整性、外键通过；矩阵 3×16；生产注册表为空 | `R35-TEST-01`、`R35-PERSIST-01`、`R35-MATRIX-01` | 真实 Runtime、Worktree Manager、Scheduler、SSE/前端不在本批 |
+
+## 七、故障注入、Windows 与 Git 实测
+
+1. **事务故障：** `run-lifecycle-joint-test.mjs` 在临时库创建一次性触发器，分别让 `agent_runs` 终态更新、`run.verified` 事件、Artifact 验证、`run_recovery` Decision 插入和 `execution_commands` 回执失败，并用 deferred foreign key 让 `COMMIT` 失败。每一点后核对完整业务快照不变，再删除故障重试；最终只有一组终态、事件、Artifact 验证和回执。
+2. **真实本地进程：** 测试用 `child_process.spawn(process.execPath, ...)` 启动无 shell、固定工作目录、最小环境的 Node 子进程，实际写文件、报告 PID、退出 0、登记 Artifact；关闭数据库并重开后验证仍须人工/可信 verifier。物理启动调用计数保持 1。
+3. **Windows 进程树：** 本机 Windows 真实运行父、子、孙三层 Node 夹具及另一组无关三层夹具。停止后再次枚举 ownership token 集合；匹配树 0 剩余、无关树 3 个仍存活，没有按进程名或裸 PID 批杀。
+4. **Git：** 临时仓库分别验证 clean、tracked 修改、untracked、branch/HEAD/base drift、不可用路径和非 Git 目录。重启、Retry、取消和 uncertain 后 dirty 与 untracked 字节摘要未变；观察器不执行 reset/checkout/clean/stash 或 hook。
+5. **凭证脱敏：** 复用并执行 `runtime-security-test`，DPAPI 引用、嵌套伪字段、错误、子进程环境、DB/Event/Workspace/日志均用唯一假密钥标记检查，失败不打印密钥原文。
+
+## 八、工程自审与问题修复
+
+本节是同一实施者自审，不是独立第三方验收。
+
+| 严重度 | 发现 / 复现证据 | 修复结果 | 回归 |
+| --- | --- | --- | --- |
+| P0 | `{...trustedMissionContext, role:'owner'}` 可复制原来可枚举的私有 Symbol，保留受信标记同时改角色。两个受信上下文构造器都有相同模式。 | `createTrustedMissionRunContext` 与 `createTrustedMissionContext` 改为不可枚举、不可写、不可配置 Symbol；对象展开后 `PERMISSION_DENIED`。 | `spread-context-forgery`、`forged-context-create` |
+| P1 | Worker 角色可根据已知 generation 取消其他 Worker 持有的 claimed/running Run，并可能向本进程 active invocation 发 Abort。 | 取消命令新增 lease-owner 约束；Worker 只能取消自己的活动 Lease，manager/admin 保留管理取消；`signalCancellation` 二次核对 holder。 | `other-worker-cancel`；`wrong Worker cancel` 0 事件/0 状态变化 |
+| P1 | 恢复候选只检查 probe 的 Run/Attempt/generation/Session，未要求非空 instanceId，也未要求工作区 `accepted=true`；PID 复用或无根仓库可能被建议为可附着。 | probe 必须带实例 ID；工作区必须 available 且 accepted；Git 检查仓库根并验证 base commit 存在；工作区在观察前经 Mission 根 `resolveContainedPath`。 | `missing-instance`、`WORKSPACE_NOT_REPOSITORY_ROOT`、`BASE_COMMIT_MISSING`、H04/H08 |
+| P1 | `confirmRunStarted` 直接用 null 覆盖先前绑定 PID/Session；确认输入只检查目标 Decision，没有再次检查其他 pending 阻塞。 | 启动确认只补空身份并拒绝冲突；输入确认重读 Decision 上下文并再次检查同 Run pending，否则 `RUN_INPUT_BLOCKED`。 | `late-identity-start`、`other-run-blocker` |
+| P1 | 新生命周期错误码未进入统一 taxonomy，HTTP 畸形命令从 500 泄漏；生产 verifier 缺失状态不固定。 | 新增稳定 category/retryable/status；非法命令 400、输入/状态冲突 409、verifier 不可用 503；所有错误详情继续脱敏。 | `lifecycle error taxonomy`、HTTP forged request 400 |
+| P1 | Profile 在 claim 后、Adapter preflight 前变化时，旧实现会先调用可信 Adapter preflight 再到事务内拒绝，产生不必要外部边界调用。 | Launcher 增加事务外只读资格快速检查，`beginRunLaunch` 写锁内再次验证同一规则。 | `RUN_PROFILE_CHANGED`，preflight/execute 均为 0 |
+| P2 | 同一取消不同幂等键会新增重复 `run.cancel.requested`，且第二次 signal 返回值可能声称已发送。 | 已请求的同 generation 取消返回 `reused=true`；只有首次真实 Abort 返回 `signalSent=true`。 | `duplicate-cancel-2`、1 请求/1 信号 |
+| P2 | 相同 completionId 异内容会落到通用 `EVENT_ID_CONFLICT`；历史输入投递事件损坏会抛原始 JSON 错误；进程树输出缓冲每次按块截断但无总上限。 | 完成冲突映射 `RUN_COMPLETION_CONFLICT`；损坏输入/恢复证据映射稳定领域错误；进程树 stdout/stderr 设总字节上限。 | 完成冲突、输入等待、恢复回归 |
+
+### 额外组合反例（未由指令逐字列出）
+
+1. **受信对象展开提升角色：** 通过 `{...trusted, role:'owner'}` 验证私有标记不会随枚举复制；修复前为 P0，修复后 `PERMISSION_DENIED`。证据：`run-lifecycle-joint-test`、`mission-governance-test`。
+2. **不同幂等键重复取消：** 慢 Adapter 阻止立即退出，首次取消返回 `signalSent=true`，第二键返回 `reused=true/signalSent=false`，只留 1 个 cancel.requested，Abort 次数 1。证据：`run-lifecycle-test`。
+3. **普通事件嵌套伪造服务端结果：** 在 `run.progress.payload` 放入 `source:'server'`、`runState:'completed'` 和 `verification.passed:true`；持久事件存在，但生命周期查询仍为 `running`、verification 未通过。证据：`run-lifecycle-test`。
+4. **绑定到其他 Run/无 Run 的已批准回答：** 批准一个不属于当前 Run 的 Decision 并尝试投递；当前会话不能匹配 waiter，返回 `RUN_INPUT_SESSION_UNAVAILABLE`，delivery/Event/状态变化均为 0。证据：`run-lifecycle-test`。
+5. **Git base commit 不存在：** 分支/HEAD/文件都有效但 `baseCommit` 不在仓库；观察器返回 `BASE_COMMIT_MISSING`、`accepted=false`，不把“有仓库”误报为“基线完整”。证据：`run-recovery-test`。
+
+## 九、兼容、恢复与未验证边界
+
+### 已保留兼容
+
+- 旧 Profile v2、v10 `agent_runs/artifacts/human_decisions`、v11 `run_dispatches/execution_commands` 与旧单 Task/Worker 路径继续通过原有套件；
+- 旧计划审批、Mission 治理、Runtime Adapter/Subagent/安全与 MCP 回归全部保留，没有删除、跳过或弱化旧断言；
+- 同步历史夹具用 `lifecycleManaged:false` 表达非新服务绑定，真实服务只写 `lifecycleManaged:true` 并拒绝 v2.1 历史证据启动新 execution Run；
+- `verify:persistence` 保持 v11→v11；未新增或改写迁移，也没有关闭约束或触发器。
+
+### 仍需真实实验或后续阶段
+
+- 真实 Provider 的认证、限流、模型不可用、价格、Token 和墙钟预算执行；建议在单独批准后使用最小模型、单任务、短超时、硬上限、停止条件和临时库清理，当前调用额度为 0；
+- 真实 Runtime Session 关闭/重开后的同实例身份探测与安全重新附着；须证明稳定实例 ID、resume 协议、workspace/base commit、无重复 spawn 和人工停止证据；
+- 真实原生 Subagent 的上下文隔离、共享文件系统、事件归属、父子取消、预算回收和迟到结果；在能力矩阵仍为 unknown 前不得生产开启；
+- 真实外部 MCP 的 Mission Run 授权全链路与工具输出敏感信息；当前只验证了本地 MCP/HTTP 门禁和隔离测试服务；
+- 阶段 4：Git Worktree Manager、分支创建/清理和完整隔离；阶段 5：自动 Scheduler、长驻 Run Supervisor、全局预算编排；阶段 8：真实 Worker 接线。本轮均未越过边界。
+
+## 十、交接与复验入口
+
+复验者可直接按以下顺序运行：
+
+```powershell
+node tools/runtime-capabilities-test.mjs
+npm.cmd run run:lifecycle:test
+npm.cmd run run:recovery:test
+npm.cmd run run:joint:test
+npm.cmd run mission:governance:test
+npm.cmd test
+npm.cmd run verify:persistence
+npm.cmd run runtime:matrix -- --json
+git diff --check e2bfca1..b6811ce
+```
+
+关键复核点：`server/mission-run-lifecycle-service.js` 的任务/策略重验、`server/dispatch-repository.js` 的状态与事务、`mission-run-launcher.js` 的一次许可与事务外边界、`mission-run-recovery.js` 的候选/退休分类、`run-lifecycle-joint-test.mjs` 的同步屏障和故障注入。独立复核应优先尝试测试未覆盖的入口绕过、真实 Runtime 身份歧义和故障后的重复副作用，而不是只复查本轮自测通过数。
