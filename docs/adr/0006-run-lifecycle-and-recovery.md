@@ -161,6 +161,7 @@ helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时
 6. `inspectRunWorkspaceRoot()` 成为绑定、Launcher preflight 和独立验证共用的根规则：Mission 根/工作区必须真实存在、为目录、绑定词法路径等于真实路径；可写 Run 不能使用 Mission 根；任何根 Junction/链接重定向在调用 Adapter 前拒绝。只读 Run 继续允许 Mission 根。
 7. 绑定阶段对可写 execution Run 使用共享根规则并映射为 `PATH_OUTSIDE_WORKSPACE`。Launcher 在访问凭证和调用 Adapter preflight 前执行首次检查；异步 preflight 结束后、发放 `launchGranted` 前再次检查并比较根目录 `dev/ino/mode/birthtimeNs`，因此 X11 在 preflight 前零调用拒绝，preflight 内同路径换目录允许 preflight 调用一次但许可/启动/execute 均为 0。
 8. preflight 后复核到 `beginRunLaunch`/物理启动仍有最后 TOCTOU 窗口，跨重启的同路径目录持久身份留给阶段 4/5；本轮不以提示词、时间等待或关闭 Adapter 代替结构性检查。
+9. `createApiAdapter()` 在超时后重建规范错误前检查 `decoded.error.details` 是否自有 `stopConfirmed`，只有严格布尔 `true` 才算确证停止。显式 `false/null/0/"true"` 等非 true 值统一走超时未确认路径：`processStatus:"unknown"`、首因 `RUN_TIMEOUT`、`abortSent/transportSettled:true`、`stopConfirmed:false`，同时通过原结果数据流保留 Session、规范事件、用量和 `budgetExceeded`。缺少该字段的明确失败终态、计时器前返回、取消和正常路径保持原语义。
 
 ## 被拒绝的方案
 
@@ -180,6 +181,7 @@ helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时
 - **将显式 `stopConfirmed:false` 当作最终停止，或把缺省字段默认成 false**：拒绝。显式反证保持 uncertain，缺省按既定终态契约单独判断。
 - **用迟到用量或预算超限覆盖已锁定的超时、取消或错误首因**：拒绝。用量完整入账并另列超限，不制造第二次结算或绕过累计预算。
 - **仅在验收阶段拒绝 Mission 根或重绑定工作区**：拒绝。绑定、凭证/Adapter preflight 前和发许可前共享同一根规则与目录身份检查。
+- **在 API 超时归一化时无条件写 `stopConfirmed:true`，或用 truthy/空值合并解释反证**：拒绝。只接受自有字段严格布尔 true；其余显式值保留未确认语义。
 
 ## 后果
 

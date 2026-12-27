@@ -1,6 +1,6 @@
 # Minimap v0.3 阶段 3.4–3.5 Agent Run 生命周期与重启恢复报告
 
-**当前结论（第三次独立复验定向返修开发自测，等待独立复验）：** 第三轮起点为 `d19b07115de0a3154e4c91803b7125f2311c23a8`。架构师确认 V 17/17、W 15/15、全量 31/31 后，新增 X01～X13 得到 `7/13`，将剩余问题归为 H“Adapter 最终证据、持久化与响应不一致”和 I“启动前工作区根规则与验收不一致”。返修代码提交为 `b125ac1d9bf1985a6097363248c9310766abffa0`，修后三份外部脚本分别 V 17/17、W 15/15、X 13/13，完整回归保持 31/31。第一、二轮 `4cae1b3`、`b2443d8` 历史仍保留在第十一、十二节；本结论只是实施者自测，不等同于架构师独立复验或产品验收。真实模型、真实外部 MCP、原生 Subagent、生产 Adapter/verifier 和远端 Runtime 停止均未验证。
+**当前结论（第四次独立复验定向返修开发自测，等待独立复验）：** 第四轮起点为 `1a6d91ebd2189f66725710c31ed943c155dd47c4`。架构师确认 V 17/17、W 15/15、X 13/13 与全量 31/31 后，补充 Y01～Y09 得到 `5/9`，将 Y04～Y07 归为同一 P1：内置 `createApiAdapter` 在超时后的终态分支重建 error 时无条件写 `stopConfirmed:true`，覆盖了解码结果中的显式停止反证。返修代码提交为 `e79ffa20b04d6777aa6682856160b6caeac2889d`，修后 V、W、X、Y 分别为 17/17、15/15、13/13、9/9，完整回归保持 31/31。前三轮 `4cae1b3`、`b2443d8`、`b125ac1` 历史保留在第十一至十三节；本结论只是实施者自测，不等同于架构师独立复验或产品验收。真实 Provider、外部 MCP、原生 Subagent、生产 Adapter/verifier 和远端 Runtime 停止均未验证。
 
 Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产独立 verifier 仍为 `null`，本轮真实模型、真实外部 MCP、原生 Subagent 和真实人工审批调用次数为 0。所有测试只使用临时数据库、临时工作区、回环 HTTP、可控 Node 子进程、测试矩阵或确定性替身。
 
@@ -498,3 +498,70 @@ git diff --check e2bfca1..b6811ce
 - preflight 后目录身份复核与 `beginRunLaunch`/物理启动之间仍有最后 TOCTOU 窗口；跨重启的同路径新目录持久身份、完整工作区创建与隔离仍属阶段 4/5，不在本轮伪造为已解决。
 - Windows 文件 symlink 仍受宿主策略限制；真实 Windows Junction、领取后重绑定、preflight 内同路径替换均已覆盖。测试只清理创建的链接自身，未沿链接删除目标。
 - 本轮不启动阶段 4，不修改已发布迁移，不接入真实执行器或 Push。
+
+## 十四、第四次独立复验与 API 超时停止证据返修（H1a～H1c）
+
+### 14.1 基线与外部脚本
+
+- 第四次复验基线：`1a6d91ebd2189f66725710c31ed943c155dd47c4`；代码提交：`e79ffa20b04d6777aa6682856160b6caeac2889d`；文档提交为本报告提交后的最终 HEAD。
+- 环境：Windows / Node.js `v24.18.0` / npm `11.16.0` / Git `2.56.1.windows.1`；Schema 保持 v11，无新迁移，I 未重做。
+- `R35-independent-v4.mjs` SHA-256 `7E71F6E109C018430FB05E019D9F32FA33216F39C22340B452E64E4DE00F4EA7`：修前 `5/9`（Y04～Y07 失败，退出码 1），修后 `9/9`（失败 0，退出码 0）。
+- `R35-independent-v3.mjs` SHA-256 `B72A20050AC980CDEF4C653A83ABD3C0C39D579B4FAF22064D8EC07AF7AE48F6`：修后 `13/13`，退出码 0。
+- `R35-independent-v1.mjs` 与 `R35-independent-v2.mjs` 保持原摘要；修后分别 `17/17`、`15/15`，退出码 0。
+
+### 14.2 唯一根因与实现位置
+
+- 根因只在 `server/runtime-adapters.js` 的 `createApiAdapter.execute()`：`cause === 'timeout'` 后解码得到 `timed_out/failed/crashed` 时，旧实现总是重建 `RUN_TIMEOUT` error 并写死 `stopConfirmed:true`。Launcher 的统一结果分类已经能识别显式非确认停止证据，但证据在到达它之前被覆盖，导致 Y04～Y07 走错为普通失败关闭。
+- 新增 `explicitTimeoutStopEvidence(decoded)`：重建 error 前检查 `decoded.error.details` 是否为对象且**自有** `stopConfirmed` 字段；只有存在且值严格为布尔 `true` 才算确证停止。
+- 该字段存在但为 `false`、`null`、`0`、字符串 `"true"` 或其他非 `true` 值时，复用原超时未确认路径：规范化 `processStatus:'unknown'`、首因 `RUN_TIMEOUT`、`abortSent:true`、`transportSettled:true`、`stopConfirmed:false`、仅保留脱敏 `transportStatus`，不复制 Provider 原始载荷。
+- 通过原 `makeResult(decoded, overrides)` 保留 Runtime Session、事件、用量和验证占位；用量仍由 Launcher 按既有幂等键只记一次，预算超限继续作为独立 `budgetExceeded` 依据，不覆盖 `RUN_TIMEOUT`。
+- 缺省 `stopConfirmed` 的既有明确失败终态 Y03、显式 `true` 的 Y02、计时器前返回的 Y01、主动取消、正常返回、未发送请求即超时、已确认失败和 Windows Job Object 路径均未改变。
+
+### 14.3 Y01～Y09 修前 / 修后结果
+
+| 编号 | 输入与 `1a6d91e` 修前 | `e79ffa2` 修后 | 仓内回归 | 数据库 / 外部动作 / 结论 |
+| --- | --- | --- | --- | --- |
+| Y01 | 计时器前 `timed_out + stopConfirmed:false`，通过 | 保持 `blocked/uncertain`，`RUN_TIMEOUT`，报告 false | `apiTimeoutStopEvidenceCase: Y01` | calls 1、recovery 1、exit 0、verified 0；与 Y04 结果一致 |
+| Y02 | 触发后 `timed_out + true`，通过 | 保持 `failed/closed`，报告 true | 同一表 Y02 | failed exit 事件 1、recovery 0、verified 0 |
+| Y03 | 触发后 `failed`，无 error/停止字段，通过 | 保持 `failed/closed`，按原有终态契约确认停止 | 同一表 Y03 | failed exit 事件 1、recovery 0 |
+| Y04 | 失败：触发后 `timed_out + false` 被覆盖为 true，误写 `failed/closed` | `blocked/uncertain`，`RUN_TIMEOUT`，报告/库态均未确认停止 | 同一表 Y04；与 Y01 对证 | calls 1、recovery 1、exit 0、verified 0，许可 1 且重放不增 |
+| Y05 | 失败：触发后 `crashed + false`，并带 301/300 tokens，仍被覆盖为 true | `blocked/uncertain`，首因 `RUN_TIMEOUT`，报告 false；usage 事件 1、`budgetExceeded` 保留 | 同一表 Y05；含 Session、事件、用量及 SQLite 重开 | calls 1、recovery 1、exit 0；重开后仍 blocked/uncertain，决定/许可/回执/用量各 1 |
+| Y06 | 失败：触发后 `failed + false`，`failed` 别名覆盖反证 | `blocked/uncertain`，`RUN_TIMEOUT`，报告 false | 同一表 Y06 | calls 1、recovery 1、exit 0，不因别名关闭 |
+| Y07 | 失败：触发后 `timed_out + stopConfirmed:null`，被当确认停止 | `blocked/uncertain`，`RUN_TIMEOUT`，显式 null 规范为报告 false | 同一表 Y07 | calls 1、recovery 1、exit 0；null 不等于缺省 |
+| Y08 | 通过：preflight 内新建子目录 | 保持：preflight 1、许可 1、调用 1、`blocked/exited` | `apiTimeoutStopEvidenceCase` / I 回归，外部 Y08 | 正常目录规则未受本轮影响 |
+| Y09 | 通过：preflight 内原目录移走并同路径重建 | 保持：preflight 1、许可 0、调用 0，`PATH_OUTSIDE_WORKSPACE`，Run 仍 claimed | 同上，外部 Y09 | I 行为保持，未发放启动许可或恢复决定 |
+
+### 14.4 新增仓内回归
+
+- `tools/run-lifecycle-joint-test.mjs: apiTimeoutStopEvidenceCase` 使用内置 `createApiAdapter`、真实 Launcher、临时 SQLite 和 1 秒执行策略；触发顺序由 Promise 等待真实传输入口的 `AbortSignal` 事件决定，不靠固定睡眠。
+- 除 Y01～Y07 外，新增显式 `stopConfirmed:0` 和字符串 `"true"`，断言二者均不能确认停止；逐例检查原始 Adapter 结果的 `processStatus`、`abortSent`、`transportSettled`、`transportStatus`、终态、退出/恢复事件、用量、预算详情、响应与数据库一致性。
+- Y01 与 Y04 明确比较同一份 `false` 反证在计时器前后得到同一业务结果。Y05 额外写入 Runtime Session、一个 `run.progress` 事件和超限用量，关闭并重开同一文件 SQLite，复核 Run/Dispatch、待处理恢复决定、`run.usage`、`run.launch_requested` 和 launch 命令回执各保持一笔；重启后用空 Adapter 注册表原键重放，不签发许可、不调用执行器。
+
+### 14.5 第四次返修命令记录
+
+| 运行记录 ID | 实际命令 | 代码 / 环境 | 退出码与真实输出摘要 |
+| --- | --- | --- | --- |
+| `R35-R4-AUDIT-Y-BEFORE` | `node R35-independent-v4.mjs` | `1a6d91e` / Windows / Node 24.18.0 | `1`；`{cases:9, failed:4}` |
+| `R35-R4-AUDIT-Y` | `node R35-independent-v4.mjs` | `e79ffa2` / Windows | `0`；`{cases:9, failed:0}` |
+| `R35-R4-AUDIT-X` | `node R35-independent-v3.mjs` | `e79ffa2` / Windows | `0`；`{cases:13, failed:0}` |
+| `R35-R4-AUDIT-V` | `node R35-independent-v1.mjs` | `e79ffa2` / Windows | `0`；`{cases:17, failed:0}` |
+| `R35-R4-AUDIT-W` | `node R35-independent-v2.mjs` | `e79ffa2` / Windows | `0`；`{cases:15, failed:0}` |
+| `R35-R4-ADAPTER` | `npm.cmd run runtime:adapter:test` | `e79ffa2` | `0`；5 行 `ok` |
+| `R35-R4-JOINT` | `npm.cmd run run:joint:test` | `e79ffa2` | `0`；19 行 `ok`（新增 H1/API timeout 一行） |
+| `R35-R4-LIFE` | `npm.cmd run run:lifecycle:test` | `e79ffa2` | `0`；8 行 `ok` |
+| `R35-R4-REC` | `npm.cmd run run:recovery:test` | `e79ffa2` | `0`；7 行 `ok` |
+| `R35-R4-TEST` | `npm.cmd test` | `e79ffa2` / 最终代码冻结后 | `0`；注册 31 组，31/31 实际完成 |
+| `R35-R4-PERSIST` | `npm.cmd run verify:persistence` | `e79ffa2` | `0`；v11→v11、20 表摘要一致、`integrity=ok`、外键违规 0 |
+| `R35-R4-MATRIX` | `npm.cmd run runtime:matrix -- --json` | `e79ffa2` | `0`；3 条目录行 × 16 能力，未扩大真实能力结论 |
+| `R35-R4-GIT-CODE` | `git diff --check 1a6d91e..e79ffa2` | 代码提交区间 | `0`；2 文件，`259 insertions, 2 deletions`，无空白错误 |
+| `R35-R4-GIT-DIFF` | `git diff --check` | 文档提交前工作区 | `0`；仅 Git LF/CRLF 提示，无空白错误 |
+| `R35-R4-GIT-CACHED` | `git diff --cached --check` | 文档暂存区 | `0`；仅 Git LF/CRLF 提示，无空白错误 |
+
+### 14.6 实施者自审与边界
+
+- P0：未发现绕过执行、恢复或预算门禁的新路径。唯一 P1 已在内置 Adapter 的归一化分支修复，没有只在 Launcher、测试替身或响应展示层打补丁。
+- 显式停止反证按“自有字段 + 严格布尔 true”判断；`false/null/0/"true"` 均规范为未确认，继承字段不计入。缺省字段与 Y03 的明确失败契约保持分离。
+- 会话、事件、用量通过原 `makeResult` 数据流保留；事件仍经过 Launcher 的白名单和脱敏归一化，错误只带 `timeoutSeconds/abortSent/transportSettled/stopConfirmed/transportStatus`，不携带 Provider 原始响应。
+- 本轮只证明本地假传输、内置 API Adapter、真实 Launcher 和 SQLite 的故障注入行为，不证明真实 Provider 的远端停止、迟到响应或取消协议。
+- 生产 Adapter 仍为空、生产 verifier 仍为 `null`，真实模型/外部 MCP/原生 Subagent/真实凭证调用为 0；Schema 保持 v11，无新依赖或迁移。
+- 前三轮已记录的跨文件系统 TOCTOU、preflight 后到物理启动竞态和阶段 4/5 工作区/Supervisor 责任未在本轮重做或扩大。当前停在 3.5，等待独立复验。
