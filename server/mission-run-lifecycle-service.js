@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { stat } from 'node:fs/promises';
 import {
   canonicalJson, isJsonObject, normalizeStrictPermissionScope
 } from './mission-domain.js';
@@ -14,10 +13,10 @@ import {
   verificationArtifactSetDigest
 } from './run-lifecycle-policy.js';
 import {
-  prepareVerificationWorkspace, reconfirmPassedVerificationWorkspace
+  inspectRunWorkspaceRoot, prepareVerificationWorkspace,
+  reconfirmPassedVerificationWorkspace
 } from './run-verification-evidence.js';
 import { createRuntimeError, redactSecrets, safeDetails } from './runtime-errors.js';
-import { resolveContainedPath } from './security-policy.js';
 
 const MANAGERS = ['manager', 'admin'];
 const WORKERS = ['worker', 'manager', 'admin'];
@@ -331,18 +330,19 @@ export function createMissionRunLifecycleService({
     const baseCommit = text(input.baseCommit,'baseCommit',256);
     const mission = repository.getMission(trusted.projectId,missionId);
     if (!mission) throw lifecycleError('RUN_NOT_FOUND','Mission 不存在',{},404);
-    let workspacePath;
-    try {
-      workspacePath = await resolveContainedPath(
-        mission.workspaceRoot,input.worktreePath,'Run workspace'
-      );
-      if (!(await stat(workspacePath)).isDirectory()) {
-        throw new Error('workspace is not a directory');
-      }
-    } catch (error) {
-      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
-        error?.message || 'Run 工作区不存在、不可访问或超出 Mission 根');
+    const run = repository.getAgentRun({
+      projectId:trusted.projectId,missionId,id:runId
+    });
+    if (!run) throw lifecycleError('RUN_NOT_FOUND','Run 不存在',{},404);
+    const workspaceObservation = await inspectRunWorkspaceRoot({
+      mission, run, worktreePath:input.worktreePath
+    });
+    if (!workspaceObservation.valid) {
+      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', workspaceObservation.message, {
+        details: { reason: workspaceObservation.reason }
+      });
     }
+    const workspacePath = workspaceObservation.path;
     const repositoryInput = commandInput({ ...trusted, missionId },missionId,input,{
       runId,expectedVersion,worktreePath:workspacePath,branch,baseCommit
     });

@@ -175,9 +175,12 @@ export function classifyAdapterOutcome(result, { executorType, startedConfirmed 
   const baseDetails = {
     adapterStatus:status ?? null,
     exitCode:result?.exitCode ?? null,
-    exitSignal:result?.exitSignal ?? null,
-    stopConfirmed:false
+    exitSignal:result?.exitSignal ?? null
   };
+  const stopEvidencePresent = isJsonObject(existing?.details)
+    && Object.hasOwn(existing.details, 'stopConfirmed');
+  const stopNotConfirmed = stopEvidencePresent
+    && existing.details.stopConfirmed !== true;
   const errorValue = (fallbackCode,fallbackMessage,extra = {}) => ({
     code:existing?.code || fallbackCode,
     message:existing?.message || fallbackMessage,
@@ -232,6 +235,9 @@ export function classifyAdapterOutcome(result, { executorType, startedConfirmed 
     if (!startedConfirmed) {
       return uncertain(fallbackCode,fallbackMessage,'TERMINAL_FAILURE_WITHOUT_START_CONFIRMATION');
     }
+    if (stopNotConfirmed) {
+      return uncertain(fallbackCode,fallbackMessage,'STOP_NOT_CONFIRMED');
+    }
     return {
       disposition:'failed',
       error:errorValue(fallbackCode,fallbackMessage,{
@@ -244,6 +250,16 @@ export function classifyAdapterOutcome(result, { executorType, startedConfirmed 
       return uncertain('EXECUTION_UNCERTAIN',
         'Adapter 声明 exited，但退出码或信号不符合执行器契约',
         'EXIT_EVIDENCE_INCOMPLETE');
+    }
+    if (stopNotConfirmed) {
+      return uncertain('EXECUTION_UNCERTAIN',
+        'Adapter 报告退出但明确未确认停止，不能按正常退出结算',
+        'STOP_NOT_CONFIRMED');
+    }
+    if (!startedConfirmed) {
+      return uncertain('EXECUTION_UNCERTAIN',
+        'Adapter 报告退出但缺少服务端启动确认，不能直接结算为已退出',
+        'EXIT_WITHOUT_START_CONFIRMATION');
     }
     if (existing) {
       return {

@@ -768,6 +768,7 @@ function lifecycleErrorTaxonomyCase() {
     RATE_LIMITED:{ category:'rate_limit',retryable:true },
     RUN_TIMEOUT:{ category:'timeout',retryable:false },
     RUNTIME_CRASHED:{ category:'crash',retryable:false },
+    EXECUTOR_EXIT:{ category:'execution_exit',retryable:false,status:409 },
     RUNTIME_CAPABILITY_UNMET:{ category:'capability_unmet',retryable:false,status:409 },
     RUNTIME_BINDING_INVALID:{ category:'binding_invalid',retryable:false,status:409 },
     PERMISSION_DENIED:{ category:'permission_denied',retryable:false,status:403 },
@@ -1080,6 +1081,402 @@ async function adapterOutcomeAndExitEvidenceCase() {
   }
   console.log(
     `ok: F W01-W09 and ${verifiedScenarios} adapter outcome/exit cases preserve terminal evidence`
+  );
+}
+
+function settlementStats(setup, runId) {
+  const run = setup.repository.getAgentRun({
+    projectId:setup.projectId,missionId:setup.mission.id,id:runId
+  });
+  const dispatch = setup.repository.getRunDispatch({
+    projectId:setup.projectId,missionId:setup.mission.id,runId
+  });
+  const events = type => setup.repository.listRunEventsAfterCursor({
+    projectId:setup.projectId,missionId:setup.mission.id,runId,type,limit:200
+  });
+  return {
+    run,
+    dispatch,
+    permits:events('run.launch_requested').length,
+    exitEvents:events('executor.exited').length,
+    usageEvents:events('run.usage').length,
+    verifiedEvents:events('run.verified').length,
+    recoveryDecisions:setup.repository.listHumanDecisions({
+      projectId:setup.projectId,missionId:setup.mission.id,runId,
+      type:'run_recovery'
+    }).length
+  };
+}
+
+async function launchSettlementScenario({
+  name, executorType = 'api', started = true, processStatus, exitCode = null,
+  error = null, stopConfirmed = null, usage = null, throwError = false
+}) {
+  const identity = fixtureIdentity({ executorType });
+  const enforcement = createCountingAdapter().adapter.enforcement;
+  let calls = 0;
+  const adapter = {
+    identity,
+    requiredTools:[],
+    enforcement,
+    async execute(ctx) {
+      calls += 1;
+      const session = `settlement-${ctx.runId}`;
+      if (started) await ctx.onStarted({ runtimeSessionId:session,processId:null });
+      if (throwError) {
+        const thrown = Object.assign(new Error('fixture thrown timeout'), {
+          code:'RUN_TIMEOUT',
+          category:'timeout',
+          retryable:false,
+          details:stopConfirmed === null ? {} : { stopConfirmed },
+          started:true,
+          processStatus:'timed_out'
+        });
+        throw thrown;
+      }
+      const normalizedError = error === null ? null : {
+        code:error.code,
+        message:error.message,
+        details:stopConfirmed === null ? {} : { stopConfirmed }
+      };
+      return exitedResult(ctx.runId,started ? session : null,{
+        processStatus,exitCode,error:normalizedError,usage
+      });
+    }
+  };
+  const setup = createRunFixture({
+    name,identity,adapters:[adapter]
+  });
+  const prepared = await prepareRun(setup,setup.taskA,name);
+  const claimed = claimRun(setup,prepared.runId);
+  const request = {
+    runId:prepared.runId,expectedGeneration:claimed.generation,
+    idempotencyKey:`launch-${name}`
+  };
+  const result = await setup.launcher.launch(
+    workerAction(setup,'launch'),request
+  );
+  return { setup,prepared,claimed,request,result,calls:() => calls };
+}
+
+async function adapterSettlementAndUsageConsistencyCase() {
+  const timeoutError = { code:'RUN_TIMEOUT',message:'fixture timeout' };
+  const overBudget = {
+    tokens:301,cost_micros:3,wall_time_seconds:1,turns:1
+  };
+  const scenarios = [
+    {
+      name:'H-X01-clean', processStatus:'exited', exitCode:null,
+      expectedRun:'blocked', expectedDispatch:'exited', expectedFailure:null,
+      expectedExitEvents:1, expectedRecovery:0, expectedUsage:0,
+      expectedStarted:true, expectedError:null, expectedExitCode:null
+    },
+    {
+      name:'H-X02-nonzero', processStatus:'exited', exitCode:13,
+      expectedRun:'failed', expectedDispatch:'closed', expectedFailure:'EXECUTOR_EXIT',
+      expectedExitEvents:1, expectedRecovery:0, expectedUsage:0,
+      expectedStarted:true, expectedError:'EXECUTOR_EXIT', expectedExitCode:13
+    },
+    {
+      name:'H-X03-no-start', started:false, processStatus:'exited', exitCode:null,
+      expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'EXECUTION_UNCERTAIN', expectedExitEvents:0,
+      expectedRecovery:1, expectedUsage:0, expectedStarted:false,
+      expectedError:'EXECUTION_UNCERTAIN', expectedExitCode:null
+    },
+    {
+      name:'H-X04-timeout-confirmed', processStatus:'timed_out', error:timeoutError,
+      stopConfirmed:true, expectedRun:'failed', expectedDispatch:'closed',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:1, expectedRecovery:0,
+      expectedUsage:0, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:true, expectedExitCode:null
+    },
+    {
+      name:'H-X05-timeout-unconfirmed', processStatus:'timed_out', error:timeoutError,
+      stopConfirmed:false, expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:0, expectedRecovery:1,
+      expectedUsage:0, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:false, expectedExitCode:null
+    },
+    {
+      name:'H-W05-timeout-unspecified', processStatus:'timed_out', error:timeoutError,
+      stopConfirmed:null, expectedRun:'failed', expectedDispatch:'closed',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:1, expectedRecovery:0,
+      expectedUsage:0, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:null, expectedExitCode:null
+    },
+    {
+      name:'H-X07-only-over', processStatus:'exited', exitCode:null,
+      usage:overBudget, expectedRun:'failed', expectedDispatch:'closed',
+      expectedFailure:'BUDGET_EXHAUSTED', expectedExitEvents:1,
+      expectedRecovery:0, expectedUsage:1, expectedStarted:true,
+      expectedError:'BUDGET_EXHAUSTED', expectedBudget:true, expectedExitCode:null
+    },
+    {
+      name:'H-X08-cli-missing-code', executorType:'cli',
+      processStatus:'exited', exitCode:null, expectedRun:'blocked',
+      expectedDispatch:'uncertain', expectedFailure:'EXECUTION_UNCERTAIN',
+      expectedExitEvents:0, expectedRecovery:1, expectedUsage:0,
+      expectedStarted:true, expectedError:'EXECUTION_UNCERTAIN', expectedExitCode:null
+    },
+    {
+      name:'H-throw-timeout-unconfirmed', processStatus:'timed_out',
+      error:timeoutError, stopConfirmed:false, throwError:true,
+      expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:0, expectedRecovery:1,
+      expectedUsage:0, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:false, expectedExitCode:null
+    },
+    {
+      name:'H-throw-timeout-confirmed', processStatus:'timed_out',
+      error:timeoutError, stopConfirmed:true, throwError:true,
+      expectedRun:'failed', expectedDispatch:'closed',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:1, expectedRecovery:0,
+      expectedUsage:0, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:true, expectedExitCode:null
+    },
+    {
+      name:'H-timeout-confirmed-over', processStatus:'timed_out',
+      error:timeoutError, stopConfirmed:true, usage:overBudget,
+      expectedRun:'failed', expectedDispatch:'closed',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:1, expectedRecovery:0,
+      expectedUsage:1, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:true, expectedBudget:true, expectedExitCode:null
+    },
+    {
+      name:'H-timeout-unconfirmed-over', processStatus:'timed_out',
+      error:timeoutError, stopConfirmed:false, usage:overBudget,
+      expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'RUN_TIMEOUT', expectedExitEvents:0, expectedRecovery:1,
+      expectedUsage:1, expectedStarted:true, expectedError:'RUN_TIMEOUT',
+      expectedStop:false, expectedBudget:true, expectedExitCode:null
+    }
+  ];
+
+  for (const scenario of scenarios) {
+    const context = await launchSettlementScenario(scenario);
+    try {
+      const stats = settlementStats(context.setup,context.prepared.runId);
+      assert.equal(context.calls(),1,scenario.name);
+      assert.equal(stats.run.state,scenario.expectedRun,scenario.name);
+      assert.equal(stats.dispatch.status,scenario.expectedDispatch,scenario.name);
+      assert.equal(stats.run.failureCode,scenario.expectedFailure,scenario.name);
+      assert.equal(stats.exitEvents,scenario.expectedExitEvents,scenario.name);
+      assert.equal(stats.recoveryDecisions,scenario.expectedRecovery,scenario.name);
+      assert.equal(stats.usageEvents,scenario.expectedUsage,scenario.name);
+      assert.equal(stats.verifiedEvents,0,scenario.name);
+      assert.equal(stats.permits,1,scenario.name);
+      assert.equal(context.result.runState,stats.run.state,scenario.name);
+      assert.equal(context.result.dispatchStatus,stats.dispatch.status,scenario.name);
+      assert.equal(context.result.started,scenario.expectedStarted,scenario.name);
+      assert.equal(context.result.exitCode,scenario.expectedExitCode,scenario.name);
+      assert.equal(context.result.failureCode ?? null,scenario.expectedFailure,scenario.name);
+      assert.equal(context.result.error?.code ?? null,scenario.expectedError,scenario.name);
+      if (scenario.expectedStop !== undefined) {
+        if (scenario.expectedStop === null) {
+          assert.equal(Object.hasOwn(
+            context.result.error?.details || {},'stopConfirmed'
+          ),false,scenario.name);
+        } else {
+          assert.equal(context.result.error?.details?.stopConfirmed,
+            scenario.expectedStop,scenario.name);
+        }
+      }
+      if (scenario.expectedBudget) {
+        assert.equal(context.result.budgetExceeded?.exceeded,true,scenario.name);
+        assert.ok(context.result.budgetExceeded.items.some(item =>
+          item.budget === 'tokens'),scenario.name);
+      } else {
+        assert.equal(context.result.budgetExceeded ?? null,null,scenario.name);
+      }
+      if (scenario.name === 'H-X02-nonzero') {
+        const status = context.setup.lifecycle.status(
+          managerAction(context.setup,'status'),{
+            missionId:context.setup.mission.id,runId:context.prepared.runId
+          }
+        );
+        assert.equal(status.runState,'failed');
+        assert.equal(status.processStatus,'closed');
+        assert.equal(status.exitCode,13);
+        assert.equal(status.failureCode,'EXECUTOR_EXIT');
+      }
+      const replay = await context.setup.launcher.launch(
+        workerAction(context.setup,'launch'),context.request
+      );
+      assert.equal(replay.replayed,true,scenario.name);
+      assert.equal(replay.launchGranted,false,scenario.name);
+      assert.equal(context.calls(),1,scenario.name);
+      const afterReplay = settlementStats(context.setup,context.prepared.runId);
+      assert.equal(afterReplay.exitEvents,stats.exitEvents,scenario.name);
+      assert.equal(afterReplay.recoveryDecisions,stats.recoveryDecisions,scenario.name);
+      assert.equal(afterReplay.usageEvents,stats.usageEvents,scenario.name);
+    } finally {
+      context.setup.cleanup();
+    }
+  }
+
+  {
+    const context = await launchSettlementScenario({
+      name:'H-cancel-confirmed-over', processStatus:'cancelled',
+      exitCode:null, usage:overBudget
+    });
+    try {
+      const stats = settlementStats(context.setup,context.prepared.runId);
+      assert.equal(stats.run.state,'cancelled');
+      assert.equal(stats.dispatch.status,'closed');
+      assert.equal(stats.run.failureCode,'RUN_CANCELLED');
+      assert.equal(stats.exitEvents,0);
+      assert.equal(stats.recoveryDecisions,0);
+      assert.equal(stats.usageEvents,1);
+      assert.equal(context.result.runState,'cancelled');
+      assert.equal(context.result.failureCode,'RUN_CANCELLED');
+      assert.equal(context.result.error,null);
+      assert.equal(context.result.budgetExceeded?.exceeded,true);
+    } finally {
+      context.setup.cleanup();
+    }
+  }
+
+  {
+    const identity = fixtureIdentity({ executorType:'api' });
+    const enforcement = createCountingAdapter().adapter.enforcement;
+    let calls = 0;
+    const adapter = createApiAdapter({
+      identity,
+      enforcement,
+      requiresCredential:false,
+      request:async ({ signal }) => {
+        calls += 1;
+        await new Promise(resolve => signal.addEventListener('abort',resolve,{ once:true }));
+        return { processStatus:'exited',usage:overBudget };
+      },
+      decode:value => value
+    });
+    const setup = createRunFixture({
+      name:'H-X06-late-over',
+      identity,
+      adapters:[adapter],
+      workerExecutionPolicy:baseExecutionPolicy({ timeout_seconds:1 })
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'H-X06-late-over');
+      const claimed = claimRun(setup,prepared.runId);
+      const request = {
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-H-X06-late-over'
+      };
+      const result = await setup.launcher.launch(
+        workerAction(setup,'launch'),request
+      );
+      const stats = settlementStats(setup,prepared.runId);
+      assert.equal(calls,1);
+      assert.equal(stats.run.state,'blocked');
+      assert.equal(stats.dispatch.status,'uncertain');
+      assert.equal(stats.run.failureCode,'RUN_TIMEOUT');
+      assert.equal(stats.exitEvents,0);
+      assert.equal(stats.recoveryDecisions,1);
+      assert.equal(stats.usageEvents,1);
+      assert.equal(result.runState,'blocked');
+      assert.equal(result.dispatchStatus,'uncertain');
+      assert.equal(result.error.code,'RUN_TIMEOUT');
+      assert.equal(result.error.details.stopConfirmed,false);
+      assert.equal(result.usage.tokens,301);
+      assert.equal(result.budgetExceeded?.exceeded,true);
+      const replay = await setup.launcher.launch(
+        workerAction(setup,'launch'),request
+      );
+      assert.equal(replay.replayed,true);
+      assert.equal(calls,1);
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  for (const scenario of [
+    {
+      name:'H-exit-write-failure-recovers',
+      processStatus:'exited',
+      trigger:`CREATE TRIGGER inject_h_exit BEFORE INSERT ON run_events
+        WHEN NEW.type='executor.exited'
+        BEGIN SELECT RAISE(ABORT,'injected_h_exit'); END;`,
+      expectedRecorded:true,
+      expectedRun:'blocked',
+      expectedDispatch:'uncertain',
+      expectedRecovery:1
+    },
+    {
+      name:'H-uncertain-write-failure-truthful',
+      processStatus:'exited',
+      trigger:`CREATE TRIGGER inject_h_exit BEFORE INSERT ON run_events
+        WHEN NEW.type IN ('executor.exited','run.recovery_required')
+        BEGIN SELECT RAISE(ABORT,'injected_h_uncertain'); END;`,
+      expectedRecorded:false,
+      expectedRun:'running',
+      expectedDispatch:'running',
+      expectedRecovery:0
+    },
+    {
+      name:'H-failed-write-failure-recovers',
+      processStatus:'timed_out',
+      error:timeoutError,
+      stopConfirmed:true,
+      trigger:`CREATE TRIGGER inject_h_failed BEFORE INSERT ON run_events
+        WHEN NEW.type='executor.exited'
+        BEGIN SELECT RAISE(ABORT,'injected_h_failed'); END;`,
+      expectedRecorded:true,
+      expectedRun:'blocked',
+      expectedDispatch:'uncertain',
+      expectedRecovery:1
+    }
+  ]) {
+    const identity = fixtureIdentity({ executorType:'api' });
+    const enforcement = createCountingAdapter().adapter.enforcement;
+    let calls = 0;
+    const adapter = {
+      identity,
+      requiredTools:[],
+      enforcement,
+      async execute(ctx) {
+        calls += 1;
+        await ctx.onStarted({ runtimeSessionId:`failure-${ctx.runId}`,processId:null });
+        return exitedResult(ctx.runId,`failure-${ctx.runId}`,{
+          processStatus:scenario.processStatus,
+          exitCode:null,
+          error:scenario.error ? {
+            ...scenario.error,
+            details:{ stopConfirmed:scenario.stopConfirmed }
+          } : null
+        });
+      }
+    };
+    const setup = createRunFixture({
+      name:scenario.name,identity,adapters:[adapter]
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,scenario.name);
+      const claimed = claimRun(setup,prepared.runId);
+      setup.database.exec(scenario.trigger);
+      const result = await setup.launcher.launch(
+        workerAction(setup,'launch'),{
+          runId:prepared.runId,expectedGeneration:claimed.generation,
+          idempotencyKey:`launch-${scenario.name}`
+        }
+      );
+      const stats = settlementStats(setup,prepared.runId);
+      assert.equal(calls,1,scenario.name);
+      assert.equal(result.stateRecorded,scenario.expectedRecorded,scenario.name);
+      assert.equal(result.runState,scenario.expectedRun,scenario.name);
+      assert.equal(result.dispatchStatus,scenario.expectedDispatch,scenario.name);
+      assert.equal(stats.run.state,scenario.expectedRun,scenario.name);
+      assert.equal(stats.dispatch.status,scenario.expectedDispatch,scenario.name);
+      assert.equal(stats.exitEvents,0,scenario.name);
+      assert.equal(stats.recoveryDecisions,scenario.expectedRecovery,scenario.name);
+    } finally {
+      setup.cleanup();
+    }
+  }
+  console.log(
+    'ok: H settlement evidence, first-cause usage, nonzero response and persistence failure stay consistent'
   );
 }
 
@@ -2220,6 +2617,296 @@ async function verificationWorkspaceEvidenceCase() {
   );
 }
 
+async function launchWorkspaceRootBoundaryCase() {
+  {
+    let preflightCalls = 0;
+    const { adapter,counter } = createCountingAdapter({
+      execute:async () => {
+        throw new Error('shared Mission root must never execute');
+      }
+    });
+    adapter.preflight = async () => { preflightCalls += 1; };
+    const setup = createRunFixture({
+      name:'I-shared-mission-root-bind',adapters:[adapter]
+    });
+    try {
+      const created = setup.lifecycle.createExecutionRun(
+        managerAction(setup,'create-run'),{
+          missionId:setup.mission.id,taskId:setup.taskA.id,
+          idempotencyKey:'I-shared-bind-create'
+        }
+      );
+      await assert.rejects(setup.lifecycle.bindWorkspace(
+        managerAction(setup,'bind-workspace'),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:created.version,worktreePath:setup.root,
+          branch:`fixture/${created.runId}`,baseCommit:setup.mission.baseCommit,
+          idempotencyKey:'I-shared-bind'
+        }
+      ),{ code:'PATH_OUTSIDE_WORKSPACE' });
+      const run = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:created.runId
+      });
+      assert.equal(run.state,'pending');
+      assert.equal(run.worktreePath,null);
+      assert.equal(setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:created.runId
+      }),null);
+      assert.equal(preflightCalls,0);
+      assert.equal(counter.calls,0);
+      assert.equal(settlementStats(setup,created.runId).permits,0);
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    let preflightCalls = 0;
+    const { adapter,counter } = createCountingAdapter({
+      execute:async () => {
+        throw new Error('historically shared root must fail before execute');
+      }
+    });
+    adapter.preflight = async () => { preflightCalls += 1; };
+    const setup = createRunFixture({
+      name:'I-shared-mission-root-preflight',adapters:[adapter]
+    });
+    try {
+      const created = setup.lifecycle.createExecutionRun(
+        managerAction(setup,'create-run'),{
+          missionId:setup.mission.id,taskId:setup.taskA.id,
+          idempotencyKey:'I-shared-preflight-create'
+        }
+      );
+      const bound = setup.repository.bindRunWorkspaceCommand({
+        projectId:setup.projectId,missionId:setup.mission.id,actor:'owner',
+        idempotencyKey:'I-shared-preflight-bind',runId:created.runId,
+        expectedVersion:created.version,worktreePath:setup.root,
+        branch:`fixture/${created.runId}`,baseCommit:setup.mission.baseCommit
+      });
+      const queued = setup.lifecycle.enqueueExecutionRun(
+        managerAction(setup,'enqueue-run'),{
+          missionId:setup.mission.id,runId:created.runId,
+          expectedVersion:bound.version,idempotencyKey:'I-shared-preflight-enqueue'
+        }
+      );
+      const claimed = claimRun(
+        setup,created.runId,'worker','I-shared-preflight-claim'
+      );
+      await assert.rejects(setup.launcher.launch(
+        workerAction(setup,'launch'),{
+          runId:created.runId,expectedGeneration:claimed.generation,
+          idempotencyKey:'I-shared-preflight-launch'
+        }
+      ),{ code:'PATH_OUTSIDE_WORKSPACE' });
+      const stats = settlementStats(setup,created.runId);
+      assert.equal(stats.run.state,'dispatching');
+      assert.equal(stats.dispatch.status,'claimed');
+      assert.equal(stats.permits,0);
+      assert.equal(stats.exitEvents,0);
+      assert.equal(stats.recoveryDecisions,0);
+      assert.equal(preflightCalls,0);
+      assert.equal(counter.calls,0);
+      assert.equal(queued.status,'queued');
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    let preflightCalls = 0;
+    const { adapter,counter } = createCountingAdapter({
+      execute:async () => {
+        throw new Error('rebound root must fail before execute');
+      }
+    });
+    adapter.preflight = async () => { preflightCalls += 1; };
+    const setup = createRunFixture({
+      name:'I-rebound-after-claim',adapters:[adapter]
+    });
+    let link = null;
+    try {
+      const prepared = await prepareRun(
+        setup,setup.taskA,'I-rebound-tree'
+      );
+      const claimed = claimRun(setup,prepared.runId);
+      const sibling = path.join(setup.root,'different-worktree');
+      mkdirSync(sibling);
+      renameSync(prepared.worktree,`${prepared.worktree}-saved`);
+      link = prepared.worktree;
+      symlinkSync(sibling,link,directoryLinkType());
+      await assert.rejects(setup.launcher.launch(
+        workerAction(setup,'launch'),{
+          runId:prepared.runId,expectedGeneration:claimed.generation,
+          idempotencyKey:'I-rebound-launch'
+        }
+      ),{ code:'PATH_OUTSIDE_WORKSPACE' });
+      const stats = settlementStats(setup,prepared.runId);
+      assert.equal(stats.run.state,'dispatching');
+      assert.equal(stats.dispatch.status,'claimed');
+      assert.equal(stats.permits,0);
+      assert.equal(stats.exitEvents,0);
+      assert.equal(stats.recoveryDecisions,0);
+      assert.equal(preflightCalls,0);
+      assert.equal(counter.calls,0);
+    } finally {
+      if (link) {
+        try { unlinkSync(link); } catch { /* link already removed */ }
+      }
+      setup.cleanup();
+    }
+  }
+
+  {
+    let preflightCalls = 0;
+    const { adapter,counter } = createCountingAdapter({
+      execute:async () => {
+        throw new Error('preflight-replaced root must fail before execute');
+      }
+    });
+    const setup = createRunFixture({
+      name:'I-root-changed-during-preflight',adapters:[adapter]
+    });
+    let prepared = null;
+    adapter.preflight = async () => {
+      preflightCalls += 1;
+      renameSync(prepared.worktree,`${prepared.worktree}-saved`);
+      mkdirSync(prepared.worktree);
+    };
+    try {
+      prepared = await prepareRun(
+        setup,setup.taskA,'I-preflight-replaced-tree'
+      );
+      const claimed = claimRun(setup,prepared.runId);
+      await assert.rejects(setup.launcher.launch(
+        workerAction(setup,'launch'),{
+          runId:prepared.runId,expectedGeneration:claimed.generation,
+          idempotencyKey:'I-preflight-root-change'
+        }
+      ),error => error?.code === 'PATH_OUTSIDE_WORKSPACE'
+        && error?.details?.reason === 'RUN_ROOT_CHANGED_DURING_PREFLIGHT');
+      const stats = settlementStats(setup,prepared.runId);
+      assert.equal(stats.run.state,'dispatching');
+      assert.equal(stats.dispatch.status,'claimed');
+      assert.equal(stats.permits,0);
+      assert.equal(stats.exitEvents,0);
+      assert.equal(stats.recoveryDecisions,0);
+      assert.equal(preflightCalls,1);
+      assert.equal(counter.calls,0);
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    let preflightCalls = 0;
+    let actualWorkspace = null;
+    const { adapter,counter } = createCountingAdapter({
+      execute:async (ctx,{ session }) => {
+        actualWorkspace = ctx.workspacePath;
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','independent root output',
+          `artifact_${ctx.runId}`
+        );
+        await ctx.createArtifact(artifact);
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    adapter.preflight = async () => { preflightCalls += 1; };
+    const setup = createRunFixture({
+      name:'I-normal-independent-root',adapters:[adapter]
+    });
+    try {
+      const prepared = await prepareRun(
+        setup,setup.taskA,'I-normal-tree'
+      );
+      const claimed = claimRun(setup,prepared.runId);
+      const launched = await setup.launcher.launch(
+        workerAction(setup,'launch'),{
+          runId:prepared.runId,expectedGeneration:claimed.generation,
+          idempotencyKey:'I-normal-launch'
+        }
+      );
+      assert.equal(launched.runState,'blocked');
+      assert.equal(launched.dispatchStatus,'exited');
+      assert.equal(preflightCalls,1);
+      assert.equal(counter.calls,1);
+      assert.equal(actualWorkspace,prepared.worktree);
+      const verified = await setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedGeneration:claimed.generation,expectedAttempt:1,
+          verificationId:'I-normal-verify',idempotencyKey:'I-normal-verify'
+        }
+      );
+      assert.equal(verified.outcome,'passed');
+      assert.equal(settlementStats(setup,prepared.runId).run.state,'completed');
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    let preflightCalls = 0;
+    let actualWorkspace = null;
+    const { adapter,counter } = createCountingAdapter({
+      requiredTools:[],
+      execute:async (ctx,{ session }) => {
+        actualWorkspace = ctx.workspacePath;
+        return exitedResult(ctx.runId,session,{ exitCode:0 });
+      }
+    });
+    adapter.preflight = async () => { preflightCalls += 1; };
+    const setup = createRunFixture({
+      name:'I-read-only-mission-root-positive',adapters:[adapter]
+    });
+    try {
+      const created = setup.repository.createAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        runType:'verification',agentProfileId:setup.planner.id,
+        expectedProfileVersion:setup.planner.version,
+        logicalRunKey:'verification:I-read-only-positive',
+        workspaceMode:'read_only'
+      });
+      const bound = await setup.lifecycle.bindWorkspace(
+        managerAction(setup,'bind-workspace'),{
+          missionId:setup.mission.id,runId:created.id,
+          expectedVersion:created.version,worktreePath:setup.root,
+          branch:'fixture/read-only-positive',
+          baseCommit:setup.mission.baseCommit,
+          idempotencyKey:'I-read-only-bind'
+        }
+      );
+      const queued = setup.repository.enqueueRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,actor:'owner',
+        idempotencyKey:'I-read-only-enqueue',runId:created.id,
+        expectedVersion:bound.version
+      });
+      assert.equal(queued.status,'queued');
+      const claimed = claimRun(
+        setup,created.id,'worker','I-read-only-claim'
+      );
+      const launched = await setup.launcher.launch(
+        workerAction(setup,'launch'),{
+          runId:created.id,expectedGeneration:claimed.generation,
+          idempotencyKey:'I-read-only-launch'
+        }
+      );
+      assert.equal(launched.runState,'blocked');
+      assert.equal(launched.dispatchStatus,'exited');
+      assert.equal(preflightCalls,1);
+      assert.equal(counter.calls,1);
+      assert.equal(actualWorkspace,setup.root);
+      assert.equal(settlementStats(setup,created.id).permits,1);
+    } finally {
+      setup.cleanup();
+    }
+  }
+  console.log(
+    'ok: I shared workspace-root rule rejects shared/rebound/preflight swaps and preserves independent/read-only positives'
+  );
+}
+
 async function transactionFaultInjectionCase() {
   let verifierCalls = 0;
   const verifier = deterministicVerifier({
@@ -3138,10 +3825,12 @@ async function dispatchWorker() {
 async function main() {
   lifecycleErrorTaxonomyCase();
   await adapterOutcomeAndExitEvidenceCase();
+  await adapterSettlementAndUsageConsistencyCase();
   await trustedContextAndCancellationCase();
   await cancelScanBoundaryRaceCase();
   await artifactAuthorizationAndVerificationCase();
   await verificationWorkspaceEvidenceCase();
+  await launchWorkspaceRootBoundaryCase();
   await localProcessRestartCase();
   await enqueueFaultAndReplayCase();
   await staleAuthorityAndProfileCase();

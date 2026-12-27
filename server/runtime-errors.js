@@ -4,6 +4,7 @@ const TAXONOMY = Object.freeze({
   RATE_LIMITED: { category: 'rate_limit', retryable: true },
   RUN_TIMEOUT: { category: 'timeout', retryable: false },
   RUNTIME_CRASHED: { category: 'crash', retryable: false },
+  EXECUTOR_EXIT: { category: 'execution_exit', retryable: false, status: 409 },
   RUNTIME_CAPABILITY_UNMET: { category: 'capability_unmet', retryable: false, status: 409 },
   RUNTIME_BINDING_INVALID: { category: 'binding_invalid', retryable: false, status: 409 },
   RUNTIME_REQUIREMENTS_REQUIRED: { category: 'capability_unmet', retryable: false, status: 400 },

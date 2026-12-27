@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { stat } from 'node:fs/promises';
 import {
   canonicalJson, isJsonObject, normalizeStrictPermissionScope, PROFILE_CONFIG_VERSION,
   validateRuntimePolicy, validateStrictBudget
@@ -14,9 +13,12 @@ import {
 import {
   classifyRuntimeError, createRuntimeError, serializeRuntimeError
 } from './runtime-errors.js';
-import { assertWorkspacePermissions, resolveContainedPath } from './security-policy.js';
+import { assertWorkspacePermissions } from './security-policy.js';
 import { authorizeMissionRunRequest } from './mission-run-access.js';
 import { classifyAdapterOutcome } from './run-lifecycle-policy.js';
+import {
+  inspectRunWorkspaceRoot, sameRunWorkspaceRoot
+} from './run-verification-evidence.js';
 import {
   createSubagentBudgetController, evaluateSubagentPolicy
 } from './subagent-policy.js';
@@ -382,17 +384,13 @@ export function createMissionRunLauncher({
       parentPermission: permissionScope
     });
 
-    const missionRoot = mission.workspaceRoot;
-    const mode = run.workspaceMode;
-    const rawWorkspace = mode === 'read_only' ? missionRoot : run.worktreePath;
-    if (!missionRoot || !rawWorkspace) {
-      throw createRuntimeError('WORKSPACE_REQUIRED', 'Run 缺少受管工作区');
+    const workspaceObservation = await inspectRunWorkspaceRoot({ mission, run });
+    if (!workspaceObservation.valid) {
+      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', workspaceObservation.message, {
+        details: { reason: workspaceObservation.reason }
+      });
     }
-    const workspacePath = await resolveContainedPath(missionRoot, rawWorkspace, 'Run workspace');
-    let workspaceInfo;
-    try { workspaceInfo = await stat(workspacePath); }
-    catch { throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', 'Run 工作区不存在或不可访问'); }
-    if (!workspaceInfo.isDirectory()) throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', 'Run 工作区不是目录');
+    const workspacePath = workspaceObservation.path;
 
     const credentialBinding = {
       projectId: trusted.projectId,
@@ -432,7 +430,8 @@ export function createMissionRunLauncher({
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
-      workspacePath, credentialBinding, credentialRef, policy: effectiveCapabilities,
+      workspacePath, workspaceObservation, credentialBinding, credentialRef,
+      policy: effectiveCapabilities,
       boundPolicy
     };
   }
@@ -471,13 +470,16 @@ export function createMissionRunLauncher({
       runState: stateRecorded ? 'blocked' : null,
       dispatchStatus: stateRecorded ? 'uncertain' : null,
       error: serialized,
+      failureCode: serialized.code,
       verification: { status: 'pending', passed: false, independent: false }
     };
   }
 
-  async function markUncertain(input, plan, error, visibleResult = null) {
+  async function markUncertain(input, plan, error, visibleResult = null, started = true) {
     const serialized = safeErrorMessage(error);
     let recorded = true;
+    let persistedRunState = null;
+    let persistedDispatchStatus = null;
     try {
       await Promise.resolve(repository.markRunUncertain({
         projectId: input.projectId,
@@ -491,9 +493,24 @@ export function createMissionRunLauncher({
       }));
     } catch {
       recorded = false;
+      try {
+        const persistedRun = repository.getAgentRun({
+          projectId: input.projectId, missionId: input.missionId, id: plan.run.id
+        });
+        const persistedDispatch = repository.getRunDispatch({
+          projectId: input.projectId, missionId: input.missionId, runId: plan.run.id
+        });
+        persistedRunState = persistedRun?.state ?? null;
+        persistedDispatchStatus = persistedDispatch?.status ?? null;
+      } catch {
+        // The original write failure remains authoritative.
+      }
     }
     const runtimeSessionId = visibleResult?.runtimeSessionId ?? null;
     const processId = visibleResult?.processId ?? null;
+    const reportedStarted = visibleResult && Object.hasOwn(visibleResult, 'started')
+      ? visibleResult.started === true
+      : started === true;
     return {
       runId: plan.run.id,
       runtimeSessionId,
@@ -501,9 +518,9 @@ export function createMissionRunLauncher({
       processStatus: 'unknown',
       exitCode: null,
       exitSignal: visibleResult?.exitSignal ?? null,
-      started: true,
-      runState: 'blocked',
-      dispatchStatus: recorded ? 'uncertain' : null,
+      started: reportedStarted,
+      runState: recorded ? 'blocked' : persistedRunState,
+      dispatchStatus: recorded ? 'uncertain' : persistedDispatchStatus,
       stateRecorded: recorded,
       availability: {
         processId: processId !== null,
@@ -514,7 +531,9 @@ export function createMissionRunLauncher({
         runtimeAgentId:event.runtimeAgentId ?? null
       })),
       error: serialized,
+      failureCode: serialized.code,
       usage: visibleResult?.usage ?? null,
+      budgetExceeded: visibleResult?.budgetExceeded ?? null,
       logRef: visibleResult?.logRef ?? null,
       verification: { status: 'pending', passed: false, independent: false }
     };
@@ -546,6 +565,20 @@ export function createMissionRunLauncher({
       return replayLaunchResult(request.runId, replay);
     }
     const plan = await preflight(trusted, request);
+    const currentWorkspace = await inspectRunWorkspaceRoot({
+      mission: plan.mission, run: plan.run
+    });
+    if (!currentWorkspace.valid) {
+      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', currentWorkspace.message, {
+        details: { reason: currentWorkspace.reason }
+      });
+    }
+    if (!sameRunWorkspaceRoot(plan.workspaceObservation, currentWorkspace)) {
+      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
+        'Run 工作区在 preflight 期间被替换，拒绝发放启动许可', {
+          details: { reason: 'RUN_ROOT_CHANGED_DURING_PREFLIGHT' }
+        });
+    }
 
     const permit = repository.beginRunLaunch(launchInput);
     if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
@@ -822,19 +855,37 @@ export function createMissionRunLauncher({
         rawResult = await plan.adapter.execute(executionContext);
       } catch (error) {
         const classified = classifyRuntimeError(error, 'RUNTIME_CRASHED', secrets);
-        if (!error?.started && !startedConfirmed) {
+        const reportedStarted = error?.started === true || startedConfirmed;
+        if (!reportedStarted) {
           return await postLaunchFailure({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
           }, plan, classified);
         }
-        if (!['crashed','timed_out'].includes(error?.processStatus)
-            || classified.code === 'CANCEL_NOT_CONFIRMED'
-            || classified.code === 'START_CONFIRMATION_FAILED') {
+        const errorStatus = typeof error?.processStatus === 'string'
+          ? error.processStatus : 'unknown';
+        const errorExitCode = Number.isSafeInteger(error?.exitCode)
+          ? error.exitCode : null;
+        const errorExitSignal = typeof error?.exitSignal === 'string'
+          ? error.exitSignal : null;
+        const outcome = classifyAdapterOutcome({
+          processStatus: errorStatus,
+          exitCode: errorExitCode,
+          exitSignal: errorExitSignal,
+          error: serializeRuntimeError(classified)
+        }, {
+          executorType: plan.run.executorType,
+          startedConfirmed: reportedStarted
+        });
+        const outcomeError = outcome.error
+          ? createRuntimeError(outcome.error.code, outcome.error.message, {
+            details: outcome.error.details
+          }) : classified;
+        if (outcome.disposition !== 'failed') {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, classified);
+          }, plan, outcomeError, null, reportedStarted);
         }
-        const normalizedError = serializeRuntimeError(classified);
+        const normalizedError = serializeRuntimeError(outcomeError);
         try {
           const terminal = repository.recordFailedRun({
             ...ids,
@@ -844,29 +895,32 @@ export function createMissionRunLauncher({
             idempotencyKey: commandKey('failed', plan.run.id, request.expectedGeneration),
             failureCode: normalizedError.code,
             failureSummary: normalizedError.message,
-            exitCode: null
+            exitCode: errorExitCode
           });
           return clientResult(plan.run.id, {
-            started: true,
+            started: reportedStarted,
             runtimeSessionId: activeEntry.sessionId,
             processId: activeEntry.processId,
-            processStatus: 'crashed',
-            exitCode: null,
+            processStatus: errorStatus,
+            exitCode: errorExitCode,
+            exitSignal: errorExitSignal,
             error: normalizedError,
+            failureCode: normalizedError.code,
+            failurePolicy: terminal.failurePolicy ?? null,
             runState: 'failed',
             dispatchStatus: terminal.status
           }, secrets);
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, recordError);
+          }, plan, recordError, null, reportedStarted);
         }
       }
       await subagentEventQueue;
       if (subagentEventError) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, subagentEventError);
+        }, plan, subagentEventError, null, startedConfirmed);
       }
 
       let result;
@@ -879,7 +933,7 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, error);
+        }, plan, error, null, startedConfirmed);
       }
       activeEntry.sessionId = result.runtimeSessionId ?? activeEntry.sessionId;
       activeEntry.processId = result.processId ?? activeEntry.processId;
@@ -918,6 +972,7 @@ export function createMissionRunLauncher({
         }
       }
 
+      let budgetExceeded = null;
       try {
         await emitEvents(result.events, true);
         let usage = null;
@@ -967,12 +1022,19 @@ export function createMissionRunLauncher({
             }
           }
           if (exceeded.length) {
-            result.error = serializeRuntimeError(createRuntimeError(
-              'BUDGET_EXHAUSTED', 'Adapter 报告的用量超过 Run 或 Mission 预算',
-              { details: exceeded[0] }
-            ));
+            budgetExceeded = { exceeded:true, items:exceeded };
+            result.budgetExceeded = budgetExceeded;
+            const causeAlreadyLocked = result.error !== null
+              || ['timed_out','crashed','cancelled'].includes(result.processStatus);
+            if (!causeAlreadyLocked) {
+              result.error = serializeRuntimeError(createRuntimeError(
+                'BUDGET_EXHAUSTED', 'Adapter 报告的用量超过 Run 或 Mission 预算',
+                { details: exceeded[0] }
+              ));
+            }
           }
         }
+        if (budgetExceeded === null) result.budgetExceeded = null;
       } catch (error) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
@@ -998,54 +1060,90 @@ export function createMissionRunLauncher({
         }, plan, outcomeError);
       }
       if (outcome.disposition === 'cancelled') {
-        const terminal = repository.confirmRunCancellation({
-          ...ids,
-          runId: plan.run.id,
-          actor: trusted.actor,
-          expectedGeneration: request.expectedGeneration,
-          idempotencyKey: commandKey('cancelled', plan.run.id, request.expectedGeneration)
-        });
-        return clientResult(plan.run.id, {
-          ...result,
-          runState: 'cancelled',
-          dispatchStatus: terminal.status
-        }, secrets);
+        try {
+          const terminal = repository.confirmRunCancellation({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey('cancelled', plan.run.id, request.expectedGeneration)
+          });
+          return clientResult(plan.run.id, {
+            ...result,
+            failureCode:'RUN_CANCELLED',
+            runState: 'cancelled',
+            dispatchStatus: terminal.status
+          }, secrets);
+        } catch (recordError) {
+          return await markUncertain({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration
+          }, plan, recordError, result, startedConfirmed);
+        }
       }
       if (outcome.disposition === 'failed') {
-        const terminal = repository.recordFailedRun({
-          ...ids,
-          runId: plan.run.id,
-          actor: trusted.actor,
-          expectedGeneration: request.expectedGeneration,
-          idempotencyKey: commandKey('failed', plan.run.id, request.expectedGeneration),
-          failureCode: outcomeError.code,
-          failureSummary: outcomeError.message,
-          exitCode: result.exitCode
-        });
-        return clientResult(plan.run.id, {
-          ...result,
-          error: serializeRuntimeError(outcomeError),
-          runState: 'failed',
-          dispatchStatus: terminal.status
-        }, secrets);
+        try {
+          const terminal = repository.recordFailedRun({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey('failed', plan.run.id, request.expectedGeneration),
+            failureCode: outcomeError.code,
+            failureSummary: outcomeError.message,
+            exitCode: result.exitCode
+          });
+          return clientResult(plan.run.id, {
+            ...result,
+            error: serializeRuntimeError(outcomeError),
+            failureCode: outcomeError.code,
+            failurePolicy: terminal.failurePolicy ?? null,
+            runState: 'failed',
+            dispatchStatus: terminal.status
+          }, secrets);
+        } catch (recordError) {
+          return await markUncertain({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration
+          }, plan, recordError, result, startedConfirmed);
+        }
       }
 
       // Only conforming terminal exit evidence reaches this branch. Exit code 0
       // (or an API's unavailable exit code) still requires independent
       // verification and therefore remains blocked/exited.
-      const terminal = repository.recordRunExit({
-        ...ids,
-        runId: plan.run.id,
-        actor: trusted.actor,
-        expectedGeneration: request.expectedGeneration,
-        idempotencyKey: commandKey('exit', plan.run.id, request.expectedGeneration),
-        exitCode: result.exitCode
-      });
-      return clientResult(plan.run.id, {
-        ...result,
-        runState: 'blocked',
-        dispatchStatus: terminal.status
-      }, secrets);
+      try {
+        const terminal = repository.recordRunExit({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration,
+          idempotencyKey: commandKey('exit', plan.run.id, request.expectedGeneration),
+          exitCode: result.exitCode
+        });
+        if (terminal.status === 'closed') {
+          const exitError = createRuntimeError(
+            'EXECUTOR_EXIT', '执行器以非零退出码结束', {
+              details: { exitCode: result.exitCode }
+            }
+          );
+          return clientResult(plan.run.id, {
+            ...result,
+            error: serializeRuntimeError(exitError),
+            failureCode: 'EXECUTOR_EXIT',
+            failurePolicy: terminal.failurePolicy ?? null,
+            runState: 'failed',
+            dispatchStatus: terminal.status
+          }, secrets);
+        }
+        return clientResult(plan.run.id, {
+          ...result,
+          runState: 'blocked',
+          dispatchStatus: terminal.status
+        }, secrets);
+      } catch (recordError) {
+        return await markUncertain({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan, recordError, result, startedConfirmed);
+      }
     } finally {
       credential = null;
       secrets.length = 0;
@@ -1097,7 +1195,10 @@ export function createMissionRunLauncher({
         runtimeAgentId: event.runtimeAgentId ?? null
       })),
       error: value.error ?? null,
+      failureCode: value.failureCode ?? null,
+      failurePolicy: value.failurePolicy ?? null,
       usage: value.usage ?? null,
+      budgetExceeded: value.budgetExceeded ?? null,
       verification: { status: 'pending', passed: false, independent: false }
     };
   }

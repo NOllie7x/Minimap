@@ -66,41 +66,51 @@ function artifactFields(artifact) {
   };
 }
 
-async function observeBoundRoot({ mission, run }) {
-  const missionRoot = mission.workspaceRoot ?? mission.workspace_root;
+export async function inspectRunWorkspaceRoot({ mission, run, worktreePath = null }) {
+  const invalid = (reason, message) => ({ valid:false, reason, message });
+  const missionRoot = mission?.workspaceRoot ?? mission?.workspace_root;
   if (typeof missionRoot !== 'string' || !path.isAbsolute(missionRoot)) {
-    throw workspaceInvalid('Mission 缺少可用于验证的绝对工作区根', 'MISSION_ROOT_INVALID');
+    return invalid('MISSION_ROOT_INVALID', 'Mission 缺少可用于证明归属的绝对工作区根');
   }
   const missionRootLexical = path.resolve(missionRoot);
   let missionRootLink;
   try {
     missionRootLink = await lstat(missionRootLexical);
   } catch {
-    throw workspaceInvalid('Mission 工作区根不存在或不可访问', 'MISSION_ROOT_MISSING');
+    return invalid('MISSION_ROOT_MISSING', 'Mission 工作区根不存在或不可访问');
   }
   if (missionRootLink.isSymbolicLink()) {
-    throw workspaceInvalid('Mission 工作区根不能通过链接替代', 'MISSION_ROOT_LINK');
+    return invalid('MISSION_ROOT_LINK', 'Mission 工作区根不能通过链接替代');
   }
   let missionRootReal;
   try {
     missionRootReal = await realpath(missionRootLexical);
   } catch {
-    throw workspaceInvalid('Mission 工作区根无法安全解析', 'MISSION_ROOT_UNRESOLVABLE');
+    return invalid('MISSION_ROOT_UNRESOLVABLE', 'Mission 工作区根无法安全解析');
   }
   if (!samePath(missionRootReal, missionRootLexical)) {
-    throw workspaceInvalid('Mission 工作区根的真实身份与绑定路径不一致', 'MISSION_ROOT_REBOUND');
+    return invalid('MISSION_ROOT_REBOUND', 'Mission 工作区根的真实身份与绑定路径不一致');
   }
 
-  const workspaceMode = run.workspaceMode ?? run.workspace_mode;
-  const rawRoot = workspaceMode === 'read_only'
-    ? missionRootLexical
-    : (run.worktreePath ?? run.worktree_path);
-  if (typeof rawRoot !== 'string' || !path.isAbsolute(rawRoot)) {
-    throw workspaceInvalid('Run 缺少已绑定的绝对工作区路径', 'RUN_ROOT_INVALID');
+  const workspaceMode = run?.workspaceMode ?? run?.workspace_mode;
+  const candidate = worktreePath !== null
+    ? worktreePath
+    : (workspaceMode === 'read_only'
+      ? missionRootLexical
+      : (run?.worktreePath ?? run?.worktree_path));
+  if (typeof candidate !== 'string' || !candidate) {
+    return invalid('RUN_ROOT_INVALID', 'Run 缺少已绑定的工作区路径');
   }
-  const rootLexical = path.resolve(rawRoot);
+  let rootLexical;
+  if (path.isAbsolute(candidate)) {
+    rootLexical = path.resolve(candidate);
+  } else if (worktreePath !== null) {
+    rootLexical = path.resolve(missionRootLexical, candidate);
+  } else {
+    return invalid('RUN_ROOT_INVALID', 'Run 绑定的工作区路径必须是绝对路径');
+  }
   if (workspaceMode !== 'read_only' && samePath(rootLexical, missionRootLexical)) {
-    throw workspaceInvalid('可写 Run 不能直接以 Mission 根作为独立工作区', 'RUN_ROOT_SHARED');
+    return invalid('RUN_ROOT_SHARED', '可写 Run 不能直接以 Mission 根作为独立工作区');
   }
 
   let resolvedRoot;
@@ -109,34 +119,52 @@ async function observeBoundRoot({ mission, run }) {
       missionRootLexical, rootLexical, 'verification workspace'
     );
   } catch {
-    throw workspaceInvalid('Run 工作区不存在、越出 Mission 或无法安全解析',
-      'RUN_ROOT_NOT_CONTAINED');
+    return invalid('RUN_ROOT_NOT_CONTAINED',
+      'Run 工作区不存在、越出 Mission 或无法安全解析');
   }
   if (!samePath(resolvedRoot, rootLexical)) {
-    throw workspaceInvalid('Run 工作区被链接或替换到其他位置', 'RUN_ROOT_REBOUND');
+    return invalid('RUN_ROOT_REBOUND', 'Run 工作区被链接或替换到其他位置');
   }
 
   let rootLink;
   try {
     rootLink = await lstat(rootLexical);
   } catch {
-    throw workspaceInvalid('Run 工作区不存在或不可访问', 'RUN_ROOT_MISSING');
+    return invalid('RUN_ROOT_MISSING', 'Run 工作区不存在或不可访问');
   }
   if (rootLink.isSymbolicLink()) {
-    throw workspaceInvalid('Run 工作区不能通过链接替代', 'RUN_ROOT_LINK');
+    return invalid('RUN_ROOT_LINK', 'Run 工作区不能通过链接替代');
   }
   let rootInfo;
   try {
     rootInfo = await stat(rootLexical, { bigint: true });
   } catch {
-    throw workspaceInvalid('Run 工作区无法读取身份', 'RUN_ROOT_UNREADABLE');
+    return invalid('RUN_ROOT_UNREADABLE', 'Run 工作区无法读取身份');
   }
   if (!rootInfo.isDirectory()) {
-    throw workspaceInvalid('Run 工作区不是目录', 'RUN_ROOT_NOT_DIRECTORY');
+    return invalid('RUN_ROOT_NOT_DIRECTORY', 'Run 工作区不是目录');
   }
   return {
+    valid: true,
     path: rootLexical,
     identity: directoryIdentity(rootInfo)
+  };
+}
+
+export function sameRunWorkspaceRoot(left, right) {
+  return Boolean(left?.valid && right?.valid
+    && samePath(left.path, right.path)
+    && sameIdentity(left.identity, right.identity));
+}
+
+async function observeBoundRoot({ mission, run }) {
+  const observed = await inspectRunWorkspaceRoot({ mission, run });
+  if (!observed.valid) {
+    throw workspaceInvalid(observed.message, observed.reason);
+  }
+  return {
+    path: observed.path,
+    identity: observed.identity
   };
 }
 
