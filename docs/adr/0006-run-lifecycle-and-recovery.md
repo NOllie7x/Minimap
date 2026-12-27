@@ -4,7 +4,7 @@
 >
 > 日期：2026-12-27
 >
-> 起点：`e2bfca1`；首次独立复验基线 `3a4f99d`；定向返修代码 `4cae1b3`；Schema v11
+> 起点：`e2bfca1`；首次独立复验基线 `3a4f99d`；首次返修代码 `4cae1b3`；第二次复验基线 `9798681`；第二轮返修代码 `b2443d8`；Schema v11
 >
 > 关联：[Run 生命周期与恢复报告](../run-lifecycle-recovery-report.md)、[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §4.4–§4.5、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)
 
@@ -140,6 +140,17 @@ Windows `createCliAdapter` 不再通过 `taskkill /T` 或根进程 `exitCode` �
 
 helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时目录，不使用 shell、外部依赖或用户配置。独立 `process-tree.js` ownership-token 工具保留为测试观察器；不以“扫描到空”替代 Job 边界确认。
 
+### 13. 第二次独立复验后的结果判定与验证归属
+
+1. 所有 Adapter 返回结果统一经过 `classifyAdapterOutcome()`。`started`、`running` 和 `unknown` 不是停止证据；调用函数已经返回也不能自动满足终态契约。没有持久接管协议时进入 `blocked/uncertain`，保留 Session、PID、用量、日志和恢复决定，不产生 `executor.exited`，不释放名额。
+2. `crashed`、`timed_out` 和 API 的失败别名没有 error 时，仍按已确认启动和明确终止状态结算；未确认启动时保持 uncertain。`failed_to_start` 与已确认启动冲突时同样保守核实。只有明确退出、无信号并符合执行器契约的结果才能进入 `blocked/exited`；API 可保留 `exitCode:null`，CLI 缺整数退出码保持 uncertain。明确非零退出按既有失败策略关闭，不自动重试。
+3. 统一错误重建保留 Adapter 已给出的可信详情，例如 `stopConfirmed:true`，不能用统一兜底值覆盖更早停止证据。非终态结果即使带预算错误或其他 error，也不能被直接关闭为失败终态。
+4. 独立验证前从数据库重建当前 Mission、Task、Workstream、Run/Attempt/generation、退出事件、Artifact 和 Workstream 收窄后的有效执行策略。Mission 根与 Run 工作区必须存在、为目录且词法路径等于当前真实路径；Run 工作区不能直接复用 Mission 根。产物 `relative_path` 必须先通过规范路径与写范围，再证明真实目标等于规范词法目标；父目录 Junction、失效链接、目录替代、越界和兄弟目录重定向全部拒绝。
+5. 验证前建立文件基线，流式读取 64 KiB 分块并分别计算身份和 SHA-256；单文件与合计预算有上限，超过上限只能失败关闭。回调期间工作区换名/替换、文件内容改变、同路径目录重建或路径重定向时，服务端负面事实优先于 verifier 自报的 `available/accepted/passed`。
+6. 只有拟返回 `passed` 的结果需要在回调后再次核对根、父目录、文件身份和摘要；明确 verifier `failed` 仍按原策略关闭。任何文件读取和外部 verifier 调用都发生在 SQLite 写事务外。
+7. 最终 `recordRunVerification` 写事务接收服务端生成的 `verificationBaseline`，在更新 Artifact 前重新比对 Run 版本/状态、Attempt、generation、Dispatch、退出事件和持久 Artifact 集合摘要。回调期间 Artifact 集合或验证状态漂移、或者已有非 pending Artifact，拒绝整个事务；状态、Artifact 验证、事件和回执继续原子提交/回滚。
+8. 文件系统到数据库提交之间的跨系统 TOCTOU 无法由 SQLite 消除；本阶段不宣称跨系统原子或 OS 沙箱，阶段 4 Worktree Manager 才负责更强的工作区身份创建与隔离绑定。
+
 ## 被拒绝的方案
 
 - **把任务写入权限直接传给 Run**：Profile 的全部权限可能远大于单个 Workstream；拒绝。执行策略必须取交集。
@@ -152,6 +163,9 @@ helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时
 - **把根进程自然退出当成取消成功**：拒绝。Job 结果必须区分 `exited-confirmed` 与 `stopped-confirmed`。
 - **重启扫描发现 queued/claimed 就自动启动**：阶段 5 之前没有常驻调度与预算编排；拒绝。扫描只分类和建议。
 - **允许历史 v2.1 或夹具 `lifecycleManaged:false` 启动新 execution Run**：拒绝。历史保持可读，新授权必须来自当前 v2.2 事实。
+- **把 `started/running/unknown` 或 Adapter 函数返回当作进程结束**：拒绝。没有停止证据就进入 uncertain，保留名额与恢复路径。
+- **相信 verifier 自报通过即可越过当前目录和文件身份**：拒绝。拟通过结果必须重新证明根、父目录、文件和摘要未变。
+- **在 SQLite 写事务里读取大文件或等待外部 verifier**：拒绝。文件基线消费在事务外，事务内只复核可序列化的数据库身份与摘要基线。
 
 ## 后果
 

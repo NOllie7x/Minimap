@@ -1,6 +1,6 @@
 # Minimap v0.3 阶段 3.4–3.5 Agent Run 生命周期与重启恢复报告
 
-**当前结论（首次定向返修开发自测，等待独立复验）：** 首次开发起点为 `e2bfca1f462fd6a6579da093842c63c9e6ef53a3`，首次代码提交为 `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c`，首次文档提交为 `3a4f99de4c4d0c02b5b21283d187b51aadf3553a`。首席架构师首次独立复验在该 HEAD 上确认外部定向场景 5/17、12 项失败；本轮返修代码提交为 `4cae1b3b24cc5d6d0db823bd92a2d1d9172fe09c`，修后同一外部脚本 17/17、退出码 0，`npm.cmd test` 仍为 31/31。§4.4 L01～L12、§4.5 H01～H08 与 J01～J10 保持本地开发自测；A～E 的独立复验发现均已有仓内回归，但本结论不是架构师复验或产品验收，也不表示真实模型、外部 MCP、生产 Adapter、真实 Subagent 或远端 Runtime 停止已经验证。
+**当前结论（第二次独立复验定向返修开发自测，等待独立复验）：** 阶段起点为 `979868134630af2ffb040fb0d01c95907b2675ff`。首席架构师在 V01～V17 已通过的基础上，新增 W01～W15 后从 `6/15` 定位到 F“Adapter 非终态/失败状态被误写为正常待验收退出”和 G“验证前后工作区及产物归属证据失效”两个 P1 问题。返修代码提交为 `b2443d8b6837a69fb50a43150b7f9bfe008de7fa`，修后原样外部脚本 V01～V17 为 `17/17`、W01～W15 为 `15/15`，`npm.cmd test` 保持 31/31。首次返修 `4cae1b3b24cc5d6d0db823bd92a2d1d9172fe09c` 与 A～E 历史保留在第十一节；本结论仍只是实施者自测，不等同于架构师独立复验或产品验收。真实模型、真实外部 MCP、原生 Subagent、生产 Adapter/verifier 和远端 Runtime 停止均未验证。
 
 Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产独立 verifier 仍为 `null`，本轮真实模型、真实外部 MCP、原生 Subagent 和真实人工审批调用次数为 0。所有测试只使用临时数据库、临时工作区、回环 HTTP、可控 Node 子进程、测试矩阵或确定性替身。
 
@@ -303,3 +303,103 @@ git diff --check e2bfca1..b6811ce
 - 真实 Windows provider 进程树、真实 Session 重连、真实外部 MCP、真实原生 Subagent 均未在本轮调用；
 - 普通文件 symlink 因宿主策略不可创建，安全套件以 Junction 覆盖；两者验收边界继续分开；
 - 阶段 4 Worktree Manager、阶段 5 Scheduler/Run Supervisor、阶段 8 真实 Worker/Provider 接线仍从本报告之后开始。
+
+## 十二、第二次独立复验与 F、G 定向返修
+
+### 12.1 基线、边界与外部证据
+
+- 第二次复验基线：`979868134630af2ffb040fb0d01c95907b2675ff`；本章代码提交：`b2443d8b6837a69fb50a43150b7f9bfe008de7fa`；文档提交为本报告提交后的最终 HEAD，不在文档内自引用。
+- 环境：Windows / Node.js `v24.18.0` / npm `11.16.0` / Git `2.56.1.windows.1`。
+- Schema 保持 v11，没有新迁移；生产 Adapter 注册表仍为空，生产 verifier 仍为 `null`，真实 Provider、外部 MCP、原生 Subagent 和真实执行器调用均为 0。
+- `R35-independent-v1.mjs` SHA-256 `74E178E230F16151EAFEA10B9D21EE28AEC0ADB5BED219C9825060568B368FB5`，修前 `17/17`，修后 `17/17`，未修改脚本。
+- `R35-independent-v2.mjs` SHA-256 `D97392CD20CE703A0DF2F116AB29CBFFC39F815717D8C1D3DFE6328976E68738`，修前 `6/15`（9 项失败，退出码 1），修后 `15/15`（失败 0，退出码 0），未修改脚本。
+- 本章将 F、G 分成两段：F 只统一 Adapter 最终结果、退出事实和恢复链；G 只补验证前工作区/产物归属、回调后复核及最终事务证据基线。没有重做 A～E，没有进入阶段 4。
+
+### 12.2 F：统一可信执行结果与退出事实
+
+实现入口：
+
+- `server/run-lifecycle-policy.js: exitEvidenceConforms/classifyAdapterOutcome`：所有内置、可注入和计数 Adapter 的结果统一经过一个服务端 disposition。`started/running/unknown` 只能是中间事实，调用返回但缺少停止证据时进入 `uncertain`；`crashed/timed_out/failed` 的别名只有在启动已确认且失败终止证据明确时才进入 `failed`；`failed_to_start` 与已确认启动冲突时保守核实；`exited` 必须无信号并符合执行器契约，API 保留 `exitCode:null`，CLI 缺整数退出码时保守核实。
+- `server/mission-run-launcher.js: markUncertain/launch`：只有 `record_exit` disposition 才写 `recordRunExit`；非终态、退出证据缺失、启动证据冲突或取消未确认走 `markRunUncertain`，保留 Runtime Session、PID、事件、用量和日志引用，不产生 `executor.exited`，不自动重试，不释放 `uncertain` 名额。
+- 已明确失败终止的 `crashed/timed_out` 和带错误结论的 `exited` 走 `recordFailedRun`；明确非零退出依据既有策略关闭为 `failed/closed`；取消继续经过可信停止确认。首因和已有错误详情不被后到状态覆盖，`stopConfirmed:true` 等证据保持。
+- 现有错误码保持稳定：非终态/冲突为 `EXECUTION_UNCERTAIN`，崩溃 `RUNTIME_CRASHED`，超时 `RUN_TIMEOUT`，非零进程退出由仓储记录 `EXECUTOR_EXIT`，认证等已有分类原样保留。
+
+### 12.3 G：验证前归属、回调后复核与事务基线
+
+实现入口：
+
+- 新增 `server/run-verification-evidence.js`。验证前从数据库重建当前 Mission、Task、Workstream、Run/Attempt/generation、受信退出事件、当前 Artifact 和有效执行策略；复用 `repository.getRunExecutionPolicy()` 的 Workstream 收窄权限，不用 Profile 全量权限。
+- `observeBoundRoot` 要求 Mission 根与 Run 工作区存在、是目录、词法路径与当前 `realpath` 一致，且不得被根链接/Junction 替换；可写 Run 不能直接复用 Mission 根。Mission 根经 `resolveContainedPath` 仍必须位于原绑定边界。
+- `observeArtifact/inspectParents` 只接受当前 Attempt 的受管 `relative_path`：先验证规范路径和收窄写范围，再核对解析真实路径等于规范词法目标；拒绝父目录 Junction、失效链接、越界目标、目录/非普通文件替代、兄弟目录重定向。缺失文件不被先读成合法内容，拟通过时仍必须重新证明存在且摘要匹配。旧 `opaque_ref` 不按文件路径读取，保持历史可读。
+- `captureVerificationFiles/digestFile` 读取前建立根目录、父目录、文件 `dev/ino/mode/size/mtime/ctime` 和流式 SHA-256 基线；64 KiB 分块，逐文件/合计读取预算各 1 GiB，超过预算只能失败关闭，不整文件读入内存，也不无限读取。
+- `reconfirmPassedVerificationWorkspace` 只对拟返回 `passed` 的结果执行：再次重建根和全部产物，比较根身份、父目录身份、文件身份和实际摘要；工作区换名/替换、回调期间文件改写或同路径新目录均以 `RUN_VERIFICATION_WORKSPACE_INVALID` 或 `RUN_VERIFICATION_ARTIFACT_MISMATCH` 拒绝，Run 保持 `blocked/exited` 可重试。
+- `server/mission-run-lifecycle-service.js: verifyRun` 在调用 verifier 前拒绝非 `pending` Artifact、策略失效和归属不明路径；验证后只有拟通过结果才复核文件；最终交给原 `recordRunVerification` 事务，而不是先写成功再检查。
+- `server/dispatch-repository.js: recordRunVerification` 新增服务端 `verificationBaseline`，在同一个 `BEGIN IMMEDIATE` 事务内比对 Run ID/版本/状态、Attempt、generation、Dispatch、退出事件及持久 Artifact 集合摘要；回调期间新增 Artifact、验证状态变化或退出基线漂移返回 `RUN_VERIFICATION_EVIDENCE_INVALID`。Artifact 条件更新、状态、事件与回执仍一起提交或一起回滚。
+- 已验证的稳定错误码仍沿用现有 taxonomy：`RUN_VERIFICATION_WORKSPACE_INVALID`、`RUN_VERIFICATION_ARTIFACT_MISMATCH`、`RUN_VERIFICATION_EVIDENCE_INVALID`；没有把拒绝伪装为成功或底层 SQLite 错误。
+
+残余限制：文件系统检查在 SQLite 写事务外，最终数据库基线复核在事务内，两者之间仍存在跨文件系统与数据库提交的 TOCTOU 窗口；本实现通过回调后即时复核和事务内 DB 重检缩小窗口，但不宣称跨系统原子或 OS 沙箱。阶段 4 Worktree Manager 仍需在创建绑定时固化更强的目录/分支身份。Mission/Worktree 根或任意路径链接当前严格拒绝，未证明归属时不自动放行。
+
+### 12.4 W01～W15 修前 / 修后逐项结果
+
+| 编号 | `9798681` 修前 | `b2443d8` 修后 | 入口与仓内回归 | 数据库 / 副作用 / 残余 |
+| --- | --- | --- | --- | --- |
+| W01 | 通过：API `exited`、无 OS 码仍 `blocked/exited`，1 条退出事件 | 通过；API `exitCode:null` 保留 | `classifyAdapterOutcome`；`run-lifecycle-joint: F`、`run-lifecycle-test: api-null-exit` | Run 1、退出事件 1、验证回执 0；无物理启动 |
+| W02 | 失败：`started` 被当正常待验收退出 | `blocked/uncertain`，`EXECUTION_UNCERTAIN`，0 条退出事件，1 个恢复决定，名额保留 | `markUncertain` + `classifyAdapterOutcome`；F 表驱动 | Adapter 调用 1、启动许可 1；重放/重启不增加调用 |
+| W03 | 失败：`running` 被当正常待验收退出 | 同 W02 | 同上；F 表驱动 | 0 `executor.exited`、0 `run.verified`、0 verify 回执 |
+| W04 | 失败：`crashed` 归一化后无 error，仍进待验收 | `failed/closed`，`RUNTIME_CRASHED`，存在失败退出事件 | 同一统一判定；F 表驱动 | Adapter 调用 1；不进入恢复或自动重试 |
+| W05 | 失败：`timed_out` 无 error 被当正常退出 | `failed/closed`，`RUN_TIMEOUT` | 同一统一判定；F 表驱动、`runtime-adapter-test` | 超时首因保留，已确认失败终止才关闭 |
+| W06 | 失败：API `failed`→`crashed` 后仍被当正常退出 | `failed/closed`，`RUNTIME_CRASHED` | 同一统一判定；F 表驱动 | 调用 1、成功事件 0 |
+| W07 | 通过：`unknown→blocked/uncertain` | 保持，0 条退出事件，恢复决定 1 | 同一统一判定；F 表驱动 | 不释放名额，不自动启动 |
+| W08 | 失败：`running` 后 `verifyRun` 仍生成 `run.verified` 并完成 1 Artifact | `verifyRun` 报 `RUN_NOT_AWAITING_VERIFICATION`，verifier 调用 0，Artifact 保持 pending，Run `blocked/uncertain` | Launcher 状态分支 + `verifyRun` 前置状态；F W08 用例 | verified 事件 0、verify 回执 0、任务无提前完成 |
+| W09 | 通过：正常 API 退出、Artifact 摘要匹配、完成一次 | 保持：`completed/closed`，verifier 1 次、`run.verified` 1 | G 正常链和成功重放用例 | 1 Artifact verified；成功后再改目录，同键重放仍返回原回执且 verifier 不再调用 |
+| W10 | 失败：产物目录被 Junction 指向 Worktree 外兄弟目录后仍 `completed` | `RUN_VERIFICATION_ARTIFACT_MISMATCH`，verifier 调用 0，Run `blocked/exited`，Artifact pending | `observeArtifact` 的真实路径/写范围检查；G W10 常规 verifier 用例 | Junction 只删链接自身，兄弟目标不沿链接清理；verified 0、verify 回执 0 |
+| W11 | 失败：整工作区改名后故障注入 verifier 仍完成 | `RUN_VERIFICATION_WORKSPACE_INVALID`，verifier 调用 0，Run 保持 `blocked/exited` | `observeBoundRoot`；G W11 故障注入 verifier 用例 | 服务端负面事实优先，verified 事件 0、Artifact verified 0 |
+| W12 | 通过：登记前目录转 Junction，登记返回 `PATH_OUTSIDE_WORKSPACE`，Artifact 0 | 保持；后续验证因必需产物缺失不完成 | `mission-run-access` + G W12 注册前重定向用例 | Artifact 0；不新增成功事件或启动许可 |
+| W13 | 失败：verifier 读完文件后工作区被改名，旧结果仍 `completed` | `RUN_VERIFICATION_WORKSPACE_INVALID`，verifier 调用 1 后失败关闭，Run `blocked/exited`，Artifact pending | `reconfirmPassedVerificationWorkspace`；G W13 回调改名用例 | 0 `run.verified`、0 verify 回执、0 部分 Artifact verified |
+| W14 | 通过：Windows CLI 参数逐字符一致，退出 0 | 保持：`blocked/exited`、exit 0、无模型调用 | `createCliAdapter` + `run-process` 既有/外部脚本 | 本地 Node 测试进程，参数含中文/空格/引号/尾反斜杠 |
+| W15 | 通过：CLI 退出 23，`failed/closed` | 保持：exit 23，`failed/closed`、`RUNTIME_CRASHED` | 同上 | 非零退出不作为验收通过，不自动重试 |
+
+### 12.5 新增仓内回归与额外跨模块反例
+
+1. `tools/run-lifecycle-joint-test.mjs: adapterOutcomeAndExitEvidenceCase`：用同一套真实 Launcher、仓储和 SQLite 表驱动 15 组结果；覆盖 W01～W09、`running+exitCode:0`、非终态带 `AUTH_FAILED`、`exited+error`、明确非零退出、CLI 缺退出码、`failed_to_start` 与已启动冲突、并发上限为 1 时 `uncertain` 仍占用最后名额、同键重放和重启后零额外调用。
+2. `tools/run-lifecycle-joint-test.mjs: verificationWorkspaceEvidenceCase`：覆盖 W10/W11/W13/W09；新增验证前产物内容篡改/缺失/被目录替代且 verifier 伪造通过、整根替换到同路径新目录、同路径重建同名目录、回调期间文件内容改变、路径改指 Worktree 内但超出本 Workstream 写范围的目录、回调期间直接插入新 Artifact 触发事务基线拒绝、成功提交后改名重放同一回执。
+3. 跨模块负向组合：正常/故障 verifier 均不能覆盖服务端目录缺失；回调期间文件系统变化不能产生 `completed` 或部分 verified；目录移动只清理测试创建的 Junction 链接。正向 W09 和既有 J01 保持真实服务命令链，未直接设置 Mission 状态、预插目标任务或注入 `valid`。
+
+### 12.6 第二次返修命令记录
+
+| 运行记录 ID | 实际命令 | 代码 / 环境 | 退出码与真实输出摘要 |
+| --- | --- | --- | --- |
+| `R35-R2-AUDIT-V1` | `node R35-independent-v1.mjs` | `b2443d8` / Windows / Node 24.18.0 | `0`；`{cases:17, failed:0}` |
+| `R35-R2-AUDIT-V2` | `node R35-independent-v2.mjs` | `b2443d8` / Windows | `0`；`{cases:15, failed:0}`（修前同脚本 `1`，`{cases:15, failed:9}`） |
+| `R35-R2-LIFE` | `npm.cmd run run:lifecycle:test` | `b2443d8` | `0`；8 行 `ok` |
+| `R35-R2-ADAPTER` | `npm.cmd run runtime:adapter:test` | `b2443d8` | `0`；5 行 `ok` |
+| `R35-R2-REC` | `npm.cmd run run:recovery:test` | `b2443d8` / Windows | `0`；7 行 `ok` |
+| `R35-R2-JOINT` | `npm.cmd run run:joint:test` | `b2443d8` | `0`；16 行 `ok`（新增 F/G 两行） |
+| `R35-R2-SEC` | `npm.cmd run runtime:security:test` | `b2443d8` | `0`；6 行 `ok`；宿主策略拒绝文件 symlink，Junction 已覆盖 |
+| `R35-R2-GOV` | `npm.cmd run mission:governance:test` | `b2443d8` | `0`；22 行 `ok` |
+| `R35-R2-TEST` | `npm.cmd test` | `b2443d8` / 代码冻结后 | `0`；注册 31 组，31/31 实际完成 |
+| `R35-R2-PERSIST` | `npm.cmd run verify:persistence` | `b2443d8` | `0`；v11→v11、20 表摘要一致、`integrity=ok`、外键违规 0 |
+| `R35-R2-MATRIX` | `npm.cmd run runtime:matrix -- --json` | `b2443d8` | `0`；3 条目录行 × 16 能力，未扩大真实能力结论 |
+| `R35-R2-CAPS` | `node tools/runtime-capabilities-test.mjs` | `b2443d8` | `0`；5 行 `ok` |
+| `R35-R2-GIT-CODE` | `git diff --check 9798681..b2443d8` | 交付代码区间 | `0`；8 文件，`1530 insertions, 42 deletions`，无空白错误 |
+| `R35-R2-GIT-DIFF` | `git diff --check` | 文档提交前工作区 | `0`；仅 Git LF/CRLF 提示，无空白错误 |
+| `R35-R2-GIT-CACHED` | `git diff --cached --check` | 文档暂存区 | `0`；仅 Git LF/CRLF 提示，无空白错误 |
+
+### 12.7 实施者技术自审
+
+| 严重度 | 发现 | 结论 / 修复 |
+| --- | --- | --- |
+| P0 | 未发现可绕过的执行或成功提交路径 | 本次自审结论为实施者自审，不替代独立复验 |
+| P1 | 所有 Adapter 返回值落入默认 `recordRunExit`，非终态、无 error 的 `crashed/timed_out/failed` 被误报为待验收 | 统一 `classifyAdapterOutcome` disposition；`started/running/unknown`、冲突和退出证据不完整均保持 uncertain，只有明确退出/失败才写终态 |
+| P1 | 验证器可读到被 Junction 重定向的产物，或在工作区改名/文件变化后提交旧成功证据 | 验证前严格重建根、父目录、文件和写范围；回调后对拟通过结果重新计算身份/摘要；失败保持 blocked/exited |
+| P1 | 工作区检查与数据库写事务之间可能被并发改写 Artifact/Run | 把 Run 版本、Attempt、generation、退出事件、Artifact 集合摘要作为最终事务基线；不把外部 verifier 或文件 I/O 放入 SQLite 写事务 |
+| P2 | 统一错误重建时一度覆盖了 Adapter 已报告的 `stopConfirmed:true` | 调整为保留已有可信详情，现有输出超限/Job 超时回归通过 |
+| P2 | 旧 API 无退出码正例夹具仍使用 CLI 身份，统一契约后暴露夹具身份不一致 | 将 `api-null-exit` 改为 API 身份；CLI 缺退出码新增保守拒绝回归，旧断言未削弱 |
+| P2 | Mission/Worktree 根以上的可重定向链接没有可持久化基线，Mac 系统父目录链接与 Windows 可重定向父链接无法区分 | 选择失败关闭：词法路径必须等于当前真实路径；后续 Worktree Manager 固化更强根身份后再按显式规则扩展 |
+
+### 12.8 交接收敛条件与未验证项
+
+- 当前只完成 3.4＋3.5 第二次独立复验的 F、G 返修与本地工程自测，停在 3.5，等待首席架构师复验；不宣称独立验收或产品验收通过。
+- 生产 Adapter 继续为空、生产 verifier 继续不可用，真实 Provider 认证/限流/超时/预算、真实外部 MCP、真实原生 Subagent、真实远端取消/停止、真实 Session 重连均未执行。
+- 文件系统校验与数据库提交之间仍有剩余 TOCTOU 窗口；后续如需跨系统强一致，必须由阶段 4/5 的工作区身份和 Supervisor 设计明确持久绑定、锁和恢复语义。
+- Windows 文件 symlink 仍受宿主策略限制；Junction、根改名、目录替换和回调竞态均已实际覆盖。Stage 4 Worktree Manager、Stage 5 Scheduler/Run Supervisor、Stage 8 真实 Worker 接线不因本轮自测自动启用。

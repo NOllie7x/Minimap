@@ -7,6 +7,9 @@ All notable changes to Minimap are documented here.
 ### Changed
 
 - Added the Schema-v11 execution Run lifecycle service: approved-Plan/Task policy narrowing, immutable `run.execution_policy_bound` events, one-shot launch permits, waiting input, exit evidence, independent verification, bounded retry, cancellation states and terminal replay.
+- Unified Adapter outcomes under one server-side classifier: `started/running/unknown` and incomplete/conflicting exit evidence remain `blocked/uncertain` with recovery decisions and no `executor.exited`, while confirmed crash/timeout/failure and explicit nonzero exits close through the existing failure policy. API `exitCode:null` remains supported and CLI exits require integer codes.
+- Independent Run verification now rebuilds the Mission/Worktree/Artifact ownership from the narrowed execution policy, rejects root or artifact Junction/redirection and non-regular replacements, streams bounded SHA-256/file-identity baselines, and rechecks every proposed pass after the verifier callback.
+- Final verification transactions now compare a server-generated Run/Dispatch/exit/Artifact-set baseline before updating anything, so concurrent Artifact insertion or verification-state drift rolls back the entire receipt instead of recording partial success.
 - Mission Run completion requests and executor exit code 0 now remain `blocked/exited` until a trusted verifier proves current-Attempt artifacts, workspace, exit and acceptance; production verifier wiring remains unavailable and fail-closed.
 - Explicit Retry now creates a new Run ID and incremented Attempt only from `failed/closed`, revalidating current Plan/Profile/Policy, side effects, budget, backoff and Mission concurrency.
 - Cancellation now records request, signal delivery and confirmed stop separately; `starting` cannot be written directly to `closed`, Worker cancellation is lease-owner scoped, and unconfirmed stop retains an uncertain slot.
@@ -74,8 +77,10 @@ All notable changes to Minimap are documented here.
 
 - `server/windows-job-runner.js` compiled Windows Job Object helper and in-repository review regressions for trusted-context forgery, cancellation fences, artifact policy/verification, API timeout races, Job Object stop evidence, lost handles and startup-confirmation failures. The external directed audit moved from 5/17 at `3a4f99d` to 17/17 at remediation self-test.
 - `server/run-lifecycle-policy.js`, `mission-run-lifecycle-service.js`, `mission-run-recovery.js`, `git-workspace-observer.js` and the ownership-token Windows process-tree utility.
+- `server/run-verification-evidence.js` for strict verification-root/Artifact ownership, streaming file identity/digest baselines and post-verifier rechecks; `run-lifecycle-joint-test` now includes F W01～W09 outcome cases and G W09～W13 workspace/artifact cases.
 - Mission Run HTTP create/command/status/recovery routes with role checks, allowlisted commands, idempotent receipts and no arbitrary PID/state/verification input.
 - `run:lifecycle:test`, `run:recovery:test` and `run:joint:test`; local fault injection covers enqueue, state/event/artifact/Decision/receipt/COMMIT rollback, independent-connection races, real local Node process restart, HTTP/legacy isolation and dirty Git retention. `npm test` now registers 31 suites.
+- Second independent-review remediation preserved the 31-suite test registry: external V01～V17 remains 17/17, external W01～W15 moved from 6/15 to 15/15, and `npm.cmd run run:joint:test` now emits 16 behavior lines including F/G regressions.
 - ADR-0006 and `docs/run-lifecycle-recovery-report.md` with L01–L12, H01–H08 and J01–J10 implementation evidence and real-runtime limitations.
 - Mission governance HTTP endpoints for Mission create/read and allowlisted commands; successful commands reload the legacy in-memory Task read model from SQLite.
 - Structured Plan v2 validator and deterministic Planner/Reviewer substitute orchestration with at most two Reviewers and one persisted Planner revision.
