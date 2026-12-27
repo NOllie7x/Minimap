@@ -1066,7 +1066,8 @@ export function createDispatchRepository({
 
   const recordRunVerification = command('verify',
     fenced+' expectedAttempt verificationId verifierId outcome evidenceDigest evidence '
-      + 'artifactChecks workspaceSummary exitEventId verificationBaseline', (input,row) => {
+      + 'artifactChecks workspaceSummary exitEventId verificationBaseline snapshotId snapshotDigest',
+    (input,row) => {
       const {run,dispatch,now} = row;
       if (run.state !== 'blocked' || dispatch?.status !== 'exited') {
         conflict('RUN_NOT_AWAITING_VERIFICATION', '只有已退出且待验证的 Attempt 可以独立验证');
@@ -1114,6 +1115,27 @@ export function createDispatchRepository({
       if (!isJsonObject(input.workspaceSummary)
           || Buffer.byteLength(canonicalJson(input.workspaceSummary),'utf8') > 16384) {
         conflict('RUN_VERIFICATION_WORKSPACE_INVALID','工作区验证摘要无效');
+      }
+      let snapshot = null;
+      if (input.snapshotId !== undefined || input.snapshotDigest !== undefined) {
+        const snapshotId = text(input.snapshotId,'snapshotId',256);
+        if (typeof input.snapshotDigest !== 'string'
+            || !/^[a-f0-9]{64}$/.test(input.snapshotDigest)) {
+          conflict('RUN_VERIFICATION_EVIDENCE_INVALID','验证快照摘要无效');
+        }
+        snapshot = db.prepare(`SELECT * FROM run_snapshots
+          WHERE project_id=? AND mission_id=? AND run_id=? AND id=?
+            AND workspace_id IN (SELECT id FROM managed_worktrees
+              WHERE project_id=? AND mission_id=? AND run_id=?)
+            AND attempt=? AND generation=? AND phase='final'`).get(
+          run.project_id,run.mission_id,run.id,snapshotId,
+          run.project_id,run.mission_id,run.id,run.attempt,run.lease_generation
+        );
+        if (!snapshot || snapshot.verification_status !== 'pending'
+            || snapshot.evidence_digest !== input.snapshotDigest) {
+          conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+            '独立验证未绑定当前 Attempt 的未决最终快照');
+        }
       }
       const exitCandidate = input.exitEventId == null
         ? null
@@ -1286,6 +1308,97 @@ export function createDispatchRepository({
           requestId:input.requestId
         });
       }
+      if (snapshot) {
+        const verifiedSnapshot = db.prepare(`UPDATE run_snapshots SET
+          verification_status=?,verification_id=?,verified_at=?
+          WHERE id=? AND verification_status='pending'`).run(
+          input.outcome,verificationId,now,snapshot.id
+        );
+        if (verifiedSnapshot.changes !== 1) {
+          conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+            'Run 最终快照验证状态已变化');
+        }
+        appendRunEvent({
+          projectId:run.project_id,missionId:run.mission_id,runId:run.id,
+          source:'server',type:'run.workspace_snapshot_verified',
+          summary:'独立验证结果与 Run 最终工作区快照原子绑定',
+          payload:{
+            snapshotId:snapshot.id,verificationId,outcome:input.outcome,
+            evidenceDigest:snapshot.evidence_digest,
+            deliveryState:snapshot.delivery_state,generation:run.lease_generation
+          },
+          requestId:input.requestId
+        });
+      }
+      let dependencyDelivery = null;
+      if (snapshot && input.outcome === 'passed'
+          && snapshot.delivery_state === 'deliverable') {
+        const currentTask = db.prepare(`SELECT * FROM tasks
+          WHERE project_id=? AND mission_id=? AND id=? AND source_plan_id=?`).get(
+          run.project_id,run.mission_id,run.task_id,run.plan_id
+        );
+        if (!currentTask) {
+          conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+            '已交付 Run 的 Mission Task 归属已变化');
+        }
+        if (currentTask.lease_owner !== null
+            || !['ready','in_progress'].includes(currentTask.state)) {
+          conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+            '已交付 Run 对应的 Task 状态或租约不允许写入完成事实');
+        }
+        const taskUpdate = db.prepare(`UPDATE tasks SET
+          state='done',version=version+1,updated_at=?,current_step=?
+          WHERE project_id=? AND mission_id=? AND id=? AND source_plan_id=?
+            AND version=? AND state=? AND lease_owner IS NULL`).run(
+          now,'Workstream 执行与独立验证已完成',
+          run.project_id,run.mission_id,run.task_id,run.plan_id,
+          currentTask.version,currentTask.state
+        );
+        if (taskUpdate.changes !== 1) {
+          conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+            '交付 Task 在验证提交前发生变化');
+        }
+        const resolvedEdges = db.prepare(`UPDATE task_dependencies SET resolved_at=?
+          WHERE task_id IN (
+            SELECT id FROM tasks WHERE project_id=? AND mission_id=? AND source_plan_id=?
+          ) AND blocked_by_task_id=? AND resolved_at IS NULL`).run(
+          now,run.project_id,run.mission_id,run.plan_id,run.task_id
+        ).changes;
+        const dependentRows = db.prepare(`SELECT t.id,t.version FROM tasks t
+          WHERE t.project_id=? AND t.mission_id=? AND t.source_plan_id=?
+            AND t.state='waiting'
+            AND NOT EXISTS (
+              SELECT 1 FROM task_dependencies d
+              WHERE d.task_id=t.id AND d.resolved_at IS NULL
+            ) ORDER BY t.id`).all(run.project_id,run.mission_id,run.plan_id);
+        for (const dependent of dependentRows) {
+          db.prepare(`UPDATE tasks SET state='ready',version=version+1,updated_at=?,
+            current_step=? WHERE project_id=? AND mission_id=? AND id=?
+            AND version=? AND state='waiting'`).run(
+            now,'全部前驱工作流已通过独立验证',
+            run.project_id,run.mission_id,dependent.id,dependent.version
+          );
+        }
+        db.prepare(`INSERT INTO task_events
+          (id,task_id,action,actor,at,from_state,to_state,note,context_json,request_id)
+          VALUES (?,?,'delivery_verified','system',?,?, 'done',?,?,?)`).run(
+          generatedId('event'),run.task_id,now,currentTask.state,
+          '独立验证通过且工作区快照可交付',
+          canonicalJson({
+            runId:run.id,snapshotId:snapshot.id,
+            evidenceDigest:snapshot.evidence_digest,
+            verificationId,resolvedEdges,
+            readyDependentTaskIds:dependentRows.map(item => item.id)
+          }),
+          input.requestId ?? generatedId('request')
+        );
+        dependencyDelivery = {
+          taskId:run.task_id,
+          taskState:'done',
+          resolvedEdges,
+          readyDependentTaskIds:dependentRows.map(item => item.id)
+        };
+      }
       const changes = input.outcome === 'passed'
         ? {
           state:'completed', ended_at:now, exit_code:exitPayload.exitCode,
@@ -1321,7 +1434,11 @@ export function createDispatchRepository({
         verificationId,verifierId,outcome:input.outcome,
         evidenceDigest:input.evidenceDigest,artifactIds:requiredIds,
         eventId:terminalEvent.id,failurePolicy,
-        attempt:run.attempt,generation:receipt.generation
+        attempt:run.attempt,generation:receipt.generation,
+        ...(snapshot ? { snapshotId:snapshot.id,
+          snapshotDigest:snapshot.evidence_digest,
+          snapshotVerificationStatus:input.outcome } : {}),
+        ...(dependencyDelivery ? { dependencyDelivery } : {})
       };
     });
 

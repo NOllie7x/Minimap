@@ -31,7 +31,12 @@ const tests = [
   ['Mission planning governance', 'tools/mission-governance-test.mjs'],
   ['Agent Run lifecycle', 'tools/run-lifecycle-test.mjs'],
   ['Agent Run recovery', 'tools/run-recovery-test.mjs'],
-  ['Agent Run joint acceptance', 'tools/run-lifecycle-joint-test.mjs']
+  ['Agent Run joint acceptance', 'tools/run-lifecycle-joint-test.mjs'],
+  ['Worktree preflight', 'tools/worktree-preflight-test.mjs'],
+  ['Worktree manager', 'tools/worktree-manager-test.mjs'],
+  ['Worktree snapshot and cleanup', 'tools/worktree-snapshot-test.mjs'],
+  ['Worktree integration', 'tools/worktree-integration-test.mjs'],
+  ['Worktree joint acceptance', 'tools/worktree-joint-test.mjs']
 ];
 
 for (const [name, script] of tests) {
@@ -40,7 +45,7 @@ for (const [name, script] of tests) {
     cwd: process.cwd(),
     env: process.env,
     stdio: 'inherit',
-    timeout: 120000
+    timeout: 300000
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {

@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync,
-  symlinkSync, writeFileSync
+  realpathSync, statSync, symlinkSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -25,6 +25,8 @@ import {
 import { normalizeAdapterEvents } from '../server/adapter-contract.js';
 import { createClient } from '../mcp/client.mjs';
 import { invokeTool } from '../mcp/tools.mjs';
+import { runMigrations } from '../server/migrations.js';
+import { createWorktreeManager } from '../server/worktree-manager.js';
 import {
   baseBudget, basePermission, closePreparedRun, completeSupportedStatuses,
   createFixtureRuntimeMatrix, createPreparedRun, fixtureIdentity
@@ -552,6 +554,121 @@ async function mcpMissionAuthorizationCases() {
     ...ids, runId: prepared.run.id, actor: 'fixture-worker', expectedGeneration: 1,
     idempotencyKey: 'fixture-started', executorSessionId: 'fixture-session', processId: 4242
   });
+  const lookup = process.platform === 'win32'
+    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
+    : spawnSync('which', ['git'], { encoding: 'utf8' });
+  const gitExecutable = path.resolve(
+    process.env.MINIMAP_GIT_EXECUTABLE
+      || String(lookup.stdout || '').split(/\r?\n/).find(Boolean).trim()
+  );
+  const runGit = (args, cwd) => {
+    const result = spawnSync(gitExecutable, args, {
+      cwd,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      timeout: 15000
+    });
+    if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  const mainRepository = path.join(directory, 'repository');
+  const worktreeRoot = path.join(directory, 'workspace');
+  mkdirSync(mainRepository, { recursive: true });
+  runGit(['init', '-b', 'main'], mainRepository);
+  runGit(['config', 'user.name', 'Minimap Security'], mainRepository);
+  runGit(['config', 'user.email', 'security@example.invalid'], mainRepository);
+  writeFileSync(path.join(mainRepository, 'README.md'), '# Security fixture\n', 'utf8');
+  runGit(['add', '--', 'README.md'], mainRepository);
+  runGit(['commit', '-m', 'base'], mainRepository);
+  const realBase = runGit(['rev-parse', 'HEAD'], mainRepository);
+  rmSync(prepared.run.worktreePath, { recursive: true, force: true });
+  runGit([
+    'worktree', 'add', '-b', prepared.run.branch,
+    prepared.run.worktreePath, realBase
+  ], mainRepository);
+  databaseConnection.prepare(
+    'UPDATE missions SET workspace_root=?, base_commit=? WHERE project_id=? AND id=?'
+  ).run(mainRepository, realBase, 'p', 'm');
+  runMigrations(databaseConnection, { through: 12 });
+  const manager = createWorktreeManager({
+    database: databaseConnection,
+    repository,
+    gitExecutable,
+    dataDir: directory,
+    worktreeRoot,
+    reservedPaths: [
+      dbFile,
+      path.join(directory, 'credentials'),
+      path.join(directory, 'backups'),
+      path.join(directory, 'tmp')
+    ],
+    minFreeBytes: 1n,
+    minFreePercent: 0,
+    clock: prepared.clock
+  });
+  const mission = repository.getMission('p', 'm');
+  const preflight = await manager.preflightMission({
+    projectId: 'p', missionId: 'm', phase: 'planning'
+  });
+  const gate = manager.planningGate({
+    preflight, phase: 'planning', actor: 'owner',
+    idempotencyKey: 'security-mcp-binding'
+  });
+  const uow = repository.begin();
+  gate.enforce(uow, {
+    projectId: 'p', missionId: 'm', actor: 'owner', now: prepared.clock().toISOString()
+  }, {
+    missionRaw: { workspace_root: mission.workspaceRoot }
+  });
+  uow.run();
+  const binding = manager.getBinding('p', 'm');
+  const worktreeInfo = statSync(prepared.run.worktreePath, { bigint: true });
+  const adminPath = realpathSync(
+    runGit(['rev-parse', '--absolute-git-dir'], prepared.run.worktreePath)
+  );
+  const adminInfo = statSync(adminPath, { bigint: true });
+  const rawRun = databaseConnection.prepare(
+    'SELECT * FROM agent_runs WHERE id=?'
+  ).get(prepared.run.id);
+  databaseConnection.exec('BEGIN IMMEDIATE');
+  try {
+    databaseConnection.prepare(`INSERT INTO worktree_operations(
+      id,project_id,mission_id,run_id,operation_kind,idempotency_key,
+      request_hash,parameters_json,resource_key,state,evidence_json,
+      created_by,created_at,updated_at
+    ) VALUES (?, 'p','m',?,'create_run','security-mcp-create',?,'{}',?,
+      'committed','{"receipt":{"workspaceId":"wt-security-mcp"}}','owner',?,?)`).run(
+      'wt_security_mcp_op', prepared.run.id, '8'.repeat(64),
+      `run:${prepared.run.id}`,
+      prepared.clock().toISOString(), prepared.clock().toISOString()
+    );
+    databaseConnection.prepare(`INSERT INTO managed_worktrees(
+      id,project_id,mission_id,owner_kind,owner_id,run_id,
+      repository_binding_id,operation_id,resource_key,task_id,plan_id,
+      attempt,agent_profile_id,agent_profile_version,path,path_key,branch,
+      base_commit,baseline_kind,baseline_evidence_json,
+      directory_dev,directory_ino,directory_birthtime_ns,
+      git_admin_path,git_admin_dev,git_admin_ino,git_admin_birthtime_ns,
+      state,created_at,updated_at
+    ) VALUES ('wt-security-mcp','p','m','run',?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+      'mission_base','{}',?,?,?,?,?,?,?,'active',?,?)`).run(
+      prepared.run.id, prepared.run.id, binding.id, 'wt_security_mcp_op',
+      `run:${prepared.run.id}`, rawRun.task_id ?? '', rawRun.plan_id ?? '',
+      rawRun.attempt, rawRun.agent_profile_id, rawRun.agent_profile_version,
+      prepared.run.worktreePath, prepared.run.worktreePath.toLowerCase(),
+      prepared.run.branch, prepared.run.baseCommit,
+      String(worktreeInfo.dev), String(worktreeInfo.ino),
+      String(worktreeInfo.birthtimeNs), adminPath,
+      String(adminInfo.dev), String(adminInfo.ino),
+      String(adminInfo.birthtimeNs),
+      prepared.clock().toISOString(), prepared.clock().toISOString()
+    );
+    databaseConnection.exec('COMMIT');
+  } catch (error) {
+    databaseConnection.exec('ROLLBACK');
+    throw error;
+  }
   databaseConnection.prepare('INSERT INTO projects(id,prefix,title,owner,created_at) VALUES (?,?,?,?,?)')
     .run('p2', 'FIX2', 'Other project', 'owner', '2099-01-01T00:00:00.000Z');
   databaseConnection.prepare(`INSERT INTO memberships(
@@ -576,6 +693,8 @@ async function mcpMissionAuthorizationCases() {
       HOST: '127.0.0.1',
       MINIMAP_DB_FILE: dbFile,
       MINIMAP_DATA_DIR: directory,
+      MINIMAP_WORKTREE_ROOT: worktreeRoot,
+      MINIMAP_GIT_EXECUTABLE: gitExecutable,
       MINIMAP_DATA_FILE: path.join(directory, 'no-legacy.json'),
       MINIMAP_AUTH_MODE: 'local'
     },

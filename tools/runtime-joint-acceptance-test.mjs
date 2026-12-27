@@ -723,13 +723,8 @@ async function productionEntryFailsClosedCase() {
       }
     );
     const body = await response.json();
-    if (process.platform === 'win32') {
-      assert.equal(response.status, 503);
-      assert.equal(body.error.code, 'ADAPTER_UNAVAILABLE');
-    } else {
-      assert.ok([409, 503].includes(response.status));
-      assert.ok(['RUNTIME_BINDING_INVALID', 'ADAPTER_UNAVAILABLE'].includes(body.error.code));
-    }
+    assert.equal(response.status, 409);
+    assert.equal(body.error.code, 'WORKTREE_BINDING_MISSING');
     assert.equal(prepared.repository.getRunDispatch({
       projectId: 'p', missionId: 'm', runId: prepared.run.id
     }).status, 'claimed');
@@ -742,7 +737,7 @@ async function productionEntryFailsClosedCase() {
     }
     closePreparedRun(prepared);
   }
-  console.log('ok: production wiring stays fail-closed with no reviewed runtime adapter');
+  console.log('ok: production wiring fails closed before an unbound Run can reach an Adapter');
 }
 
 try {

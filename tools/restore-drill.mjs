@@ -51,6 +51,11 @@ const validate = (file) => {
     const v11GuardTriggers = database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB '*_v11_*' ORDER BY name")
       .all().map(row => row.name);
     if (migrations >= 11 && v11GuardTriggers.length !== 6) throw new Error('Missing v11 dispatch or receipt guards');
+    const v12GuardTriggers = database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB '*_v12_*' ORDER BY name")
+      .all().map(row => row.name);
+    if (migrations >= 12 && v12GuardTriggers.length !== 18) {
+      throw new Error(`expected 18 v12 Worktree guards, found ${v12GuardTriggers.length}`);
+    }
     return {
       integrity,
       foreign_key_violations: foreignKeyViolations,
@@ -61,6 +66,7 @@ const validate = (file) => {
       v9_guard_triggers: v9GuardTriggers,
       v10_guard_triggers: v10GuardTriggers,
       v11_guard_triggers: v11GuardTriggers,
+      v12_guard_triggers: v12GuardTriggers,
       digests
     };
   } finally {
@@ -85,6 +91,7 @@ try {
   if (JSON.stringify(backup.v9_guard_triggers) !== JSON.stringify(restored.v9_guard_triggers)) throw new Error('restored v9 guard triggers differ from backup');
   if (JSON.stringify(backup.v10_guard_triggers) !== JSON.stringify(restored.v10_guard_triggers)) throw new Error('restored v10 guard triggers differ from backup');
   if (JSON.stringify(backup.v11_guard_triggers) !== JSON.stringify(restored.v11_guard_triggers)) throw new Error('restored v11 guard triggers differ from backup');
+  if (JSON.stringify(backup.v12_guard_triggers) !== JSON.stringify(restored.v12_guard_triggers)) throw new Error('restored v12 guard triggers differ from backup');
   if (JSON.stringify(backup.digests) !== JSON.stringify(restored.digests)) throw new Error('restored table digests differ from backup');
   console.log(JSON.stringify({
     status: 'ok',
@@ -98,6 +105,7 @@ try {
     v9_guard_triggers: restored.v9_guard_triggers,
     v10_guard_triggers: restored.v10_guard_triggers,
     v11_guard_triggers: restored.v11_guard_triggers,
+    v12_guard_triggers: restored.v12_guard_triggers,
     digests_match: true,
     note: 'Drill used temporary files; the live database was not replaced.'
   }, null, 2));

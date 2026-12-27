@@ -66,8 +66,30 @@ function artifactFields(artifact) {
   };
 }
 
-export async function inspectRunWorkspaceRoot({ mission, run, worktreePath = null }) {
+export async function inspectRunWorkspaceRoot({
+  mission, run, worktreePath = null, managedWorkspace = null
+}) {
   const invalid = (reason, message) => ({ valid:false, reason, message });
+  if (managedWorkspace?.valid === true) {
+    const mode = run?.workspaceMode ?? run?.workspace_mode;
+    const expected = worktreePath !== null
+      ? path.resolve(worktreePath)
+      : (mode === 'read_only'
+        ? (managedWorkspace.path ?? null)
+        : (run?.worktreePath ?? run?.worktree_path));
+    if (typeof managedWorkspace.path !== 'string'
+        || typeof expected !== 'string'
+        || !samePath(managedWorkspace.path, expected)
+        || !managedWorkspace.identity) {
+      return invalid('RUN_ROOT_REBOUND', '受管工作区证据与 Run 绑定不一致');
+    }
+    return {
+      valid: true,
+      path: managedWorkspace.path,
+      identity: managedWorkspace.identity,
+      managed: true
+    };
+  }
   const missionRoot = mission?.workspaceRoot ?? mission?.workspace_root;
   if (typeof missionRoot !== 'string' || !path.isAbsolute(missionRoot)) {
     return invalid('MISSION_ROOT_INVALID', 'Mission 缺少可用于证明归属的绝对工作区根');
@@ -157,8 +179,10 @@ export function sameRunWorkspaceRoot(left, right) {
     && sameIdentity(left.identity, right.identity));
 }
 
-async function observeBoundRoot({ mission, run }) {
-  const observed = await inspectRunWorkspaceRoot({ mission, run });
+async function observeBoundRoot({ mission, run, managedWorkspace = null }) {
+  const observed = await inspectRunWorkspaceRoot({
+    mission, run, managedWorkspace
+  });
   if (!observed.valid) {
     throw workspaceInvalid(observed.message, observed.reason);
   }
@@ -400,8 +424,10 @@ async function observeArtifact({
   };
 }
 
-async function captureVerificationFiles({ mission, run, artifacts, permissionScope }) {
-  const root = await observeBoundRoot({ mission, run });
+async function captureVerificationFiles({
+  mission, run, artifacts, permissionScope, managedWorkspace = null
+}) {
+  const root = await observeBoundRoot({ mission, run, managedWorkspace });
   const budget = { remaining: MAX_HASH_TOTAL_BYTES };
   const directoryCache = new Map();
   const sorted = [...artifacts].sort((left, right) =>
@@ -452,10 +478,10 @@ function assertPassingArtifacts(artifacts, observations) {
 }
 
 export async function prepareVerificationWorkspace({
-  mission, run, artifacts, permissionScope
+  mission, run, artifacts, permissionScope, managedWorkspace = null
 }) {
   const baseline = await captureVerificationFiles({
-    mission, run, artifacts, permissionScope
+    mission, run, artifacts, permissionScope, managedWorkspace
   });
   return {
     workspacePath: baseline.root.path,
@@ -464,10 +490,10 @@ export async function prepareVerificationWorkspace({
 }
 
 export async function reconfirmPassedVerificationWorkspace({
-  baseline, mission, run, artifacts, permissionScope
+  baseline, mission, run, artifacts, permissionScope, managedWorkspace = null
 }) {
   const current = await captureVerificationFiles({
-    mission, run, artifacts, permissionScope
+    mission, run, artifacts, permissionScope, managedWorkspace
   });
   if (!sameIdentity(baseline.root.identity, current.root.identity)) {
     throw workspaceInvalid('验证回调期间工作区目录身份发生变化',

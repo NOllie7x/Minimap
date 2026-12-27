@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
   appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
@@ -17,6 +17,8 @@ import {
   baseExecutionPolicy, completeSupportedStatuses, createFixtureRuntimeMatrix, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
 import { createRepository } from '../server/repository.js';
+import { runMigrations } from '../server/migrations.js';
+import { createWorktreeManager } from '../server/worktree-manager.js';
 import { createMissionRunLauncher, createTrustedMissionRunContext } from '../server/mission-run-launcher.js';
 import { createMissionRunLifecycleService } from '../server/mission-run-lifecycle-service.js';
 import { createMissionRunRecoveryService } from '../server/mission-run-recovery.js';
@@ -26,6 +28,89 @@ import { createApiAdapter } from '../server/runtime-adapters.js';
 
 const ROOT = isMainThread ? mkdtempSync(path.join(tmpdir(),'minimap-run-joint-')) : null;
 let caseCounter = 0;
+
+function jointGitExecutable() {
+  if (process.env.MINIMAP_GIT_EXECUTABLE) {
+    return path.resolve(process.env.MINIMAP_GIT_EXECUTABLE);
+  }
+  const lookup = process.platform === 'win32'
+    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
+    : spawnSync('which', ['git'], { encoding: 'utf8' });
+  const found = String(lookup.stdout || '').split(/\r?\n/).find(Boolean)?.trim();
+  if (!found) throw new Error('HTTP lifecycle tests require Git');
+  return path.resolve(found);
+}
+
+const JOINT_GIT = jointGitExecutable();
+
+function initializeJointHttpRepository(directory) {
+  const repositoryPath = path.join(directory, 'repository');
+  mkdirSync(repositoryPath, { recursive: true });
+  const run = args => {
+    const result = spawnSync(JOINT_GIT, args, {
+      cwd: repositoryPath,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      timeout: 15000
+    });
+    if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  run(['init', '-b', 'main']);
+  run(['config', 'user.name', 'Minimap Test']);
+  run(['config', 'user.email', 'minimap@example.invalid']);
+  writeFileSync(path.join(repositoryPath, 'README.md'), '# Joint HTTP fixture\n', 'utf8');
+  run(['add', '--', 'README.md']);
+  run(['commit', '-m', 'base']);
+  return { repositoryPath, head: run(['rev-parse', 'HEAD']) };
+}
+
+async function seedJointHttpBinding(setup, directory, repositoryPath, head) {
+  setup.database.prepare(
+    'UPDATE missions SET workspace_root=?, base_commit=? WHERE id=? AND project_id=?'
+  ).run(repositoryPath, head, setup.mission.id, setup.projectId);
+  runMigrations(setup.database, { through: 12 });
+  const manager = createWorktreeManager({
+    database: setup.database,
+    repository: setup.repository,
+    gitExecutable: JOINT_GIT,
+    dataDir: directory,
+    worktreeRoot: path.join(directory, 'worktrees'),
+    reservedPaths: [
+      path.join(directory, 'minimap.db'),
+      path.join(directory, 'credentials'),
+      path.join(directory, 'backups'),
+      path.join(directory, 'tmp')
+    ],
+    minFreeBytes: 1n,
+    minFreePercent: 0,
+    clock: setup.clock
+  });
+  const mission = setup.repository.getMission(setup.projectId, setup.mission.id);
+  const preflight = await manager.preflightMission({
+    projectId: setup.projectId,
+    missionId: setup.mission.id,
+    phase: 'planning'
+  });
+  const gate = manager.planningGate({
+    preflight,
+    phase: 'planning',
+    actor: 'owner',
+    idempotencyKey: 'seed-joint-http-binding'
+  });
+  const uow = setup.repository.begin();
+  gate.enforce(uow, {
+    projectId: setup.projectId,
+    missionId: setup.mission.id,
+    actor: 'owner',
+    now: FIXTURE_NOW
+  }, {
+    missionRaw: { workspace_root: mission.workspaceRoot }
+  });
+  uow.run();
+  return manager;
+}
 
 function managerAction(setup, action, actor = 'owner') {
   return trustedRun(setup,action,{ actor,role:'manager' });
@@ -1831,7 +1916,7 @@ async function localProcessRestartCase() {
       projectId:setup.projectId,missionId:setup.mission.id,limit:20
     }).length,0);
     const prepared = await prepareRun(setup,setup.taskA,'local-node-worktree');
-    const claimed = claimRun(setup,prepared.runId);
+    const claimed = await claimRun(setup,prepared.runId);
     const result = await setup.launcher.launch(
       workerAction(setup,'launch'),{
         runId:prepared.runId,expectedGeneration:claimed.generation,
@@ -3629,6 +3714,8 @@ async function startLocalServer(databaseFile,dataDirectory) {
       PORT:String(port),HOST:'127.0.0.1',
       MINIMAP_DB_FILE:databaseFile,
       MINIMAP_DATA_DIR:dataDirectory,
+      MINIMAP_WORKTREE_ROOT:path.join(dataDirectory,'worktrees'),
+      MINIMAP_GIT_EXECUTABLE:JOINT_GIT,
       MINIMAP_DATA_FILE:path.join(dataDirectory,'no-legacy.json'),
       MINIMAP_AUTH_MODE:'local'
     },
@@ -3693,6 +3780,10 @@ async function httpLifecycleAndLegacyIsolationCase() {
     workstreams:current => [workstream(current,'A'),workstream(current,'B')],
     runtimeMatrix:productionRuntimeMatrix,identity:productionIdentity
   });
+  const repositoryFixture = initializeJointHttpRepository(directory);
+  await seedJointHttpBinding(
+    setup,directory,repositoryFixture.repositoryPath,repositoryFixture.head
+  );
   const prefix = setup.prefix;
   const missionId = setup.mission.id;
   const taskA = setup.taskA;
@@ -3722,9 +3813,8 @@ async function httpLifecycleAndLegacyIsolationCase() {
     assert.equal(created.status,201);
     const runId = created.body.result.runId;
     let version = created.body.result.version;
-    const bound = await httpJson(`${base}/runs/${runId}/commands/bind-workspace`,'POST',{
-      expectedVersion:version,worktreePath:worktree,
-      branch:`fixture/${runId}`,baseCommit:sha256('http-base').slice(0,40),
+    const bound = await httpJson(`${base}/runs/${runId}/commands/prepare-workspace`,'POST',{
+      expectedVersion:version,
       idempotencyKey:'http-bind'
     },'owner');
     assert.equal(bound.status,200);
@@ -3872,6 +3962,25 @@ async function httpArtifactNarrowedPolicyCase() {
     ],
     adapters:[adapter]
   });
+  const repositoryFixture = initializeJointHttpRepository(directory);
+  const worktreeManager = await seedJointHttpBinding(
+    setup,directory,repositoryFixture.repositoryPath,repositoryFixture.head
+  );
+  setup.launcher = createMissionRunLauncher({
+    repository:setup.repository,
+    runtimeMatrix:setup.runtimeMatrix,
+    adapters:[adapter],
+    worktreeManager,
+    currentTime:() => FIXTURE_NOW
+  });
+  setup.lifecycle = createMissionRunLifecycleService({
+    repository:setup.repository,
+    runtimeMatrix:setup.runtimeMatrix,
+    launcher:setup.launcher,
+    verifier:deterministicVerifier(),
+    worktreeManager,
+    clock:setup.clock
+  });
   setup.database.exec('PRAGMA journal_mode=WAL');
   setup.setNow('2099-01-02T00:00:00.000Z');
   let local = null;
@@ -3879,8 +3988,36 @@ async function httpArtifactNarrowedPolicyCase() {
   let activeRunId = null;
   let activeGeneration = null;
   try {
-    const prepared = await prepareRun(setup,setup.taskA,'http-artifact-worktree');
-    const claimed = claimRun(setup,prepared.runId);
+    const created = setup.lifecycle.createExecutionRun(
+      managerAction(setup,'create-run'),{
+        missionId:setup.mission.id,
+        taskId:setup.taskA.id,
+        idempotencyKey:'create-http-artifact-policy'
+      }
+    );
+    const bound = await setup.lifecycle.prepareExecutionWorkspace(
+      managerAction(setup,'bind-workspace'),{
+        missionId:setup.mission.id,
+        runId:created.runId,
+        expectedVersion:created.version,
+        idempotencyKey:'prepare-http-artifact-policy'
+      }
+    );
+    await setup.lifecycle.enqueueExecutionRun(
+      managerAction(setup,'enqueue-run'),{
+        missionId:setup.mission.id,
+        runId:created.runId,
+        expectedVersion:bound.version,
+        idempotencyKey:'enqueue-http-artifact-policy'
+      }
+    );
+    const prepared = {
+      runId:created.runId,
+      worktree:bound.worktreePath,
+      created,
+      bound
+    };
+    const claimed = await claimRun(setup,prepared.runId);
     activeRunId = prepared.runId;
     activeGeneration = claimed.generation;
     launch = setup.launcher.launch(workerAction(setup,'launch'),{

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { runMigrations } from '../server/migrations.js';
 import { createRepository } from '../server/repository.js';
+import { createWorktreeManager } from '../server/worktree-manager.js';
 import {
   createMissionGovernanceService, createTrustedMissionContext, MISSION_TRANSITIONS
 } from '../server/mission-governance-service.js';
@@ -20,6 +21,94 @@ import {
 
 const ROOT = isMainThread ? mkdtempSync(path.join(tmpdir(), 'minimap-mission-governance-')) : null;
 let setupCounter = 0;
+
+function testGitExecutable() {
+  if (process.env.MINIMAP_GIT_EXECUTABLE) {
+    return path.resolve(process.env.MINIMAP_GIT_EXECUTABLE);
+  }
+  const lookup = process.platform === 'win32'
+    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
+    : spawnSync('which', ['git'], { encoding: 'utf8' });
+  const found = String(lookup.stdout || '').split(/\r?\n/).find(Boolean)?.trim();
+  if (!found) throw new Error('HTTP Worktree tests require Git');
+  return path.resolve(found);
+}
+
+const TEST_GIT = testGitExecutable();
+
+function runTestGit(args, cwd) {
+  const result = spawnSync(TEST_GIT, args, {
+    cwd,
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: 15000
+  });
+  if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+  return result.stdout.trim();
+}
+
+function initializeHttpRepository(directory) {
+  const repositoryPath = path.join(directory, 'repository');
+  mkdirSync(repositoryPath, { recursive: true });
+  runTestGit(['init', '-b', 'main'], repositoryPath);
+  runTestGit(['config', 'user.name', 'Minimap Test'], repositoryPath);
+  runTestGit(['config', 'user.email', 'minimap@example.invalid'], repositoryPath);
+  writeFileSync(path.join(repositoryPath, 'README.md'), '# HTTP fixture\n', 'utf8');
+  runTestGit(['add', '--', 'README.md'], repositoryPath);
+  runTestGit(['commit', '-m', 'base'], repositoryPath);
+  return {
+    repositoryPath,
+    head: runTestGit(['rev-parse', 'HEAD'], repositoryPath)
+  };
+}
+
+async function seedHttpGitBinding(setup, directory, repositoryPath, head) {
+  setup.database.prepare(
+    'UPDATE missions SET workspace_root=?, base_commit=? WHERE id=? AND project_id=?'
+  ).run(repositoryPath, head, setup.mission.id, setup.projectId);
+  runMigrations(setup.database, { through: 12 });
+  const manager = createWorktreeManager({
+    database: setup.database,
+    repository: setup.repository,
+    gitExecutable: TEST_GIT,
+    dataDir: directory,
+    worktreeRoot: path.join(directory, 'worktrees'),
+    reservedPaths: [
+      path.join(directory, 'minimap.db'),
+      path.join(directory, 'credentials'),
+      path.join(directory, 'backups'),
+      path.join(directory, 'tmp')
+    ],
+    minFreeBytes: 1n,
+    minFreePercent: 0,
+    clock: setup.clock
+  });
+  const mission = setup.repository.getMission(setup.projectId, setup.mission.id);
+  const preflight = await manager.preflightMission({
+    projectId: setup.projectId,
+    missionId: setup.mission.id,
+    phase: 'planning'
+  });
+  const gate = manager.planningGate({
+    preflight,
+    phase: 'planning',
+    actor: 'owner',
+    idempotencyKey: 'seed-http-binding'
+  });
+  const uow = setup.repository.begin();
+  gate.enforce(uow, {
+    projectId: setup.projectId,
+    missionId: setup.mission.id,
+    actor: 'owner',
+    now: '2026-12-27T06:00:00.000Z'
+  }, {
+    missionRaw: {
+      workspace_root: mission.workspaceRoot
+    }
+  });
+  uow.run();
+}
 
 function openDatabase(file = ':memory:') {
   const database = new DatabaseSync(file);
@@ -3618,6 +3707,8 @@ async function startLocalServer(databaseFile, dataDir) {
       HOST: '127.0.0.1',
       MINIMAP_DB_FILE: databaseFile,
       MINIMAP_DATA_DIR: dataDir,
+      MINIMAP_WORKTREE_ROOT: path.join(dataDir, 'worktrees'),
+      MINIMAP_GIT_EXECUTABLE: TEST_GIT,
       MINIMAP_DATA_FILE: path.join(dataDir, 'no-legacy.json'),
       MINIMAP_AUTH_MODE: 'local'
     },
@@ -3681,6 +3772,10 @@ async function httpServiceAndRestartCase() {
   const missionId = setup.mission.id;
   assert.equal(setup.planner.capabilities.runtime_status.supports_function_tools, 'unknown');
   assert.equal(setup.worker.capabilities.runtime_status.native_subagents, 'unknown');
+  const repositoryFixture = initializeHttpRepository(directory);
+  await seedHttpGitBinding(
+    setup, directory, repositoryFixture.repositoryPath, repositoryFixture.head
+  );
   setup.database.prepare(`INSERT INTO memberships(
     id,project_id,subject_id,role,status,created_at
   ) VALUES (?,?,?,?,?,?)`).run(
@@ -3840,6 +3935,10 @@ async function httpMalformedToolsCase() {
   let setup = createSetup({
     name: 'http-malformed-tools', file, runtimeMatrix: productionRuntimeMatrix, identity
   });
+  const repositoryFixture = initializeHttpRepository(directory);
+  await seedHttpGitBinding(
+    setup, directory, repositoryFixture.repositoryPath, repositoryFixture.head
+  );
   const projectId = setup.projectId;
   const prefix = setup.prefix;
   const missionId = setup.mission.id;

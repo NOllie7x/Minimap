@@ -70,6 +70,7 @@ function commandFields(extra = []) {
 
 export function createMissionGovernanceService({
   repository, runtimeMatrix, reviewers = [], revisePlanner = null,
+  worktreeManager = null,
   clock = () => new Date()
 }) {
   if (!repository || !runtimeMatrix) throw new Error('Mission 服务需要 repository 与 runtimeMatrix');
@@ -191,8 +192,56 @@ export function createMissionGovernanceService({
   }
 
   function startPlanning(trusted, input) {
-    return command(trusted, input, MANAGEMENT_ROLES,
-      commandFields(['reason']), repository.startMissionPlanning);
+    if (!worktreeManager) {
+      return command(trusted, input, MANAGEMENT_ROLES,
+        commandFields(['reason']), repository.startMissionPlanning);
+    }
+    requireTrusted(trusted, MANAGEMENT_ROLES);
+    const picked = pick(input, commandFields(['reason']));
+    if (typeof picked.missionId !== 'string' || !picked.missionId) {
+      throw serviceError('INVALID_MISSION_COMMAND', 400, 'missionId 为必填参数');
+    }
+    const repositoryInput = {
+      ...picked,
+      projectId: trusted.projectId,
+      actor: trusted.actor
+    };
+    const prior = repository.peekMissionCommand({
+      operation: 'startPlanning',
+      input: repositoryInput,
+      actor: trusted.actor
+    });
+    if (prior) return prior;
+    return (async () => {
+      try {
+        const preflight = await worktreeManager.preflightMission({
+          projectId: trusted.projectId,
+          missionId: repositoryInput.missionId,
+          phase: 'planning'
+        });
+        const gate = worktreeManager.planningGate({
+          preflight,
+          phase: 'planning',
+          actor: trusted.actor,
+          idempotencyKey: repositoryInput.idempotencyKey
+        });
+        return repository.startMissionPlanning(repositoryInput, gate);
+      } catch (error) {
+        try {
+          worktreeManager.recordPreflightRejection({
+            projectId: trusted.projectId,
+            missionId: repositoryInput.missionId,
+            phase: 'planning',
+            actor: trusted.actor,
+            idempotencyKey: repositoryInput.idempotencyKey,
+            error
+          });
+        } catch {
+          // Preflight failure remains authoritative; audit is best effort.
+        }
+        throw error;
+      }
+    })();
   }
 
   function reopenPlanning(trusted, input) {
@@ -247,11 +296,69 @@ export function createMissionGovernanceService({
   }
 
   function resolvePlanApproval(trusted, input) {
-    return command(trusted, input, MANAGEMENT_ROLES,
-      commandFields([
-        'decisionId', 'expectedPlanId', 'expectedPlanVersion', 'expectedPlanHash',
-        'expectedCurrentApprovedPlanId', 'outcome', 'resolution'
-      ]), value => repository.resolvePlanApprovalAndMaterialize(value, validate));
+    const allowed = commandFields([
+      'decisionId', 'expectedPlanId', 'expectedPlanVersion', 'expectedPlanHash',
+      'expectedCurrentApprovedPlanId', 'outcome', 'resolution'
+    ]);
+    if (!worktreeManager) {
+      return command(trusted, input, MANAGEMENT_ROLES, allowed,
+        value => repository.resolvePlanApprovalAndMaterialize(value, validate));
+    }
+    requireTrusted(trusted, MANAGEMENT_ROLES);
+    const picked = pick(input, allowed);
+    if (typeof picked.missionId !== 'string' || !picked.missionId) {
+      throw serviceError('INVALID_MISSION_COMMAND', 400, 'missionId 为必填参数');
+    }
+    if (picked.outcome !== 'approved') {
+      return repository.resolvePlanApprovalAndMaterialize({
+        ...picked,
+        projectId: trusted.projectId,
+        actor: trusted.actor
+      }, validate);
+    }
+    const repositoryInput = {
+      ...picked,
+      projectId: trusted.projectId,
+      actor: trusted.actor
+    };
+    const prior = repository.peekMissionCommand({
+      operation: 'resolvePlanApproval',
+      input: repositoryInput,
+      actor: trusted.actor
+    });
+    if (prior) return prior;
+    return (async () => {
+      try {
+        const preflight = await worktreeManager.preflightMission({
+          projectId: trusted.projectId,
+          missionId: repositoryInput.missionId,
+          phase: 'approval'
+        });
+        const gate = worktreeManager.planningGate({
+          preflight,
+          phase: 'approval',
+          actor: trusted.actor,
+          idempotencyKey: repositoryInput.idempotencyKey
+        });
+        return repository.resolvePlanApprovalAndMaterialize(
+          repositoryInput, validate, gate
+        );
+      } catch (error) {
+        try {
+          worktreeManager.recordPreflightRejection({
+            projectId: trusted.projectId,
+            missionId: repositoryInput.missionId,
+            phase: 'approval',
+            actor: trusted.actor,
+            idempotencyKey: repositoryInput.idempotencyKey,
+            error
+          });
+        } catch {
+          // Preflight failure remains authoritative; audit is best effort.
+        }
+        throw error;
+      }
+    })();
   }
 
   function blockMission(trusted, input) {

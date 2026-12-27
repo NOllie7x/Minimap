@@ -47,7 +47,8 @@ function pickRun(run, snake, camel) {
 export async function authorizeMissionRunRequest({
   run, dispatch, mission, actor, expectedGeneration, action, tool, resourcePath = null,
   now = new Date().toISOString(), workspaceRoot = null,
-  effectivePermissionScope = null, artifactStorageKind = 'relative_path'
+  effectivePermissionScope = null, artifactStorageKind = 'relative_path',
+  worktreeManager = null
 }) {
   trustedText(actor, 'actor');
   trustedText(action, 'action', 128);
@@ -106,15 +107,34 @@ export async function authorizeMissionRunRequest({
       deny('Mission Run 产物必须使用受管相对路径，opaque_ref 不能替代路径授权');
     }
     const relative = authorizeFileAccess(permissionScope, 'write', resourcePath);
-    const missionRoot = mission.workspaceRoot ?? mission.workspace_root;
     const mode = pickRun(run, 'workspace_mode', 'workspaceMode');
-    const root = workspaceRoot || (mode === 'read_only'
-      ? missionRoot : pickRun(run, 'worktree_path', 'worktreePath'));
+    let root;
+    if (worktreeManager) {
+      const verified = await worktreeManager.verifyRunWorkspace({
+        projectId: projectId,
+        missionId: missionId,
+        runId: pickRun(run, 'id', 'id'),
+        purpose: 'artifact',
+        requireClean: false,
+        requireActive: false
+      });
+      root = verified.path;
+    } else {
+      const missionRoot = mission.workspaceRoot ?? mission.workspace_root;
+      root = workspaceRoot || (mode === 'read_only'
+        ? missionRoot : pickRun(run, 'worktree_path', 'worktreePath'));
+    }
     if (!root) deny('Run 没有可用于产物检查的工作区');
-    if (!missionRoot) deny('Mission 缺少可用于证明工作区归属的根目录');
-    const containedRoot = await resolveContainedPath(
-      missionRoot,root,'Run workspace'
-    );
+    let containedRoot;
+    if (worktreeManager) {
+      containedRoot = root;
+    } else {
+      const missionRoot = mission.workspaceRoot ?? mission.workspace_root;
+      if (!missionRoot) deny('Mission 缺少可用于证明工作区归属的根目录');
+      containedRoot = await resolveContainedPath(
+        missionRoot,root,'Run workspace'
+      );
+    }
     const resolvedResourcePath = await resolveContainedPath(
       containedRoot, relative, 'artifact.storageRef'
     );

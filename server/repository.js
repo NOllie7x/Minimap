@@ -12,6 +12,7 @@
 //   in-memory state from the database.
 
 import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { createExecutionRepository } from './execution-repository.js';
 import { runtimeMatrix, snapshotForRun } from './runtime-catalog.js';
 import {
@@ -1762,6 +1763,32 @@ export function createRepository({
     });
   }
 
+  function peekMissionCommand({ operation, input, actor }) {
+    requireInputObject(input);
+    const projectId = requireNonEmptyString(input.projectId, 'projectId', 'INVALID_MISSION_COMMAND');
+    const missionId = requireNonEmptyString(input.missionId, 'missionId', 'INVALID_MISSION_COMMAND');
+    const actorName = requireNonEmptyString(actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const idempotencyKey = requireNonEmptyString(
+      input.idempotencyKey, 'idempotencyKey', 'INVALID_MISSION_COMMAND'
+    );
+    if (idempotencyKey.length > 256) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', 'idempotencyKey 超过 256 字符');
+    }
+    const { actor: _actor, idempotencyKey: _key, requestId: _requestId, ...body } = input;
+    const digest = value => createHash('sha256').update(canonicalJson(value)).digest('hex');
+    const key = 'mission-v1-' + digest([projectId, missionId, idempotencyKey]);
+    const hash = digest({ operation, body });
+    const prior = database.prepare(
+      'SELECT request_hash, body_json FROM idempotency_keys WHERE key = ? AND actor = ?'
+    ).get(key, actorName);
+    if (!prior) return null;
+    if (prior.request_hash !== hash) {
+      throw repositoryError(409, 'IDEMPOTENCY_KEY_CONFLICT',
+        '相同 Mission 请求键已用于其他操作或内容');
+    }
+    return { ...JSON.parse(prior.body_json), replayed: true };
+  }
+
   function planningState(projectId, missionId) {
     const projectRaw = database.prepare(
       'SELECT id, prefix, title, owner, archived_at FROM projects WHERE id = ?'
@@ -2570,7 +2597,7 @@ export function createRepository({
     });
   }
 
-  function startMissionPlanning(input) {
+  function startMissionPlanning(input, gate = null) {
     requireInputObject(input);
     const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
     return missionCommandTransaction('startPlanning', input, actor, (uow, command) => {
@@ -2613,13 +2640,23 @@ export function createRepository({
           projectId: command.projectId, activeMissionId: active.id, activeState: active.state
         });
       }
+      const gateResult = gate ? gate.enforce(uow, command, state) : null;
+      const normalizedWorkspaceRoot = gateResult?.workspaceRoot ?? null;
+      if (normalizedWorkspaceRoot !== null
+          && (typeof normalizedWorkspaceRoot !== 'string'
+            || !path.isAbsolute(normalizedWorkspaceRoot))) {
+        throw repositoryError(409, 'WORKSPACE_UNSAFE',
+          'Git Preflight 没有返回可持久化的主仓库规范路径');
+      }
       const reason = input.reason === undefined
         ? '开始规划 Mission'
         : requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
       uow.add(
-        `UPDATE missions SET state = 'planning', started_at = COALESCE(started_at, ?), updated_at = ?
+        `UPDATE missions SET state = 'planning', started_at = COALESCE(started_at, ?),
+           workspace_root = COALESCE(?, workspace_root), updated_at = ?
          WHERE project_id = ? AND id = ? AND state = 'draft'`,
-        [command.now, command.now, command.projectId, command.missionId],
+        [command.now, normalizedWorkspaceRoot, command.now,
+          command.projectId, command.missionId],
         { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
           'Mission 状态已发生变化', { projectId: command.projectId, missionId: command.missionId }) }
       );
@@ -2636,6 +2673,7 @@ export function createRepository({
       return {
         mission: mapMissionRow({
           ...state.missionRaw, state: 'planning',
+          workspace_root: normalizedWorkspaceRoot ?? state.missionRaw.workspace_root,
           started_at: state.missionRaw.started_at ?? command.now, updated_at: command.now
         }),
         planner: {
@@ -3444,7 +3482,7 @@ export function createRepository({
     });
   }
 
-  function resolvePlanApprovalAndMaterialize(input, validate) {
+  function resolvePlanApprovalAndMaterialize(input, validate, gate = null) {
     requireInputObject(input);
     const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
     const decisionId = requireNonEmptyString(input.decisionId, 'decisionId', 'INVALID_MISSION_COMMAND');
@@ -3542,6 +3580,10 @@ export function createRepository({
             });
         }
         requirePlanReviewResolved(plan);
+      }
+
+      if (outcome === 'approved' && gate) {
+        gate.enforce(uow, command, state);
       }
 
       const resolutionJson = resolution === null ? null : canonicalJson(resolution);
@@ -4565,6 +4607,7 @@ export function createRepository({
     listMissions,
     updateMissionDraft,
     startMissionPlanning,
+    peekMissionCommand,
     reopenMissionPlanning,
     blockMission,
     resumeMission,

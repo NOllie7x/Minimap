@@ -180,6 +180,7 @@ function normalizeProbe(value) {
 export function createMissionRunRecoveryService({
   repository,
   runtimeMatrix,
+  worktreeManager = null,
   workspaceObserver = null,
   processProbe = null,
   orphanProcessProvider = null,
@@ -206,6 +207,37 @@ export function createMissionRunRecoveryService({
   }
 
   async function inspectWorkspace(record) {
+    if (worktreeManager) {
+      try {
+        const result = await worktreeManager.inspectRunForRecovery({
+          projectId:record.project_id,
+          missionId:record.mission_id,
+          runId:record.id
+        });
+        return {
+          available:true,
+          accepted:true,
+          clean:result.status.clean,
+          reason:result.status.clean ? null : 'WORKTREE_DIRTY',
+          branch:result.branch,
+          headCommit:result.head,
+          baseCommitPresent:true,
+          branchDrift:false,
+          headDrift:Boolean(record.head_commit && record.head_commit !== result.head),
+          modifiedCount:result.status.categories.staged
+            + result.status.categories.unstaged + result.status.categories.conflicts,
+          untrackedCount:result.status.categories.untracked,
+          snapshotDigest:result.status.digest,
+          files:result.status.entries.slice(0,64)
+        };
+      } catch (error) {
+        return {
+          available:false,accepted:false,clean:false,
+          reason:error?.code || 'MANAGED_WORKSPACE_INVALID',
+          snapshotDigest:null
+        };
+      }
+    }
     if (!workspaceObserver || !record.worktree_path) return null;
     try {
       const mission = repository.getMission(record.project_id,record.mission_id);
@@ -626,6 +658,29 @@ export function createMissionRunRecoveryService({
         projectId:trusted.projectId,missionId,id:observation.runId
       })?.worktreePath;
       if (raw) {
+        if (worktreeManager) {
+          try {
+            await worktreeManager.inspectRunForRecovery({
+              projectId:trusted.projectId,
+              missionId,
+              runId:observation.runId
+            });
+          } catch (error) {
+            await add({
+              kind:'workspace_missing',
+              runId:observation.runId,
+              generation:observation.generation,
+              classification:observation.classification,
+              confidence:'managed_identity_check',
+              recommendedAction:'restore_workspace_or_manual_verify',
+              autoHandlingAllowed:false,
+              reason:error?.code || 'MANAGED_WORKSPACE_INVALID',
+              occupiesSlot:observation.occupiesSlot,
+              resourceRef:observation.workspaceRef
+            });
+          }
+          continue;
+        }
         let contained;
         try {
           const mission = repository.getMission(trusted.projectId,missionId);
@@ -788,7 +843,33 @@ export function createMissionRunRecoveryService({
       idempotencyKey:input.idempotencyKey,
       ...(input.requestId ? { requestId:input.requestId } : {})
     });
-    return result;
+    if (!worktreeManager) return result;
+    return (async () => {
+      try {
+        await worktreeManager.recordRunSnapshot({
+          projectId:trusted.projectId,
+          missionId:input.missionId,
+          runId:input.runId,
+          phase:'final',
+          actor:trusted.actor,
+          idempotencyKey:`retire-snapshot:${input.idempotencyKey}`,
+          requestId:input.requestId ?? null
+        });
+      } catch (error) {
+        try {
+          worktreeManager.recordSnapshotFailure({
+            projectId:trusted.projectId,
+            missionId:input.missionId,
+            runId:input.runId,
+            actor:trusted.actor,
+            error
+          });
+        } catch {
+          // Retirement evidence remains authoritative if snapshot diagnostics fail.
+        }
+      }
+      return result;
+    })();
   }
 
   return Object.freeze({

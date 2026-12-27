@@ -140,6 +140,7 @@ export function createMissionRunLauncher({
   runtimeMatrix,
   adapters = [],
   credentialStore = null,
+  worktreeManager = null,
   authorize = null,
   currentTime = () => new Date().toISOString()
 }) {
@@ -194,6 +195,22 @@ export function createMissionRunLauncher({
     // Read-only fast check before credentials and Adapter hooks. The same
     // mutable facts are checked again under the write lock in beginRunLaunch.
     repository.validateRunDispatchEligibility({ ...ids, runId:run.id });
+
+    // Worktree ownership is part of pre-permit eligibility. Check it before
+    // runtime/adapter lookup, credential access and Adapter preflight so an
+    // unbound or replaced workspace cannot reach an external runtime boundary.
+    let managedWorkspace = null;
+    if (worktreeManager) {
+      managedWorkspace = await worktreeManager.verifyRunWorkspace({
+        projectId:trusted.projectId,
+        missionId:trusted.missionId,
+        runId:run.id,
+        purpose:'pre-adapter',
+        requireClean:run.workspaceMode !== 'read_only',
+        expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
+        requireActive:run.workspaceMode !== 'read_only'
+      });
+    }
 
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
@@ -384,7 +401,9 @@ export function createMissionRunLauncher({
       parentPermission: permissionScope
     });
 
-    const workspaceObservation = await inspectRunWorkspaceRoot({ mission, run });
+    const workspaceObservation = await inspectRunWorkspaceRoot({
+      mission, run, managedWorkspace
+    });
     if (!workspaceObservation.valid) {
       throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', workspaceObservation.message, {
         details: { reason: workspaceObservation.reason }
@@ -427,6 +446,23 @@ export function createMissionRunLauncher({
         timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
       });
     }
+    if (worktreeManager) {
+      const postAdapterWorkspace = await worktreeManager.verifyRunWorkspace({
+        projectId:trusted.projectId,
+        missionId:trusted.missionId,
+        runId:run.id,
+        purpose:'post-adapter-preflight',
+        requireClean:run.workspaceMode !== 'read_only',
+        expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
+        requireActive:run.workspaceMode !== 'read_only'
+      });
+      if (!sameRunWorkspaceRoot(workspaceObservation, postAdapterWorkspace)) {
+        throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
+          'Adapter preflight 期间 Run 工作区被替换，拒绝继续启动', {
+            details: { reason:'RUN_ROOT_CHANGED_DURING_ADAPTER_PREFLIGHT' }
+          });
+      }
+    }
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
@@ -434,6 +470,46 @@ export function createMissionRunLauncher({
       policy: effectiveCapabilities,
       boundPolicy
     };
+  }
+
+  async function captureOutcomeSnapshot(input, runId, confirmedStopped) {
+    if (!worktreeManager) return null;
+    let run = null;
+    try {
+      run = repository.getAgentRun({
+        projectId:input.projectId,missionId:input.missionId,id:runId
+      });
+      if (!run || run.workspaceMode === 'read_only') return null;
+      const currentDispatch = repository.getRunDispatch({
+        projectId:input.projectId,missionId:input.missionId,runId
+      });
+      const phase = confirmedStopped
+        && ['exited','closed'].includes(currentDispatch?.status)
+        && !run.leaseOwner && !run.leaseExpiresAt
+        ? 'final' : 'observation';
+      return await worktreeManager.recordRunSnapshot({
+        projectId:input.projectId,
+        missionId:input.missionId,
+        runId,
+        phase,
+        actor:input.actor,
+        idempotencyKey:`auto-snapshot:${runId}:${run.attempt}:${run.leaseGeneration}:${phase}`,
+        requestId:input.requestId ?? input.request?.requestId ?? null
+      });
+    } catch (error) {
+      try {
+        worktreeManager.recordSnapshotFailure({
+          projectId:input.projectId,
+          missionId:input.missionId,
+          runId,
+          actor:input.actor,
+          error
+        });
+      } catch {
+        // Snapshot/diagnostic failure must not rewrite the authoritative exit.
+      }
+      return null;
+    }
   }
 
   async function postLaunchFailure(input, plan, error) {
@@ -457,7 +533,7 @@ export function createMissionRunLauncher({
         ? recordError.code : 'STATE_RECORD_FAILED';
       // Preserve the first failure. Lease expiry recovery remains available.
     }
-    return {
+    const result = {
       runId: plan.run.id,
       runtimeSessionId: null,
       processId: null,
@@ -473,6 +549,8 @@ export function createMissionRunLauncher({
       failureCode: serialized.code,
       verification: { status: 'pending', passed: false, independent: false }
     };
+    await captureOutcomeSnapshot(input, plan.run.id, false);
+    return result;
   }
 
   async function markUncertain(input, plan, error, visibleResult = null, started = true) {
@@ -511,7 +589,7 @@ export function createMissionRunLauncher({
     const reportedStarted = visibleResult && Object.hasOwn(visibleResult, 'started')
       ? visibleResult.started === true
       : started === true;
-    return {
+    const result = {
       runId: plan.run.id,
       runtimeSessionId,
       processId,
@@ -537,6 +615,8 @@ export function createMissionRunLauncher({
       logRef: visibleResult?.logRef ?? null,
       verification: { status: 'pending', passed: false, independent: false }
     };
+    await captureOutcomeSnapshot(input, plan.run.id, false);
+    return result;
   }
 
   async function launch(trustedInput, rawRequest) {
@@ -565,8 +645,20 @@ export function createMissionRunLauncher({
       return replayLaunchResult(request.runId, replay);
     }
     const plan = await preflight(trusted, request);
+    const strictCurrent = worktreeManager
+      ? await worktreeManager.verifyRunWorkspace({
+        projectId:trusted.projectId,
+        missionId:trusted.missionId,
+        runId:plan.run.id,
+        purpose:'pre-permit',
+        requireClean:plan.run.workspaceMode !== 'read_only',
+        expectedHead:plan.run.workspaceMode === 'read_only' ? null : plan.run.baseCommit,
+        requireActive:plan.run.workspaceMode !== 'read_only'
+      })
+      : null;
     const currentWorkspace = await inspectRunWorkspaceRoot({
-      mission: plan.mission, run: plan.run
+      mission: plan.mission, run: plan.run,
+      managedWorkspace: strictCurrent
     });
     if (!currentWorkspace.valid) {
       throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', currentWorkspace.message, {
@@ -665,6 +757,32 @@ export function createMissionRunLauncher({
         });
         secrets.push(credential);
       }
+      let executionWorkspacePath = plan.workspacePath;
+      if (worktreeManager) {
+        try {
+          const postPermitWorkspace = await worktreeManager.verifyRunWorkspace({
+            projectId:trusted.projectId,
+            missionId:trusted.missionId,
+            runId:plan.run.id,
+            purpose:'post-permit',
+            requireClean:plan.run.workspaceMode !== 'read_only',
+            expectedHead:plan.run.workspaceMode === 'read_only'
+              ? null : plan.run.baseCommit,
+            requireActive:plan.run.workspaceMode !== 'read_only'
+          });
+          if (!sameRunWorkspaceRoot(plan.workspaceObservation, postPermitWorkspace)) {
+            throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
+              '发放启动许可后 Run 工作区被替换，拒绝调用执行器', {
+                details:{ reason:'RUN_ROOT_CHANGED_AFTER_PERMIT' }
+              });
+          }
+          executionWorkspacePath = postPermitWorkspace.path;
+        } catch (error) {
+          return await markUncertain({
+            ...ids, actor:trusted.actor, generation:request.expectedGeneration
+          }, plan, error, null, false);
+        }
+      }
       const subagentController = plan.subagents.mode === 'native'
         ? createSubagentBudgetController({
           evaluation: plan.subagents,
@@ -695,7 +813,7 @@ export function createMissionRunLauncher({
         model: plan.run.model,
         reasoningLevel: plan.run.reasoningLevel,
         workspaceMode: plan.run.workspaceMode,
-        workspacePath: plan.workspacePath,
+        workspacePath: executionWorkspacePath,
         generation: request.expectedGeneration,
         timeoutSeconds: plan.policy.execution_policy.timeout_seconds,
         maxRetries: plan.policy.execution_policy.max_retries,
@@ -822,7 +940,8 @@ export function createMissionRunLauncher({
               resourcePath,
               now:currentTime(),
               effectivePermissionScope:plan.permissionScope,
-              artifactStorageKind:storageKind
+              artifactStorageKind:storageKind,
+              worktreeManager
             });
             return repository.createWorkerArtifact({
               ...ids,
@@ -897,7 +1016,7 @@ export function createMissionRunLauncher({
             failureSummary: normalizedError.message,
             exitCode: errorExitCode
           });
-          return clientResult(plan.run.id, {
+          const outcomeResult = clientResult(plan.run.id, {
             started: reportedStarted,
             runtimeSessionId: activeEntry.sessionId,
             processId: activeEntry.processId,
@@ -910,6 +1029,10 @@ export function createMissionRunLauncher({
             runState: 'failed',
             dispatchStatus: terminal.status
           }, secrets);
+          await captureOutcomeSnapshot({
+            ...ids, actor:trusted.actor, requestId:request.requestId
+          }, plan.run.id, true);
+          return outcomeResult;
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
@@ -1068,12 +1191,16 @@ export function createMissionRunLauncher({
             expectedGeneration: request.expectedGeneration,
             idempotencyKey: commandKey('cancelled', plan.run.id, request.expectedGeneration)
           });
-          return clientResult(plan.run.id, {
+          const cancelledResult = clientResult(plan.run.id, {
             ...result,
             failureCode:'RUN_CANCELLED',
             runState: 'cancelled',
             dispatchStatus: terminal.status
           }, secrets);
+          await captureOutcomeSnapshot({
+            ...ids, actor:trusted.actor, requestId:request.requestId
+          }, plan.run.id, true);
+          return cancelledResult;
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
@@ -1092,7 +1219,7 @@ export function createMissionRunLauncher({
             failureSummary: outcomeError.message,
             exitCode: result.exitCode
           });
-          return clientResult(plan.run.id, {
+          const failedResult = clientResult(plan.run.id, {
             ...result,
             error: serializeRuntimeError(outcomeError),
             failureCode: outcomeError.code,
@@ -1100,6 +1227,10 @@ export function createMissionRunLauncher({
             runState: 'failed',
             dispatchStatus: terminal.status
           }, secrets);
+          await captureOutcomeSnapshot({
+            ...ids, actor:trusted.actor, requestId:request.requestId
+          }, plan.run.id, true);
+          return failedResult;
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
@@ -1125,7 +1256,7 @@ export function createMissionRunLauncher({
               details: { exitCode: result.exitCode }
             }
           );
-          return clientResult(plan.run.id, {
+          const exitResult = clientResult(plan.run.id, {
             ...result,
             error: serializeRuntimeError(exitError),
             failureCode: 'EXECUTOR_EXIT',
@@ -1133,12 +1264,20 @@ export function createMissionRunLauncher({
             runState: 'failed',
             dispatchStatus: terminal.status
           }, secrets);
+          await captureOutcomeSnapshot({
+            ...ids, actor:trusted.actor, requestId:request.requestId
+          }, plan.run.id, true);
+          return exitResult;
         }
-        return clientResult(plan.run.id, {
+        const blockedResult = clientResult(plan.run.id, {
           ...result,
           runState: 'blocked',
           dispatchStatus: terminal.status
         }, secrets);
+        await captureOutcomeSnapshot({
+          ...ids, actor:trusted.actor, requestId:request.requestId
+        }, plan.run.id, true);
+        return blockedResult;
       } catch (recordError) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration

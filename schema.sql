@@ -1,7 +1,10 @@
 -- SQLite schema snapshot for tests and tools. Text timestamps are UTC ISO-8601.
--- Runtime initialization still executes the full Migration 1-11 chain. The v9
--- dependency trigger permits Legacy/Legacy rows only while version 9 has not
--- been recorded, preserving the one-time Migration 3 backfill before closing.
+-- This file is the frozen v11 standalone snapshot. Migration 1-11 remain the
+-- historical chain used by regression drills; the production server requests
+-- the v12 Worktree increment after this snapshot, and schema_migrations records
+-- the applied version. The v9 dependency trigger permits Legacy/Legacy rows
+-- only while version 9 has not been recorded, preserving the one-time
+-- Migration 3 backfill before closing.
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   prefix TEXT NOT NULL UNIQUE,

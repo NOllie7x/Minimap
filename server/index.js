@@ -20,6 +20,8 @@ import {
 import { createMissionRunLifecycleService } from './mission-run-lifecycle-service.js';
 import { createMissionRunRecoveryService } from './mission-run-recovery.js';
 import { createGitWorkspaceObserver } from './git-workspace-observer.js';
+import { createWorktreeManager } from './worktree-manager.js';
+import { createIntegrationManager } from './integration-manager.js';
 import { createCredentialStore } from './credential-store.js';
 import { runtimeMatrix } from './runtime-catalog.js';
 import { productionAdapters } from './runtime-adapter-registry.js';
@@ -30,6 +32,11 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.resolve(process.env.MINIMAP_DATA_DIR || path.join(ROOT, 'var'));
 const DB_FILE = path.resolve(process.env.MINIMAP_DB_FILE || path.join(DATA_DIR, 'minimap.db'));
+const WORKTREE_ROOT = path.resolve(
+  process.env.MINIMAP_WORKTREE_ROOT || path.join(DATA_DIR, 'worktrees')
+);
+const GIT_EXECUTABLE = process.env.MINIMAP_GIT_EXECUTABLE
+  ? path.resolve(process.env.MINIMAP_GIT_EXECUTABLE) : null;
 const LEGACY_DATA_FILE = path.resolve(process.env.MINIMAP_DATA_FILE || path.join(DATA_DIR, 'minimap.json'));
 const PUBLIC_DIR = path.join(ROOT, 'web');
 const PORT = Number(process.env.PORT || 8765);
@@ -137,6 +144,8 @@ let missionRunLauncher;
 let missionRunLifecycleService;
 let missionRunRecoveryService;
 let missionGovernanceService;
+let worktreeManager;
+let integrationManager;
 let stateRecoveryHealthy = true;
 
 function now() { return new Date().toISOString(); }
@@ -494,16 +503,41 @@ async function loadState() {
     CREATE INDEX IF NOT EXISTS idx_peer_asks_recipient_status ON peer_asks(recipient_id, status);
   `);
   try { database.exec('ALTER TABLE tasks ADD COLUMN blocked_by TEXT'); } catch { /* already present */ }
-  runMigrations(database);
+  runMigrations(database, { through: 12 });
   repository = createRepository({ database });
+  worktreeManager = createWorktreeManager({
+    database,
+    repository,
+    gitExecutable: GIT_EXECUTABLE,
+    dataDir: DATA_DIR,
+    worktreeRoot: WORKTREE_ROOT,
+    reservedPaths: [
+      DB_FILE,
+      path.join(DATA_DIR, 'credentials'),
+      path.join(DATA_DIR, 'backups'),
+      path.join(DATA_DIR, 'tmp')
+    ]
+  });
+  integrationManager = createIntegrationManager({
+    database,
+    repository,
+    runtimeMatrix,
+    worktreeManager,
+    // Production registrations are intentionally empty in stage 4. Trusted
+    // test/configuration callers may inject fixed commands in-process.
+    stepChecks: [],
+    finalChecks: []
+  });
   missionGovernanceService = createMissionGovernanceService({
     repository,
-    runtimeMatrix
+    runtimeMatrix,
+    worktreeManager
   });
   missionRunLauncher = createMissionRunLauncher({
     repository,
     runtimeMatrix,
     adapters: productionAdapters,
+    worktreeManager,
     credentialStore: createCredentialStore({
       directory: path.join(DATA_DIR, 'credentials'),
       namespace: 'production'
@@ -513,16 +547,22 @@ async function loadState() {
     repository,
     runtimeMatrix,
     launcher: missionRunLauncher,
-    verifier: null
+    verifier: null,
+    worktreeManager,
+    integrationManager
   });
   missionRunRecoveryService = createMissionRunRecoveryService({
     repository,
     runtimeMatrix,
+    worktreeManager,
     workspaceObserver: createGitWorkspaceObserver({
-      gitExecutable: process.env.MINIMAP_GIT_EXECUTABLE || null
+      gitExecutable: GIT_EXECUTABLE
     }),
+    managedRoots: [WORKTREE_ROOT],
     hostIdentity: os.hostname()
   });
+  await worktreeManager.recoverOnStartup();
+  await integrationManager.recoverOnStartup();
   await missionRunRecoveryService.recoverOnStartup();
   const projectRows = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
   if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) {
@@ -1250,7 +1290,7 @@ async function route(req, res) {
       return send(res,201,{result,request_id:res.requestId});
     }
     const missionRunCommandMatch =
-      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/commands\/(bind-workspace|enqueue|claim|completion-request|deliver-input|verify|retry|cancel)$/
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/commands\/(bind-workspace|prepare-workspace|enqueue|claim|completion-request|deliver-input|verify|retry|cancel)$/
         .exec(pathname);
     if (missionRunCommandMatch) {
       const project = projectByPrefix(decodeURIComponent(missionRunCommandMatch[1]).toUpperCase());
@@ -1276,6 +1316,7 @@ async function route(req, res) {
       }
       const commandMap = {
         'bind-workspace': ['bind-workspace',(service,context,value) => service.bindWorkspace(context,value)],
+        'prepare-workspace': ['bind-workspace',(service,context,value) => service.prepareExecutionWorkspace(context,value)],
         enqueue: ['enqueue-run',(service,context,value) => service.enqueueExecutionRun(context,value)],
         claim: ['claim-run',(service,context,value) => service.claimExecutionRun(context,value)],
         'completion-request': ['complete-run',(service,context,value) => service.requestCompletion(context,value)],
@@ -1365,7 +1406,7 @@ async function route(req, res) {
       });
       let result;
       if (operation === 'retire') {
-        result = missionRunRecoveryService.retireUncertain(trusted,{
+        result = await missionRunRecoveryService.retireUncertain(trusted,{
           ...input,missionId,requestId:input.requestId ?? res.requestId
         });
       } else {
@@ -1511,7 +1552,8 @@ async function route(req, res) {
           resourcePath,
           effectivePermissionScope,
           artifactStorageKind: suffix === 'artifacts'
-            ? (input.artifact.storage_kind ?? 'relative_path') : 'relative_path'
+            ? (input.artifact.storage_kind ?? 'relative_path') : 'relative_path',
+          worktreeManager
         });
       } catch (caught) {
         await auditDeniedMissionRunRequest({
@@ -1657,6 +1699,150 @@ async function route(req, res) {
         request_id: res.requestId
       });
     }
+    const integrationPrepareMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/integration\/prepare$/
+        .exec(pathname);
+    if (integrationPrepareMatch) {
+      const project = projectByPrefix(
+        decodeURIComponent(integrationPrepareMatch[1]).toUpperCase()
+      );
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'POST') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Integration 准备入口只支持 POST');
+      }
+      if (!checkWrite(res, project, subject)) return;
+      const memberRole = membership(project.id, subject)?.role;
+      if (project.owner !== subject
+          && !['manager', 'admin'].includes(memberRole)) {
+        return error(res, 403, 'PERMISSION_DENIED',
+          '只有 Mission 管理者可以调用 Integration');
+      }
+      const missionId = decodeURIComponent(integrationPrepareMatch[2]);
+      const input = await body(req);
+      const idempotencyKey = input?.idempotencyKey
+        ?? (req.headers['idempotency-key']
+          ? String(req.headers['idempotency-key']) : undefined);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)
+          || Object.keys(input).some(key =>
+            !['idempotencyKey', 'requestId'].includes(key))
+          || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+          || idempotencyKey.length > 256) {
+        return error(res, 400, 'INTEGRATION_INPUT_INVALID',
+          'Integration 准备命令字段或幂等键无效');
+      }
+      const result = await integrationManager.prepareFullIntegration({
+        projectId: project.id,
+        missionId,
+        actor: subject,
+        idempotencyKey
+      });
+      return send(res, 200, { result, request_id: res.requestId });
+    }
+    const integrationRollbackMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/integration\/([^/]+)\/rollback$/
+        .exec(pathname);
+    if (integrationRollbackMatch) {
+      const project = projectByPrefix(
+        decodeURIComponent(integrationRollbackMatch[1]).toUpperCase()
+      );
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'POST') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Integration 回滚入口只支持 POST');
+      }
+      if (!checkWrite(res, project, subject)) return;
+      const memberRole = membership(project.id, subject)?.role;
+      if (project.owner !== subject
+          && !['manager', 'admin'].includes(memberRole)) {
+        return error(res, 403, 'PERMISSION_DENIED',
+          '只有 Mission 管理者可以回滚 Integration');
+      }
+      const missionId = decodeURIComponent(integrationRollbackMatch[2]);
+      const integrationId = decodeURIComponent(integrationRollbackMatch[3]);
+      const input = await body(req);
+      const idempotencyKey = input?.idempotencyKey
+        ?? (req.headers['idempotency-key']
+          ? String(req.headers['idempotency-key']) : undefined);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)
+          || Object.keys(input).some(key =>
+            !['idempotencyKey', 'requestId'].includes(key))
+          || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+          || idempotencyKey.length > 256) {
+        return error(res, 400, 'INTEGRATION_INPUT_INVALID',
+          'Integration 回滚命令字段或幂等键无效');
+      }
+      const result = await integrationManager.rollbackIntegration({
+        projectId: project.id,
+        missionId,
+        integrationId,
+        actor: subject,
+        idempotencyKey
+      });
+      return send(res, 200, { result, request_id: res.requestId });
+    }
+    const integrationStatusMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/integration\/([^/]+)$/
+        .exec(pathname);
+    if (integrationStatusMatch) {
+      const project = projectByPrefix(
+        decodeURIComponent(integrationStatusMatch[1]).toUpperCase()
+      );
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'GET') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Integration 状态入口只支持 GET');
+      }
+      return send(res, 200, {
+        result: integrationManager.getStatus({
+          projectId: project.id,
+          missionId: decodeURIComponent(integrationStatusMatch[2]),
+          integrationId: decodeURIComponent(integrationStatusMatch[3])
+        }),
+        request_id: res.requestId
+      });
+    }
+    const worktreeCleanupMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/worktrees\/([^/]+)\/cleanup$/
+        .exec(pathname);
+    if (worktreeCleanupMatch) {
+      const project = projectByPrefix(
+        decodeURIComponent(worktreeCleanupMatch[1]).toUpperCase()
+      );
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'POST') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Worktree 清理入口只支持 POST');
+      }
+      if (!checkWrite(res, project, subject)) return;
+      const memberRole = membership(project.id, subject)?.role;
+      if (project.owner !== subject
+          && !['manager', 'admin'].includes(memberRole)) {
+        return error(res, 403, 'PERMISSION_DENIED',
+          '只有 Mission 管理者可以显式清理 Worktree');
+      }
+      const missionId = decodeURIComponent(worktreeCleanupMatch[2]);
+      const workspaceId = decodeURIComponent(worktreeCleanupMatch[3]);
+      const input = await body(req);
+      const idempotencyKey = input?.idempotencyKey
+        ?? (req.headers['idempotency-key']
+          ? String(req.headers['idempotency-key']) : undefined);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)
+          || Object.keys(input).some(key =>
+            !['idempotencyKey', 'decisionId', 'requestId'].includes(key))
+          || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+          || idempotencyKey.length > 256
+          || typeof input.decisionId !== 'string' || !input.decisionId) {
+        return error(res, 400, 'INVALID_WORKTREE_INPUT',
+          'Worktree 清理需要幂等键和已批准 Decision');
+      }
+      const result = await worktreeManager.cleanupWorkspace({
+        projectId: project.id,
+        missionId,
+        workspaceId,
+        decisionId: input.decisionId,
+        actor: subject,
+        idempotencyKey,
+        requestId: input.requestId ?? res.requestId
+      });
+      return send(res, 200, { result, request_id: res.requestId });
+    }
     const missionMatch = /^\/api\/v1\/projects\/([^/]+)\/missions(?:\/([^/]+)(?:\/commands\/([^/]+))?)?$/.exec(pathname);
     if (missionMatch) {
       const project = projectByPrefix(decodeURIComponent(missionMatch[1]).toUpperCase());
@@ -1733,7 +1919,7 @@ async function route(req, res) {
           idempotencyKey,
           requestId: input.requestId ?? res.requestId
         };
-        const result = commandMap[commandName](
+        const result = await commandMap[commandName](
           missionGovernanceService, missionContext, commandInput
         );
         hydrateStateOrThrow();

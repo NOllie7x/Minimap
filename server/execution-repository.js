@@ -14,7 +14,10 @@ const RESERVED_WORKER_EVENT_TYPES = new Set([
   'run.verified', 'run.verification_failed',
   'executor.exited', 'run.recovery_required', 'run.retired', 'run.launch_failed',
   'run.cancel.requested', 'run.cancel.confirmed', 'run.cancelled', 'artifact.created',
-  'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved'
+  'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved',
+  'run.worktree_ready', 'run.read_only_access_bound', 'run.workspace_snapshot_recorded',
+  'run.workspace_snapshot_verified', 'run.workspace_observation_recorded',
+  'run.workspace_snapshot_failed', 'worktree.cleaned'
 ]);
 
 function fail(status, code, message) {
