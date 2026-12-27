@@ -205,7 +205,7 @@ schema，复用已有实体和字段；不要仅为满足命名而重复建立�
 
 -   [x] Agent Run 创建时保存 Agent Profile
     的不可变配置快照，避免后续修改 Profile 改变历史 Run 的解释。
--   [ ] 快照包含 Provider、Model、Reasoning
+-   [x] 快照包含 Provider、Model、Reasoning
     Level、Executor、工具、权限、预算和 Runtime 能力版本；不包含明文 API
     Key。
 -   [ ] Mission Start、Run Dispatch、Synthesis、Human Decision
@@ -214,7 +214,7 @@ schema，复用已有实体和字段；不要仅为满足命名而重复建立�
 -   [x] 数据库状态变更与待执行 Dispatch
     记录采用可靠事务边界；避免数据库显示已派发但进程没有启动，或进程启动却没有对应
     Run 记录。
--   [ ] 关键状态变更和对应事件在同一事务中落库，或采用可靠 Outbox 机制。
+-   [x] 关键状态变更和对应事件在同一事务中落库，或采用可靠 Outbox 机制。
 -   [x] 不允许通过全量重写旧表的方式迁移新字段。
 
 ### 2.4 迁移与回滚
@@ -375,6 +375,8 @@ Agent = Model + Role + Tools + Workspace + Permissions + Budget + Runtime
 
 ## 4. 阶段 3：Mission / Plan / Run 生命周期与服务层
 
+> **子阶段 3.1–3.3 本地工程验收（2026-12-27）：** 见[Mission 规划与治理报告](../mission-planning-governance-report.md)和 [ADR-0005](../adr/0005-mission-planning-command-authority.md)。本轮 §4.1（10）、§4.2（18）、§4.3（7）共 35 项中 34 项通过；最终拒绝交付 M06 部分完成，正向操作等待阶段 8 独立验证。确定性 Planner/Reviewer 替身不冒充真实模型。§4.4–§4.5、真实 Runtime、Worktree、调度器、Synthesis、SSE 和前端未启动。
+
 ### 4.1 Mission 生命周期
 
 保留原有状态集合：
@@ -392,58 +394,58 @@ draft
 终止态：failed / cancelled / rejected
 ```
 
--   [ ] 实现合法状态转换表。
--   [ ] 所有状态转换由服务端管理，Agent 不得直接修改 Mission 状态。
--   [ ] `blocked`
+-   [x] 实现合法状态转换表。
+-   [x] 所有状态转换由服务端管理，Agent 不得直接修改 Mission 状态。
+-   [x] `blocked`
     表示等待人工决策、外部依赖或可恢复条件；解除阻塞必须记录原因。
--   [ ] `failed` 表示系统判定 Mission 无法按当前策略继续。
--   [ ] `cancelled` 表示用户或授权操作主动取消。
--   [ ] `rejected` 表示用户决定不接受当前 Mission 结果并终止该 Mission。
--   [ ] 若用户要求修改后继续，明确创建新 Plan Version /
+-   [x] `failed` 表示系统判定 Mission 无法按当前策略继续。
+-   [x] `cancelled` 表示用户或授权操作主动取消。
+-   [ ] `rejected` 表示用户决定不接受当前 Mission 结果并终止该 Mission。**（部分完成：领域语义、最终拒绝证据门槛与错误态安全拒绝已实现；正向 awaiting_review 依赖阶段 8 独立验证。）**
+-   [x] 若用户要求修改后继续，明确创建新 Plan Version /
     新执行阶段，不能悄悄覆盖已批准计划。
--   [ ] 每次状态转换记录 actor、reason、timestamp 和关联事件。
--   [ ] 非法状态转换返回明确错误码。
--   [ ] 重复请求不产生重复副作用。
+-   [x] 每次状态转换记录 actor、reason、timestamp 和关联事件。
+-   [x] 非法状态转换返回明确错误码。
+-   [x] 重复请求不产生重复副作用。
 
 ### 4.2 Plan 结构与版本
 
--   [ ] 默认由单一 Planner 生成结构化 Plan Draft。
--   [ ] 仅在明确检查点（文件范围重叠、接口冲突、高风险判断）调用有界
+-   [x] 默认由单一 Planner 生成结构化 Plan Draft。
+-   [x] 仅在明确检查点（文件范围重叠、接口冲突、高风险判断）调用有界
     Reviewer。
--   [ ] Planner 最多一轮自动修订；仍未解决则升级为人工决策。
--   [ ] Plan 必须包含
+-   [x] Planner 最多一轮自动修订；仍未解决则升级为人工决策。
+-   [x] Plan 必须包含
     `goal`、`acceptance_criteria`、`assumptions`、`workstreams`、`integration_strategy`、`risks`、`open_questions`。
--   [ ] Plan 增加 `schema_version`、`required_workstreams`
+-   [x] Plan 增加 `schema_version`、`required_workstreams`
     或等价的必需性标记。
--   [ ] 每个 Workstream 必须包含目标、Agent
+-   [x] 每个 Workstream 必须包含目标、Agent
     Profile、输入、依赖、只读范围、可写范围、验收测试、预期产物、预算和失败策略。
--   [ ] Plan 明确接口契约、共享文件和集成顺序。
--   [ ] Plan 标明哪些任务可以并行，哪些必须顺序执行。
--   [ ] Plan 标明 Runtime 能力要求，例如是否需要原生 Subagent、MCP
+-   [x] Plan 明确接口契约、共享文件和集成顺序。
+-   [x] Plan 标明哪些任务可以并行，哪些必须顺序执行。
+-   [x] Plan 标明 Runtime 能力要求，例如是否需要原生 Subagent、MCP
     或特定工具。
--   [ ] 服务端校验依赖图无环。
--   [ ] 服务端校验无未分配 Workstream。
--   [ ] 服务端校验写入范围无未解决重叠。
--   [ ] 服务端校验 Agent 具备所需工具和 Runtime 能力。
--   [ ] 服务端校验并发、Token、费用和时间预算。
--   [ ] 服务端校验 Workstream 数量不超过 MVP 上限。
--   [ ] 计划版本不可原地修改；每次修订产生新版本和新 hash。
--   [ ] 用户批准绑定具体 Plan Version / Hash。
--   [ ] 已批准计划发生实质变化时必须重新批准。
+-   [x] 服务端校验依赖图无环。
+-   [x] 服务端校验无未分配 Workstream。
+-   [x] 服务端校验写入范围无未解决重叠。
+-   [x] 服务端校验 Agent 具备所需工具和 Runtime 能力。
+-   [x] 服务端校验并发、Token、费用和时间预算。
+-   [x] 服务端校验 Workstream 数量不超过 MVP 上限。
+-   [x] 计划版本不可原地修改；每次修订产生新版本和新 hash。
+-   [x] 用户批准绑定具体 Plan Version / Hash。
+-   [x] 已批准计划发生实质变化时必须重新批准。
 
 ### 4.3 Human Decision 生命周期
 
--   [ ] 定义人工决策类型：Plan Approval、Clarification、Scope
+-   [x] 定义人工决策类型：Plan Approval、Clarification、Scope
     Conflict、Budget Override、Permission Approval、Run
     Recovery、Synthesis Exception、Final Acceptance。
--   [ ] 每个决策请求关联 Project、Mission、Workstream 和 Run（适用时）。
--   [ ] 决策请求包含问题、上下文、可选行动、风险和超时策略。
--   [ ] 决策状态至少区分
+-   [x] 每个决策请求关联 Project、Mission、Workstream 和 Run（适用时）。
+-   [x] 决策请求包含问题、上下文、可选行动、风险和超时策略。
+-   [x] 决策状态至少区分
     pending、approved、rejected、expired、cancelled。
--   [ ] 用户响应、决策人和解决时间必须持久化。
--   [ ] 决策完成后只恢复受影响的 Run / Mission，不重复启动其他已完成
+-   [x] 用户响应、决策人和解决时间必须持久化。
+-   [x] 决策完成后只恢复受影响的 Run / Mission，不重复启动其他已完成
     Run。
--   [ ] 对高风险操作，默认超时不等于批准。
+-   [x] 对高风险操作，默认超时不等于批准。
 
 ### 4.4 Agent Run 生命周期
 

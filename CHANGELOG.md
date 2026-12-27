@@ -6,6 +6,12 @@ All notable changes to Minimap are documented here.
 
 ### Changed
 
+- Added server-authoritative Mission commands and strict transition table over the existing Schema v11; no timestamp-based version lock or new migration is used.
+- Mission planning, Plan validation and Plan Approval now use project-scoped `mission-v1-` idempotency receipts in `idempotency_keys`, with replay authorization and same-key/different-body conflict handling.
+- Plan v2 validation now computes deterministic topology, parallel batches, path conflict analysis, Profile permission/Runtime checks, budget aggregation and evidence fingerprints on the server.
+- Approving a Plan and generating 1–3 Mission Tasks, dependency edges, old-task invalidation, Mission state, events and receipt now commit in one `BEGIN IMMEDIATE` transaction without creating a Run or launch permit.
+- Human Decision handling now covers all eight types, explicit options/risk/deadlines, trusted-clock expiry, mutual exclusion and high-risk timeout refusal, while Plan Approval and Run Recovery retain dedicated rules.
+- Reopening planning or cancelling a Mission refuses when active/uncertain Runs or Task leases exist; completed/awaiting-review transitions fail closed until independent verification exists.
 - Agent Profile v2 adds explicit capability requirements, permission scopes, four budget ceilings, execution policy and immutable Run snapshots while preserving legacy profile readability.
 - Added the trusted unified Mission Run launch gate for snapshot requirements, lease, workspace, budget, credential binding and Adapter enforcement; production adapters remain fail-closed.
 - Adapter events are normalized, size-limited, redacted, required to carry stable IDs and validated for ownership/order/replay before persistence.
@@ -46,6 +52,11 @@ All notable changes to Minimap are documented here.
 
 ### Added
 
+- Mission governance HTTP endpoints for Mission create/read and allowlisted commands; successful commands reload the legacy in-memory Task read model from SQLite.
+- Structured Plan v2 validator and deterministic Planner/Reviewer substitute orchestration with at most two Reviewers and one persisted Planner revision.
+- Mission Task/ticket allocation and dependency materialization with original `source_plan_id` and `workstream_key`, plus legacy Task API/Lease isolation.
+- Mission planning governance test covering normal/minimal paths, malformed Plans, version replacement, stale evidence, all Decision types, independent-connection races, commit/task/dependency/event/receipt rollback, HTTP authorization and restart.
+- ADR-0005 and `docs/mission-planning-governance-report.md`; full test entry is now 28 suites.
 - Windows current-user DPAPI credential envelope behind opaque `keychain:` references, scoped to project/provider/executor/model/profile/role/permission digest/worker/mission.
 - Strict path containment checks for traversal, Windows Junction/reparse, UNC, drive changes, case and changed-path scenarios, plus server-registered command and independent high-risk operation authorization.
 - MCP tools `minimap_run_context`, `minimap_run_event` and `minimap_run_artifact`; existing 9 tools remain compatible for 12 total.

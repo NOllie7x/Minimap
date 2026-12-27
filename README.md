@@ -39,6 +39,20 @@ npm run runtime:joint:test
 
 详见 [Adapter、Subagent 与安全边界报告](docs/runtime-adapter-subagent-security-report.md)和 [ADR-0004](docs/adr/0004-runtime-adapter-subagent-security-boundary.md)。
 
+## Mission 规划与人工审批
+
+v0.3 子阶段 3.1–3.3 已建立可调用的 Mission 规划服务。项目负责人可以创建 Mission、开始单 Planner 规划、提交并校验 Plan v2、按明确触发点完成至多 2 名 Reviewer 的有界审查、申请并处理绑定具体版本的 Plan Approval Decision。批准与 1～3 个 Mission Task/依赖生成在同一个 SQLite 写事务内提交。
+
+Mission 状态只经服务端命令变更；不提供任意 `setState`。同一 Project 的 `planning/awaiting_plan_approval/running/blocked/synthesizing/awaiting_review` 均占用活动名额，`blocked` 不会释放名额。命令回执使用现有 `idempotency_keys` 的 `mission-v1-` 命名空间，同一键同参返回原回执，同键异参返回 `409 IDEMPOTENCY_KEY_CONFLICT`。
+
+Plan v2 校验依赖图、Write/Read 冲突、Profile 权限与 Runtime 证据、预算、并发、接口/共享文件契约和确定性拓扑。审批前与生成 Task 前都重验事实指纹；Profile、目录、章程或权限变化会使旧验证失效。批准后只生成 Mission Task 和依赖，不创建 Run、Dispatch、Lease 或启动许可。
+
+```powershell
+npm run mission:governance:test
+```
+
+详见 [Mission 规划与治理报告](docs/mission-planning-governance-report.md)和 [ADR-0005](docs/adr/0005-mission-planning-command-authority.md)。
+
 ## 环境与启动
 
 - Node.js 24（使用内置 `node:sqlite`，无需第三方运行依赖）
@@ -160,6 +174,9 @@ API 前缀为 `/api/v1`。常用路由：
 | GET | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/context` | 经身份、租约、阶段和工具授权后读取 Mission Run 上下文 |
 | POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/events` | 经 Run 身份与顺序校验后追加规范事件 |
 | POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/artifacts` | 校验路径、权限、摘要和大小后登记 Artifact 元数据 |
+| GET/POST | `/api/v1/projects/{prefix}/missions` | 列出或创建项目 Mission 草稿 |
+| GET | `/api/v1/projects/{prefix}/missions/{missionId}` | 读取 Mission、Plan、Decision、Task 与依赖 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/commands/{command}` | 经白名单命令启动规划、提交/审查/批准 Plan、阻塞/恢复、取消或处理 Decision；不接受任意目标状态 |
 
 本地开发版用 `x-minimap-actor` 请求头区分主体，`local-dev` 是开发管理员。该身份机制不提供登录或可信身份校验；不要直接暴露到公网或共享网络。正式多人部署前必须接入 OIDC/可信网关身份、CSRF 与速率限制，并完成权限和部署审查。
 
@@ -167,7 +184,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵及 Profile/Adapter、Subagent、安全凭证和联合验收等 27 组测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收和 Mission 规划治理等 28 组测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 
