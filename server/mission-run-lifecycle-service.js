@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
-import { canonicalJson, isJsonObject } from './mission-domain.js';
+import {
+  canonicalJson, isJsonObject, normalizeStrictPermissionScope
+} from './mission-domain.js';
 import {
   PLAN_VALIDATOR_VERSION, validateMissionPlan
 } from './mission-plan-validator.js';
@@ -8,8 +10,12 @@ import {
   createTrustedMissionRunContext, requireTrustedMissionRunContext
 } from './mission-run-launcher.js';
 import {
-  acceptanceEvidenceProblem, buildBoundExecutionPolicy, digestJson
+  acceptanceEvidenceProblem, buildBoundExecutionPolicy, digestJson,
+  verificationArtifactSetDigest
 } from './run-lifecycle-policy.js';
+import {
+  prepareVerificationWorkspace, reconfirmPassedVerificationWorkspace
+} from './run-verification-evidence.js';
 import { createRuntimeError, redactSecrets, safeDetails } from './runtime-errors.js';
 import { resolveContainedPath } from './security-policy.js';
 
@@ -492,19 +498,35 @@ export function createMissionRunLifecycleService({
     const artifacts = repository.listRunArtifacts({
       projectId:trusted.projectId,missionId,runId,limit:200
     });
-    let workspacePath = null;
-    const rawWorkspace = run.workspaceMode === 'read_only'
-      ? mission.workspaceRoot : run.worktreePath;
-    if (rawWorkspace) {
-      try {
-        const candidate = await resolveContainedPath(
-          mission.workspaceRoot,rawWorkspace,'verification workspace'
-        );
-        if ((await stat(candidate)).isDirectory()) workspacePath = candidate;
-      } catch {
-        workspacePath = null;
-      }
+    if (artifacts.some(artifact => artifact.verificationStatus !== 'pending')) {
+      throw lifecycleError('RUN_VERIFICATION_EVIDENCE_INVALID',
+        '当前 Attempt 已存在非 pending 产物，拒绝覆盖或写入部分验证结果');
     }
+    const boundPolicy = repository.getRunExecutionPolicy({
+      projectId:trusted.projectId,missionId,runId
+    });
+    if (!boundPolicy || !isJsonObject(boundPolicy.policy)) {
+      throw lifecycleError('RUN_EXECUTION_POLICY_MISSING',
+        '独立验证缺少当前 Run 的不可变执行策略');
+    }
+    const permissionScope = normalizeStrictPermissionScope(
+      boundPolicy.policy.permissionScope
+    );
+    const preparedWorkspace = await prepareVerificationWorkspace({
+      mission, run, artifacts, permissionScope
+    });
+    const workspacePath = preparedWorkspace.workspacePath;
+    const verificationBaseline = {
+      schemaVersion: 1,
+      runId: run.id,
+      runVersion: run.version,
+      runState: run.state,
+      attempt: run.attempt,
+      generation: run.leaseGeneration,
+      dispatchStatus: dispatch.status,
+      exitEventId: exitEvent.id,
+      artifactsDigest: verificationArtifactSetDigest(artifacts)
+    };
     const verifierContext = Object.freeze({
       projectId:trusted.projectId,
       missionId,
@@ -536,6 +558,12 @@ export function createMissionRunLifecycleService({
     const normalized = normalizeVerifierResult(rawResult,verifierSpec.id,{
       run,exitEvent,requiredAcceptance:verifierContext.requiredAcceptance
     });
+    if (normalized.outcome === 'passed') {
+      await reconfirmPassedVerificationWorkspace({
+        baseline: preparedWorkspace.baseline,
+        mission, run, artifacts, permissionScope
+      });
+    }
     return repository.recordRunVerification(commandInput(
       { ...trusted, missionId },missionId,input,{
         runId,expectedGeneration,expectedAttempt,verificationId,
@@ -545,7 +573,8 @@ export function createMissionRunLifecycleService({
         evidence:normalized.evidence,
         artifactChecks:normalized.artifactChecks,
         workspaceSummary:normalized.workspace,
-        exitEventId:exitEvent.id
+        exitEventId:exitEvent.id,
+        verificationBaseline
       }
     ));
   }

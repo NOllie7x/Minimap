@@ -185,6 +185,7 @@ export function createRunFixture({
   runtimeMatrix: suppliedRuntimeMatrix = null,
   adapters = [],
   verifier = deterministicVerifier(),
+  maxParallel = null,
   workspaceObserver = null,
   probe = null,
   recoveryOptions = {}
@@ -279,7 +280,7 @@ export function createRunFixture({
   const submitted = governance.submitPlanDraft(context,{
     missionId,
     schemaVersion:2,
-    plan:planV2(setup,selected),
+    plan:planV2(setup,selected,maxParallel === null ? {} : { max_parallel:maxParallel }),
     expectedLatestVersion:null,
     idempotencyKey:'fixture-submit-plan'
   });

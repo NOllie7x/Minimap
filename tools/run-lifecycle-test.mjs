@@ -15,6 +15,7 @@ import { normalizeAdapterResult } from '../server/adapter-contract.js';
 import { createRepository } from '../server/repository.js';
 import { createMissionRunLauncher } from '../server/mission-run-launcher.js';
 import { createMissionRunLifecycleService } from '../server/mission-run-lifecycle-service.js';
+import { fixtureIdentity } from './runtime-integration-fixture.mjs';
 
 let caseCounter = 0;
 
@@ -1084,7 +1085,9 @@ async function verificationNegativeAndNullExitCase() {
   }
 
   {
+    const apiIdentity = fixtureIdentity({ executorType:'api' });
     const { adapter } = createCountingAdapter({
+      identity:apiIdentity,
       execute: async (ctx,{ session }) => {
         const artifact = writeArtifactFixture(
           ctx.workspacePath,'src/a/output.txt','api result',`artifact_${ctx.runId}`
@@ -1096,7 +1099,8 @@ async function verificationNegativeAndNullExitCase() {
       }
     });
     const setup = createRunFixture({
-      name:'api-null-exit',adapters:[adapter],verifier:deterministicVerifier()
+      name:'api-null-exit',identity:apiIdentity,adapters:[adapter],
+      verifier:deterministicVerifier()
     });
     try {
       const attempt = await createAttempt(setup,{ name:'api-null' });

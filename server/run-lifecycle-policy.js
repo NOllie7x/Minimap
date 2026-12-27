@@ -40,6 +40,43 @@ export function digestJson(value) {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 }
 
+function decodedArtifactJson(artifact, camel, jsonColumn) {
+  if (Object.hasOwn(artifact, camel)) return artifact[camel] ?? null;
+  const raw = artifact[jsonColumn];
+  if (raw == null) return null;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); }
+  catch { return { invalidJson: raw }; }
+}
+
+// Run verification binds the exact persisted Artifact collection, including
+// immutable content metadata and verification fields. The same digest is
+// recomputed inside recordRunVerification's write transaction.
+export function verificationArtifactSetDigest(artifacts = []) {
+  const rows = [...artifacts].map(artifact => ({
+    id: artifact.id ?? null,
+    artifactType: artifact.artifactType ?? artifact.artifact_type ?? null,
+    name: artifact.name ?? null,
+    storageKind: artifact.storageKind ?? artifact.storage_kind ?? null,
+    storageRef: artifact.storageRef ?? artifact.storage_ref ?? null,
+    checksumAlgorithm: artifact.checksumAlgorithm ?? artifact.checksum_algorithm ?? null,
+    checksum: artifact.checksum ?? null,
+    sizeBytes: Number(artifact.sizeBytes ?? artifact.size_bytes ?? 0),
+    mimeType: artifact.mimeType ?? artifact.mime_type ?? null,
+    commitId: artifact.commitId ?? artifact.commit_id ?? null,
+    metadata: decodedArtifactJson(artifact, 'metadata', 'metadata_json'),
+    createdBy: artifact.createdBy ?? artifact.created_by ?? null,
+    createdAt: artifact.createdAt ?? artifact.created_at ?? null,
+    verificationStatus: artifact.verificationStatus
+      ?? artifact.verification_status ?? null,
+    verifiedAt: artifact.verifiedAt ?? artifact.verified_at ?? null,
+    verificationResult: decodedArtifactJson(
+      artifact, 'verificationResult', 'verification_result_json'
+    )
+  })).sort((left, right) => String(left.id).localeCompare(String(right.id)));
+  return digestJson({ schemaVersion: 1, artifacts: rows });
+}
+
 function artifactPathKey(value) {
   const normalized = validateRelativeAgentPath(value, 'expected_artifact');
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
@@ -120,6 +157,103 @@ export function acceptanceEvidenceProblem(acceptance, {
     }
   }
   return null;
+}
+
+function exitEvidenceConforms(result, executorType) {
+  if (result.processStatus !== 'exited' || result.exitSignal !== null) return false;
+  if (executorType === 'cli') return Number.isSafeInteger(result.exitCode);
+  return result.exitCode === null || Number.isSafeInteger(result.exitCode);
+}
+
+// One server-side disposition for every trusted Adapter implementation. The
+// Adapter's terminal status is still evidence; started/running are intermediate
+// facts and cannot become verification-ready merely because execute() returned.
+export function classifyAdapterOutcome(result, { executorType, startedConfirmed = false }) {
+  const status = result?.processStatus;
+  const existing = result?.error && typeof result.error === 'object'
+    && typeof result.error.code === 'string' ? result.error : null;
+  const baseDetails = {
+    adapterStatus:status ?? null,
+    exitCode:result?.exitCode ?? null,
+    exitSignal:result?.exitSignal ?? null,
+    stopConfirmed:false
+  };
+  const errorValue = (fallbackCode,fallbackMessage,extra = {}) => ({
+    code:existing?.code || fallbackCode,
+    message:existing?.message || fallbackMessage,
+    details:{
+      ...baseDetails,
+      ...(isJsonObject(existing?.details) ? existing.details : {}),
+      ...extra
+    }
+  });
+  const uncertain = (fallbackCode,fallbackMessage,reason) => ({
+    disposition:'uncertain',
+    error:errorValue(fallbackCode,fallbackMessage,{ reason })
+  });
+
+  if (existing && ['CANCEL_NOT_CONFIRMED','START_CONFIRMATION_FAILED'].includes(existing.code)) {
+    return uncertain(existing.code,existing.message,'EXECUTION_NOT_CONFIRMED');
+  }
+  if (['started','running','unknown'].includes(status)) {
+    return uncertain('EXECUTION_UNCERTAIN',
+      `Adapter 返回非终态结果 ${status}，当前调用已返回但没有可信停止证据`,
+      'NON_TERMINAL_EXECUTION_RESULT');
+  }
+  if (status === 'cancelled') {
+    if (existing) return uncertain(existing.code,existing.message,'CANCEL_NOT_CONFIRMED');
+    if (!startedConfirmed) {
+      return {
+        disposition:'launch_failure',
+        error:errorValue('RUN_CANCELLED','启动确认前已取消，未创建可确认进程',{
+          reason:'START_NOT_CONFIRMED'
+        })
+      };
+    }
+    return { disposition:'cancelled',error:null };
+  }
+  if (status === 'failed_to_start') {
+    if (startedConfirmed) {
+      return uncertain('EXECUTION_UNCERTAIN',
+        '启动已确认但 Adapter 同时声明 failed_to_start，证据冲突',
+        'CONFLICTING_START_EVIDENCE');
+    }
+    return {
+      disposition:'launch_failure',
+      error:errorValue('START_CONFIRMATION_FAILED','执行器未能启动',{
+        reason:'ADAPTER_REPORTED_FAILED_TO_START'
+      })
+    };
+  }
+  if (status === 'crashed' || status === 'timed_out') {
+    const fallbackCode = status === 'timed_out' ? 'RUN_TIMEOUT' : 'RUNTIME_CRASHED';
+    const fallbackMessage = status === 'timed_out'
+      ? '执行器超时并报告终止' : '执行器报告崩溃终止';
+    if (!startedConfirmed) {
+      return uncertain(fallbackCode,fallbackMessage,'TERMINAL_FAILURE_WITHOUT_START_CONFIRMATION');
+    }
+    return {
+      disposition:'failed',
+      error:errorValue(fallbackCode,fallbackMessage,{
+        reason:status === 'timed_out' ? 'TERMINAL_TIMEOUT' : 'TERMINAL_CRASH'
+      })
+    };
+  }
+  if (status === 'exited') {
+    if (!exitEvidenceConforms(result,executorType)) {
+      return uncertain('EXECUTION_UNCERTAIN',
+        'Adapter 声明 exited，但退出码或信号不符合执行器契约',
+        'EXIT_EVIDENCE_INCOMPLETE');
+    }
+    if (existing) {
+      return {
+        disposition:'failed',
+        error:errorValue(existing.code,existing.message,{ reason:'ADAPTER_REPORTED_FAILURE_AFTER_EXIT' })
+      };
+    }
+    return { disposition:'record_exit',error:null };
+  }
+  return uncertain('EXECUTION_UNCERTAIN','Adapter 结果缺少可识别的终态','UNKNOWN_ADAPTER_RESULT_STATUS');
 }
 
 export function effectiveSubagentPolicy(snapshot, workstream) {

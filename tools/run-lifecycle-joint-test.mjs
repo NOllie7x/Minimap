@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync,
-  writeFileSync
+  appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
+  symlinkSync, unlinkSync, utimesSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -22,6 +22,7 @@ import { createMissionRunLifecycleService } from '../server/mission-run-lifecycl
 import { createMissionRunRecoveryService } from '../server/mission-run-recovery.js';
 import { runtimeMatrix as productionRuntimeMatrix } from '../server/runtime-catalog.js';
 import { runtimeErrorTaxonomy } from '../server/runtime-errors.js';
+import { createApiAdapter } from '../server/runtime-adapters.js';
 
 const ROOT = isMainThread ? mkdtempSync(path.join(tmpdir(),'minimap-run-joint-')) : null;
 let caseCounter = 0;
@@ -786,6 +787,302 @@ function lifecycleErrorTaxonomyCase() {
   console.log('ok: lifecycle error taxonomy preserves classification, retryability and HTTP status');
 }
 
+async function adapterOutcomeAndExitEvidenceCase() {
+  const enforcement = createCountingAdapter().adapter.enforcement;
+  let verifiedScenarios = 0;
+
+  for (const scenario of [
+    {
+      id:'W01', mode:'exited', expectedRun:'blocked', expectedDispatch:'exited',
+      exitEvents:1, failure:null
+    },
+    {
+      id:'W02', mode:'started', expectedRun:'blocked', expectedDispatch:'uncertain',
+      exitEvents:0, failure:'EXECUTION_UNCERTAIN'
+    },
+    {
+      id:'W03', mode:'running', expectedRun:'blocked', expectedDispatch:'uncertain',
+      exitEvents:0, failure:'EXECUTION_UNCERTAIN'
+    },
+    {
+      id:'W04', mode:'crashed', expectedRun:'failed', expectedDispatch:'closed',
+      exitEvents:1, failure:'RUNTIME_CRASHED'
+    },
+    {
+      id:'W05', mode:'timed_out', expectedRun:'failed', expectedDispatch:'closed',
+      exitEvents:1, failure:'RUN_TIMEOUT'
+    },
+    {
+      id:'W06', mode:'failed', expectedRun:'failed', expectedDispatch:'closed',
+      exitEvents:1, failure:'RUNTIME_CRASHED'
+    },
+    {
+      id:'W07', mode:'unknown', expectedRun:'blocked', expectedDispatch:'uncertain',
+      exitEvents:0, failure:'EXECUTION_UNCERTAIN'
+    }
+  ]) {
+    let calls = 0;
+    const identity = fixtureIdentity({ executorType:'api' });
+    const adapter = createApiAdapter({
+      identity,
+      enforcement,
+      requiresCredential:false,
+      request:async () => {
+        calls += 1;
+        return { processStatus:scenario.mode };
+      },
+      decode:value => value
+    });
+    const setup = createRunFixture({
+      name:`outcome-${scenario.id}`,identity,adapters:[adapter]
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,`outcome-${scenario.id}`);
+      const claimed = claimRun(setup,prepared.runId);
+      const request = {
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:`launch-${scenario.id}`
+      };
+      const launched = await setup.launcher.launch(
+        workerAction(setup,'launch'),request
+      );
+      const run = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      });
+      const dispatch = setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId
+      });
+      const exitEvents = setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        type:'executor.exited',limit:20
+      });
+      assert.equal(calls,1,scenario.id);
+      assert.equal(run.state,scenario.expectedRun,scenario.id);
+      assert.equal(dispatch.status,scenario.expectedDispatch,scenario.id);
+      assert.equal(run.failureCode,scenario.failure,scenario.id);
+      assert.equal(exitEvents.length,scenario.exitEvents,scenario.id);
+      assert.equal(launched.verification.passed,false,scenario.id);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        type:'run.verified',limit:20
+      }).length,0,scenario.id);
+      if (scenario.expectedDispatch === 'uncertain') {
+        assert.equal(exitEvents.length,0,scenario.id);
+        const recovery = setup.repository.listHumanDecisions({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run_recovery'
+        });
+        assert.equal(recovery.length,1,scenario.id);
+        assert.equal(recovery[0].status,'pending',scenario.id);
+        const replay = await setup.launcher.launch(workerAction(setup,'launch'),request);
+        assert.equal(replay.replayed,true,scenario.id);
+        assert.equal(replay.launchGranted,false,scenario.id);
+        const restarted = createMissionRunLauncher({
+          repository:setup.repository,runtimeMatrix:setup.runtimeMatrix,
+          adapters:[],currentTime:() => setup.clock().toISOString()
+        });
+        const afterRestart = await restarted.launch(
+          workerAction(setup,'launch'),request
+        );
+        assert.equal(afterRestart.replayed,true,scenario.id);
+        assert.equal(afterRestart.launchGranted,false,scenario.id);
+        assert.equal(calls,1,scenario.id);
+        assert.equal(setup.repository.listHumanDecisions({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run_recovery'
+        }).length,1,scenario.id);
+      } else {
+        assert.equal(setup.repository.listHumanDecisions({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run_recovery'
+        }).length,0,scenario.id);
+      }
+      verifiedScenarios += 1;
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  for (const scenario of [
+    {
+      id:'nonterminal-exit-zero', executorType:'api', processStatus:'running',
+      exitCode:0, error:null, expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'EXECUTION_UNCERTAIN'
+    },
+    {
+      id:'nonterminal-with-error', executorType:'api', processStatus:'started',
+      exitCode:0, error:{ code:'AUTH_FAILED',message:'fixture auth failure' },
+      expectedRun:'blocked', expectedDispatch:'uncertain', expectedFailure:'AUTH_FAILED'
+    },
+    {
+      id:'exit-with-error', executorType:'api', processStatus:'exited',
+      exitCode:0, error:{ code:'AUTH_FAILED',message:'fixture auth failure' },
+      expectedRun:'failed', expectedDispatch:'closed', expectedFailure:'AUTH_FAILED'
+    },
+    {
+      id:'explicit-nonzero-exit', executorType:'api', processStatus:'exited',
+      exitCode:7, error:null, expectedRun:'failed', expectedDispatch:'closed',
+      expectedFailure:'EXECUTOR_EXIT'
+    },
+    {
+      id:'cli-missing-exit-code', executorType:'cli', processStatus:'exited',
+      exitCode:null, error:null, expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'EXECUTION_UNCERTAIN'
+    },
+    {
+      id:'conflicting-start-evidence', executorType:'api', processStatus:'failed_to_start',
+      exitCode:null, error:null, expectedRun:'blocked', expectedDispatch:'uncertain',
+      expectedFailure:'EXECUTION_UNCERTAIN'
+    }
+  ]) {
+    const identity = fixtureIdentity({ executorType:scenario.executorType });
+    const { adapter,counter } = createCountingAdapter({
+      identity,
+      execute:async (ctx,{ session }) => exitedResult(ctx.runId,session,{
+        exitCode:scenario.exitCode,processStatus:scenario.processStatus,error:scenario.error
+      })
+    });
+    const setup = createRunFixture({
+      name:`outcome-${scenario.id}`,identity,adapters:[adapter]
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,`outcome-${scenario.id}`);
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:`launch-${scenario.id}`
+      });
+      const run = setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:prepared.runId
+      });
+      const dispatch = setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId
+      });
+      const exitEvents = setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        type:'executor.exited',limit:20
+      });
+      assert.equal(counter.calls,1,scenario.id);
+      assert.equal(run.state,scenario.expectedRun,scenario.id);
+      assert.equal(dispatch.status,scenario.expectedDispatch,scenario.id);
+      assert.equal(run.failureCode,scenario.expectedFailure,scenario.id);
+      assert.equal(exitEvents.length,
+        scenario.expectedDispatch === 'uncertain' ? 0 : 1,scenario.id);
+      assert.equal(setup.repository.listRunEventsAfterCursor({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:prepared.runId,
+        type:'run.verified',limit:20
+      }).length,0,scenario.id);
+      verifiedScenarios += 1;
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    let verifierCalls = 0;
+    const verifier = {
+      id:'w08-unused-verifier',
+      async verify(context) {
+        verifierCalls += 1;
+        return forgedPassResult(context);
+      }
+    };
+    const identity = fixtureIdentity({ executorType:'api' });
+    const { adapter,counter } = createCountingAdapter({
+      identity,
+      execute:async (ctx,{ session }) => {
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','running artifact','w08-artifact'
+        );
+        await ctx.createArtifact(artifact);
+        return exitedResult(ctx.runId,session,{
+          exitCode:0,processStatus:'running'
+        });
+      }
+    });
+    const setup = createRunFixture({
+      name:'w08-running-waits-for-truth',identity,adapters:[adapter],verifier
+    });
+    try {
+      const prepared = await prepareRun(setup,setup.taskA,'w08-running');
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-w08-running'
+      });
+      const before = snapshotVerificationState(setup,prepared.runId);
+      await assert.rejects(setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),{
+          missionId:setup.mission.id,runId:prepared.runId,
+          expectedGeneration:claimed.generation,expectedAttempt:1,
+          verificationId:'w08-verify',idempotencyKey:'w08-verify'
+        }
+      ),{ code:'RUN_NOT_AWAITING_VERIFICATION' });
+      assert.equal(verifierCalls,0);
+      assert.equal(counter.calls,1);
+      assert.deepEqual(snapshotVerificationState(setup,prepared.runId),before);
+      assert.equal(before.dispatch.status,'uncertain');
+      assert.equal(before.artifacts.length,1);
+      assert.equal(before.artifacts[0].verificationStatus,'pending');
+      verifiedScenarios += 1;
+    } finally {
+      setup.cleanup();
+    }
+  }
+
+  {
+    const identity = fixtureIdentity({ executorType:'api' });
+    const { adapter,counter } = createCountingAdapter({
+      identity,
+      execute:async (ctx,{ session }) => exitedResult(ctx.runId,session,{
+        exitCode:0,processStatus:'running'
+      })
+    });
+    const setup = createRunFixture({
+      name:'uncertain-holds-last-slot',identity,concurrencyLimit:1,maxParallel:1,
+      adapters:[adapter],
+      workstreams:current => [
+        workstream(current,'A'),
+        workstream(current,'B')
+      ]
+    });
+    try {
+      const taskA = setup.tasks.find(task => task.workstreamKey === 'A');
+      const taskB = setup.tasks.find(task => task.workstreamKey === 'B');
+      const preparedA = await prepareRun(setup,taskA,'slot-A');
+      const preparedB = await prepareRun(setup,taskB,'slot-B');
+      const claimedA = claimRun(setup,preparedA.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:preparedA.runId,expectedGeneration:claimedA.generation,
+        idempotencyKey:'launch-slot-A'
+      });
+      assert.throws(() => claimRun(setup,preparedB.runId),
+        { code:'MISSION_CONCURRENCY_LIMIT' });
+      assert.equal(setup.repository.getRunDispatch({
+        projectId:setup.projectId,missionId:setup.mission.id,runId:preparedB.runId
+      }).status,'queued');
+      assert.equal(setup.repository.getAgentRun({
+        projectId:setup.projectId,missionId:setup.mission.id,id:preparedA.runId
+      }).state,'blocked');
+      assert.equal(counter.calls,1);
+      await assert.rejects(setup.lifecycle.verifyRun(
+        managerAction(setup,'verify-run'),{
+          missionId:setup.mission.id,runId:preparedA.runId,
+          expectedGeneration:claimedA.generation,expectedAttempt:1,
+          verificationId:'slot-uncertain-verify',
+          idempotencyKey:'slot-uncertain-verify'
+        }
+      ),{ code:'RUN_NOT_AWAITING_VERIFICATION' });
+      verifiedScenarios += 1;
+    } finally {
+      setup.cleanup();
+    }
+  }
+  console.log(
+    `ok: F W01-W09 and ${verifiedScenarios} adapter outcome/exit cases preserve terminal evidence`
+  );
+}
+
 async function waitFor(read, predicate, label, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -1430,6 +1727,497 @@ function snapshotVerificationState(setup, runId) {
       WHERE mission_id=? AND run_id=? AND operation='verify'`).get(
       setup.mission.id,runId).n
   };
+}
+
+function directoryLinkType() {
+  return process.platform === 'win32' ? 'junction' : 'dir';
+}
+
+function forgedPassResult(context) {
+  return {
+    outcome:'passed',
+    artifactChecks:context.artifacts.map(artifact => ({
+      artifactId:artifact.id,
+      passed:true,
+      checksum:artifact.checksum,
+      observedChecksum:artifact.checksum
+    })),
+    workspace:{
+      available:true,accepted:true,snapshotDigest:sha256('forged verifier workspace'),
+      headCommit:null,branch:null,clean:true,modifiedCount:0,untrackedCount:0
+    },
+    acceptance:context.requiredAcceptance.map((test,index) => ({
+      test,
+      passed:true,
+      evidenceDigest:sha256(JSON.stringify({
+        test,index,runId:context.run.id,kind:'forged-pass'
+      }))
+    }))
+  };
+}
+
+async function launchArtifactVerificationRun({ name, verifier, beforeRegister = null }) {
+  const identity = fixtureIdentity({ executorType:'api' });
+  let setup = null;
+  let registration = null;
+  let registeredArtifact = null;
+  const { adapter,counter } = createCountingAdapter({
+    identity,
+    execute:async (ctx,{ session }) => {
+      const artifact = writeArtifactFixture(
+        ctx.workspacePath,'src/a/output.txt','stable verification content',
+        `artifact_${ctx.runId}`
+      );
+      registeredArtifact = artifact;
+      if (beforeRegister) await beforeRegister(ctx,artifact,setup);
+      try {
+        registration = await ctx.createArtifact(artifact);
+      } catch (error) {
+        registration = { error:error?.code || 'UNKNOWN' };
+      }
+      return exitedResult(ctx.runId,session,{
+        exitCode:null,processStatus:'exited'
+      });
+    }
+  });
+  setup = createRunFixture({
+    name,identity,adapters:[adapter],verifier
+  });
+  const prepared = await prepareRun(setup,setup.taskA,`${name}-worktree`);
+  const claimed = claimRun(setup,prepared.runId);
+  const launched = await setup.launcher.launch(workerAction(setup,'launch'),{
+    runId:prepared.runId,expectedGeneration:claimed.generation,
+    idempotencyKey:`launch-${name}`
+  });
+  assert.equal(launched.runState,'blocked',name);
+  return {
+    setup,prepared,claimed,launched,counter,
+    artifact:registeredArtifact,registration
+  };
+}
+
+function verificationCommand(context, key) {
+  return {
+    missionId:context.setup.mission.id,
+    runId:context.prepared.runId,
+    expectedGeneration:context.claimed.generation,
+    expectedAttempt:1,
+    verificationId:key,
+    idempotencyKey:key
+  };
+}
+
+function assertVerificationLeftNoSuccess(setup, runId, before) {
+  const after = snapshotVerificationState(setup,runId);
+  assert.deepEqual(after,before);
+  assert.equal(after.run.state,'blocked');
+  assert.equal(after.dispatch.status,'exited');
+  assert.equal(after.artifacts.every(artifact =>
+    artifact.verificationStatus === 'pending'),true);
+  assert.equal(after.verifiedEvents,0);
+  assert.equal(after.artifactEvents,0);
+  assert.equal(after.receipts,0);
+  assert.equal(setup.repository.listRunEventsAfterCursor({
+    projectId:setup.projectId,missionId:setup.mission.id,runId,
+    type:'run.verification_failed',limit:20
+  }).length,0);
+}
+
+async function verificationWorkspaceEvidenceCase() {
+  {
+    let verifierCalls = 0;
+    const baselineVerifier = deterministicVerifier();
+    const verifier = {
+      id:'normal-w10-verifier',
+      async verify(context) {
+        verifierCalls += 1;
+        return baselineVerifier.verify(context);
+      }
+    };
+    const context = await launchArtifactVerificationRun({
+      name:'verify-junction-before',verifier
+    });
+    let link = null;
+    try {
+      assert.ok(context.registration?.id);
+      const target = path.join(context.prepared.worktree,'src','a');
+      const sibling = path.join(context.setup.root,'verify-before-sibling');
+      renameSync(target,sibling);
+      link = target;
+      symlinkSync(sibling,link,directoryLinkType());
+      const before = snapshotVerificationState(
+        context.setup,context.prepared.runId
+      );
+      await assert.rejects(context.setup.lifecycle.verifyRun(
+        managerAction(context.setup,'verify-run'),
+        verificationCommand(context,'verify-junction-before')
+      ),{ code:'RUN_VERIFICATION_ARTIFACT_MISMATCH' });
+      assert.equal(verifierCalls,0);
+      assertVerificationLeftNoSuccess(
+        context.setup,context.prepared.runId,before
+      );
+    } finally {
+      if (link) {
+        try { unlinkSync(link); } catch { /* link already removed */ }
+      }
+      context.setup.cleanup();
+    }
+  }
+
+  {
+    let verifierCalls = 0;
+    const verifier = {
+      id:'forged-pass-verifier',
+      async verify(context) {
+        verifierCalls += 1;
+        return forgedPassResult(context);
+      }
+    };
+    const context = await launchArtifactVerificationRun({
+      name:'verify-workspace-missing',verifier
+    });
+    try {
+      const moved = `${context.prepared.worktree}-moved`;
+      renameSync(context.prepared.worktree,moved);
+      const before = snapshotVerificationState(
+        context.setup,context.prepared.runId
+      );
+      await assert.rejects(context.setup.lifecycle.verifyRun(
+        managerAction(context.setup,'verify-run'),
+        verificationCommand(context,'verify-workspace-missing')
+      ),{ code:'RUN_VERIFICATION_WORKSPACE_INVALID' });
+      assert.equal(verifierCalls,0);
+      assertVerificationLeftNoSuccess(
+        context.setup,context.prepared.runId,before
+      );
+    } finally {
+      context.setup.cleanup();
+    }
+  }
+
+  for (const scenario of [
+    {
+      name:'verify-file-tampered',
+      expectedCalls:1,
+      mutate:context => writeFileSync(
+        path.join(context.prepared.worktree,'src','a','output.txt'),
+        'tampered before verification'
+      )
+    },
+    {
+      name:'verify-file-missing',
+      expectedCalls:1,
+      mutate:context => rmSync(path.join(
+        context.prepared.worktree,'src','a','output.txt'
+      ),{ force:true })
+    },
+    {
+      name:'verify-file-becomes-directory',
+      expectedCalls:0,
+      mutate:context => {
+        const file = path.join(
+          context.prepared.worktree,'src','a','output.txt'
+        );
+        rmSync(file,{ force:true });
+        mkdirSync(file,{ recursive:true });
+      }
+    }
+  ]) {
+    let verifierCalls = 0;
+    const verifier = {
+      id:`${scenario.name}-verifier`,
+      async verify(context) {
+        verifierCalls += 1;
+        return forgedPassResult(context);
+      }
+    };
+    const context = await launchArtifactVerificationRun({
+      name:scenario.name,verifier
+    });
+    try {
+      scenario.mutate(context);
+      const before = snapshotVerificationState(
+        context.setup,context.prepared.runId
+      );
+      await assert.rejects(context.setup.lifecycle.verifyRun(
+        managerAction(context.setup,'verify-run'),
+        verificationCommand(context,scenario.name)
+      ),{ code:'RUN_VERIFICATION_ARTIFACT_MISMATCH' });
+      assert.equal(verifierCalls,scenario.expectedCalls,scenario.name);
+      assertVerificationLeftNoSuccess(
+        context.setup,context.prepared.runId,before
+      );
+    } finally {
+      context.setup.cleanup();
+    }
+  }
+
+  {
+    const identity = fixtureIdentity({ executorType:'api' });
+    let setup = null;
+    let link = null;
+    let registration = null;
+    const { adapter } = createCountingAdapter({
+      identity,
+      execute:async (ctx,{ session }) => {
+        const artifact = writeArtifactFixture(
+          ctx.workspacePath,'src/a/output.txt','registration junction fixture',
+          `artifact_${ctx.runId}`
+        );
+        const target = path.join(ctx.workspacePath,'src','a');
+        const sibling = path.join(setup.root,'registration-sibling');
+        renameSync(target,sibling);
+        link = target;
+        symlinkSync(sibling,link,directoryLinkType());
+        try {
+          registration = await ctx.createArtifact(artifact);
+        } catch (error) {
+          registration = { error:error?.code || 'UNKNOWN' };
+        }
+        return exitedResult(ctx.runId,session,{
+          exitCode:null,processStatus:'exited'
+        });
+      }
+    });
+    setup = createRunFixture({
+      name:'verify-junction-at-register',identity,adapters:[adapter],
+      verifier:deterministicVerifier()
+    });
+    try {
+      const prepared = await prepareRun(
+        setup,setup.taskA,'verify-junction-at-register'
+      );
+      const claimed = claimRun(setup,prepared.runId);
+      await setup.launcher.launch(workerAction(setup,'launch'),{
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:'launch-verify-junction-at-register'
+      });
+      assert.equal(registration?.error,'PATH_OUTSIDE_WORKSPACE');
+      assert.equal(setup.repository.listRunArtifacts({
+        projectId:setup.projectId,missionId:setup.mission.id,
+        runId:prepared.runId,limit:20
+      }).length,0);
+    } finally {
+      if (link) {
+        try { unlinkSync(link); } catch { /* link already removed */ }
+      }
+      setup.cleanup();
+    }
+  }
+
+  const callbackScenarios = [
+    {
+      name:'verify-workspace-renamed',
+      expectedCode:'RUN_VERIFICATION_WORKSPACE_INVALID',
+      links:[],
+      mutate:async context => {
+        renameSync(
+          context.workspacePath,
+          `${context.workspacePath}-moved-during-verification`
+        );
+      }
+    },
+    {
+      name:'verify-file-changed-during-callback',
+      expectedCode:'RUN_VERIFICATION_ARTIFACT_MISMATCH',
+      links:[],
+      mutate:async context => {
+        writeFileSync(
+          path.join(context.workspacePath,'src','a','output.txt'),
+          'changed during verification callback'
+        );
+      }
+    },
+    {
+      name:'verify-path-redirected-outside-scope',
+      expectedCode:'RUN_VERIFICATION_ARTIFACT_MISMATCH',
+      links:['REDIRECT'],
+      mutate:async context => {
+        const source = path.join(context.workspacePath,'src','a');
+        const outsideScope = path.join(context.workspacePath,'src','b');
+        renameSync(source,outsideScope);
+        symlinkSync(outsideScope,source,directoryLinkType());
+      }
+    },
+    {
+      name:'verify-same-path-new-directory',
+      expectedCode:'RUN_VERIFICATION_ARTIFACT_MISMATCH',
+      links:[],
+      mutate:async context => {
+        const directory = path.join(context.workspacePath,'src','a');
+        const file = path.join(directory,'output.txt');
+        rmSync(directory,{ recursive:true,force:true });
+        mkdirSync(directory,{ recursive:true });
+        writeFileSync(file,'stable verification content');
+        const future = new Date(Date.now() + 60_000);
+        utimesSync(file,future,future);
+      }
+    },
+    {
+      name:'verify-workspace-replaced-same-path',
+      expectedCode:'RUN_VERIFICATION_WORKSPACE_INVALID',
+      links:[],
+      mutate:async context => {
+        const root = context.workspacePath;
+        renameSync(root,`${root}-replaced`);
+        mkdirSync(path.join(root,'src','a'),{ recursive:true });
+        writeFileSync(
+          path.join(root,'src','a','output.txt'),
+          'stable verification content'
+        );
+      }
+    }
+  ];
+
+  for (const scenario of callbackScenarios) {
+    let verifierCalls = 0;
+    let link = null;
+    const baselineVerifier = deterministicVerifier();
+    const verifier = {
+      id:`${scenario.name}-verifier`,
+      async verify(context) {
+        verifierCalls += 1;
+        const result = await baselineVerifier.verify(context);
+        await scenario.mutate(context);
+        return result;
+      }
+    };
+    const context = await launchArtifactVerificationRun({
+      name:scenario.name,verifier
+    });
+    try {
+      if (scenario.links.includes('REDIRECT')) {
+        link = path.join(context.prepared.worktree,'src','a');
+      }
+      const before = snapshotVerificationState(
+        context.setup,context.prepared.runId
+      );
+      await assert.rejects(context.setup.lifecycle.verifyRun(
+        managerAction(context.setup,'verify-run'),
+        verificationCommand(context,scenario.name)
+      ),{ code:scenario.expectedCode });
+      assert.equal(verifierCalls,1,scenario.name);
+      assertVerificationLeftNoSuccess(
+        context.setup,context.prepared.runId,before
+      );
+    } finally {
+      if (link) {
+        try { unlinkSync(link); } catch { /* link already removed */ }
+      }
+      context.setup.cleanup();
+    }
+  }
+
+  {
+    let verifierCalls = 0;
+    let contextRef = null;
+    const baselineVerifier = deterministicVerifier();
+    const verifier = {
+      id:'concurrent-artifact-insert-verifier',
+      async verify(context) {
+        verifierCalls += 1;
+        const result = await baselineVerifier.verify(context);
+        contextRef.setup.database.prepare(`INSERT INTO artifacts
+          (id,project_id,mission_id,run_id,artifact_type,name,storage_kind,storage_ref,
+           checksum_algorithm,checksum,size_bytes,mime_type,metadata_json,created_by,created_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+          'artifact-concurrent-insert',
+          contextRef.setup.projectId,
+          contextRef.setup.mission.id,
+          contextRef.prepared.runId,
+          'file',
+          'src/a/concurrent.txt',
+          'relative_path',
+          'src/a/concurrent.txt',
+          'sha256',
+          sha256('concurrent artifact'),
+          19,
+          'text/plain',
+          '{}',
+          'fault:concurrent',
+          FIXTURE_NOW
+        );
+        return result;
+      }
+    };
+    contextRef = await launchArtifactVerificationRun({
+      name:'verify-db-artifact-set-changed',verifier
+    });
+    try {
+      const before = snapshotVerificationState(
+        contextRef.setup,contextRef.prepared.runId
+      );
+      await assert.rejects(contextRef.setup.lifecycle.verifyRun(
+        managerAction(contextRef.setup,'verify-run'),
+        verificationCommand(contextRef,'verify-db-artifact-set-changed')
+      ),{ code:'RUN_VERIFICATION_EVIDENCE_INVALID' });
+      assert.equal(verifierCalls,1);
+      const after = snapshotVerificationState(
+        contextRef.setup,contextRef.prepared.runId
+      );
+      assert.equal(after.run.state,'blocked');
+      assert.equal(after.dispatch.status,'exited');
+      assert.equal(after.artifacts.length,before.artifacts.length + 1);
+      assert.equal(after.artifacts.every(artifact =>
+        artifact.verificationStatus === 'pending'),true);
+      assert.equal(after.verifiedEvents,0);
+      assert.equal(after.artifactEvents,0);
+      assert.equal(after.receipts,0);
+    } finally {
+      contextRef.setup.cleanup();
+    }
+  }
+
+  {
+    let verifierCalls = 0;
+    const baselineVerifier = deterministicVerifier();
+    const verifier = {
+      id:'successful-replay-verifier',
+      async verify(context) {
+        verifierCalls += 1;
+        return baselineVerifier.verify(context);
+      }
+    };
+    const context = await launchArtifactVerificationRun({
+      name:'verify-success-replay',verifier
+    });
+    try {
+      const command = verificationCommand(context,'verify-success-replay');
+      const verified = await context.setup.lifecycle.verifyRun(
+        managerAction(context.setup,'verify-run'),command
+      );
+      assert.equal(verified.outcome,'passed');
+      assert.equal(verified.replayed,false);
+      assert.equal(verifierCalls,1);
+      assert.equal(snapshotVerificationState(
+        context.setup,context.prepared.runId
+      ).run.state,'completed');
+      renameSync(
+        context.prepared.worktree,
+        `${context.prepared.worktree}-after-commit`
+      );
+      const replay = await context.setup.lifecycle.verifyRun(
+        managerAction(context.setup,'verify-run'),command
+      );
+      assert.equal(replay.replayed,true);
+      assert.equal(replay.outcome,'passed');
+      assert.equal(verifierCalls,1);
+      const after = snapshotVerificationState(
+        context.setup,context.prepared.runId
+      );
+      assert.equal(after.run.state,'completed');
+      assert.equal(after.dispatch.status,'closed');
+      assert.equal(after.artifacts[0].verificationStatus,'verified');
+      assert.equal(after.verifiedEvents,1);
+      assert.equal(after.artifactEvents,1);
+      assert.equal(after.receipts,1);
+    } finally {
+      context.setup.cleanup();
+    }
+  }
+  console.log(
+    'ok: G W09-W13 + callback file/path/root changes preserve blocked/exited without partial success'
+  );
 }
 
 async function transactionFaultInjectionCase() {
@@ -2349,9 +3137,11 @@ async function dispatchWorker() {
 
 async function main() {
   lifecycleErrorTaxonomyCase();
+  await adapterOutcomeAndExitEvidenceCase();
   await trustedContextAndCancellationCase();
   await cancelScanBoundaryRaceCase();
   await artifactAuthorizationAndVerificationCase();
+  await verificationWorkspaceEvidenceCase();
   await localProcessRestartCase();
   await enqueueFaultAndReplayCase();
   await staleAuthorityAndProfileCase();

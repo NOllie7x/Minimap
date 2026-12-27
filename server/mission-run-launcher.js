@@ -16,6 +16,7 @@ import {
 } from './runtime-errors.js';
 import { assertWorkspacePermissions, resolveContainedPath } from './security-policy.js';
 import { authorizeMissionRunRequest } from './mission-run-access.js';
+import { classifyAdapterOutcome } from './run-lifecycle-policy.js';
 import {
   createSubagentBudgetController, evaluateSubagentPolicy
 } from './subagent-policy.js';
@@ -474,7 +475,7 @@ export function createMissionRunLauncher({
     };
   }
 
-  async function markUncertain(input, plan, error) {
+  async function markUncertain(input, plan, error, visibleResult = null) {
     const serialized = safeErrorMessage(error);
     let recorded = true;
     try {
@@ -491,17 +492,30 @@ export function createMissionRunLauncher({
     } catch {
       recorded = false;
     }
+    const runtimeSessionId = visibleResult?.runtimeSessionId ?? null;
+    const processId = visibleResult?.processId ?? null;
     return {
       runId: plan.run.id,
-      runtimeSessionId: null,
-      processId: null,
+      runtimeSessionId,
+      processId,
       processStatus: 'unknown',
       exitCode: null,
-      exitSignal: null,
+      exitSignal: visibleResult?.exitSignal ?? null,
       started: true,
       runState: 'blocked',
+      dispatchStatus: recorded ? 'uncertain' : null,
       stateRecorded: recorded,
+      availability: {
+        processId: processId !== null,
+        exitCode: false
+      },
+      events: (visibleResult?.events || []).map(event => ({
+        id:event.id,sequence:event.sequence,type:event.type,summary:event.summary,
+        runtimeAgentId:event.runtimeAgentId ?? null
+      })),
       error: serialized,
+      usage: visibleResult?.usage ?? null,
+      logRef: visibleResult?.logRef ?? null,
       verification: { status: 'pending', passed: false, independent: false }
     };
   }
@@ -813,7 +827,8 @@ export function createMissionRunLauncher({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
           }, plan, classified);
         }
-        if (error?.processStatus === 'unknown' || classified.code === 'CANCEL_NOT_CONFIRMED'
+        if (!['crashed','timed_out'].includes(error?.processStatus)
+            || classified.code === 'CANCEL_NOT_CONFIRMED'
             || classified.code === 'START_CONFIRMATION_FAILED') {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
@@ -883,7 +898,7 @@ export function createMissionRunLauncher({
         } catch (error) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, error);
+          }, plan, error,result);
         }
       }
       if (result.logRef) {
@@ -899,7 +914,7 @@ export function createMissionRunLauncher({
         } catch (error) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, error);
+          }, plan, error,result);
         }
       }
 
@@ -961,20 +976,28 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, error);
+        }, plan, error,result);
       }
 
-      if (result.error?.code === 'CANCEL_NOT_CONFIRMED' || result.processStatus === 'unknown') {
+      const outcome = classifyAdapterOutcome(result,{
+        executorType:plan.run.executorType,
+        startedConfirmed
+      });
+      const outcomeError = outcome.error
+        ? createRuntimeError(outcome.error.code,outcome.error.message,{
+          details:outcome.error.details
+        }) : null;
+      if (outcome.disposition === 'uncertain') {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, result.error || createRuntimeError('EXECUTION_UNCERTAIN', '执行结果不明'));
+        }, plan, outcomeError, result);
       }
-      if (result.processStatus === 'cancelled') {
-        if (!startedConfirmed) {
-          return await postLaunchFailure({
-            ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
-          }, plan, createRuntimeError('RUN_CANCELLED', '启动确认前已取消，未创建可确认进程'));
-        }
+      if (outcome.disposition === 'launch_failure') {
+        return await postLaunchFailure({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
+        }, plan, outcomeError);
+      }
+      if (outcome.disposition === 'cancelled') {
         const terminal = repository.confirmRunCancellation({
           ...ids,
           runId: plan.run.id,
@@ -988,26 +1011,28 @@ export function createMissionRunLauncher({
           dispatchStatus: terminal.status
         }, secrets);
       }
-      if (result.error) {
+      if (outcome.disposition === 'failed') {
         const terminal = repository.recordFailedRun({
           ...ids,
           runId: plan.run.id,
           actor: trusted.actor,
           expectedGeneration: request.expectedGeneration,
           idempotencyKey: commandKey('failed', plan.run.id, request.expectedGeneration),
-          failureCode: result.error.code,
-          failureSummary: result.error.message,
+          failureCode: outcomeError.code,
+          failureSummary: outcomeError.message,
           exitCode: result.exitCode
         });
         return clientResult(plan.run.id, {
           ...result,
+          error: serializeRuntimeError(outcomeError),
           runState: 'failed',
           dispatchStatus: terminal.status
         }, secrets);
       }
 
-      // Exit code 0 (or an API's unavailable exit code) only means the executor
-      // stopped. The Run remains blocked until independent verification.
+      // Only conforming terminal exit evidence reaches this branch. Exit code 0
+      // (or an API's unavailable exit code) still requires independent
+      // verification and therefore remains blocked/exited.
       const terminal = repository.recordRunExit({
         ...ids,
         runId: plan.run.id,

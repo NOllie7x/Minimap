@@ -8,7 +8,7 @@ import {
 } from './security-policy.js';
 import {
   acceptanceEvidenceProblem, assessFailurePolicy, digestJson, resolveRequiredArtifact,
-  verifyBoundExecutionPolicy
+  verificationArtifactSetDigest, verifyBoundExecutionPolicy
 } from './run-lifecycle-policy.js';
 
 // Trust boundary: actor is the authenticated principal supplied by the service.
@@ -1066,7 +1066,7 @@ export function createDispatchRepository({
 
   const recordRunVerification = command('verify',
     fenced+' expectedAttempt verificationId verifierId outcome evidenceDigest evidence '
-      + 'artifactChecks workspaceSummary exitEventId', (input,row) => {
+      + 'artifactChecks workspaceSummary exitEventId verificationBaseline', (input,row) => {
       const {run,dispatch,now} = row;
       if (run.state !== 'blocked' || dispatch?.status !== 'exited') {
         conflict('RUN_NOT_AWAITING_VERIFICATION', '只有已退出且待验证的 Attempt 可以独立验证');
@@ -1074,6 +1074,34 @@ export function createDispatchRepository({
       if (integer(input.expectedGeneration,'expectedGeneration') !== run.lease_generation
           || integer(input.expectedAttempt,'expectedAttempt') !== run.attempt) {
         conflict('RUN_ATTEMPT_MISMATCH', '验证请求的 Attempt 或执行代际不一致');
+      }
+      const baseline = input.verificationBaseline;
+      const baselineFields = [
+        'schemaVersion','runId','runVersion','runState','attempt','generation',
+        'dispatchStatus','exitEventId','artifactsDigest'
+      ];
+      if (!isJsonObject(baseline)
+          || Object.keys(baseline).length !== baselineFields.length
+          || Object.keys(baseline).some(key => !baselineFields.includes(key))
+          || baseline.schemaVersion !== 1
+          || typeof baseline.runId !== 'string'
+          || !Number.isSafeInteger(baseline.runVersion)
+          || typeof baseline.runState !== 'string'
+          || !Number.isSafeInteger(baseline.attempt)
+          || !Number.isSafeInteger(baseline.generation)
+          || typeof baseline.dispatchStatus !== 'string'
+          || typeof baseline.exitEventId !== 'string'
+          || !/^[a-f0-9]{64}$/.test(baseline.artifactsDigest || '')) {
+        conflict('RUN_VERIFICATION_EVIDENCE_INVALID','独立验证缺少有效的服务端证据基线');
+      }
+      if (baseline.runId !== run.id
+          || baseline.runVersion !== run.version
+          || baseline.runState !== run.state
+          || baseline.attempt !== run.attempt
+          || baseline.generation !== run.lease_generation
+          || baseline.dispatchStatus !== dispatch.status) {
+        conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+          '验证回调期间 Run、Attempt、代际或派发事实已经变化');
       }
       if (!['passed','failed'].includes(input.outcome)) invalid('验证 outcome 无效');
       const verificationId = text(input.verificationId,'verificationId',256);
@@ -1115,6 +1143,10 @@ export function createDispatchRepository({
           || (exitPayload.exitCode !== 0 && exitPayload.exitCode !== null)) {
         conflict('RUN_EXIT_EVIDENCE_INVALID','退出事件不属于当前 Attempt 或不是待验证退出');
       }
+      if (exitEvent.id !== baseline.exitEventId) {
+        conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+          '验证基准未绑定当前 Attempt 的可信退出事件');
+      }
       const planRow = db.prepare(`SELECT plan_json FROM mission_plans
         WHERE project_id=? AND mission_id=? AND id=?`).get(
         run.project_id,run.mission_id,run.plan_id);
@@ -1155,6 +1187,15 @@ export function createDispatchRepository({
       const artifacts = db.prepare(`SELECT * FROM artifacts
         WHERE project_id=? AND mission_id=? AND run_id=? ORDER BY id`).all(
         run.project_id,run.mission_id,run.id);
+      if (verificationArtifactSetDigest(artifacts) !== baseline.artifactsDigest) {
+        conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+          '验证回调期间 Artifact 集合或验证状态已经变化');
+      }
+      if (input.outcome === 'passed'
+          && artifacts.some(artifact => artifact.verification_status !== 'pending')) {
+        conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
+          '拟通过的验证发现 Artifact 已被提前写入非 pending 状态');
+      }
       const artifactById = new Map(artifacts.map(artifact => [artifact.id,artifact]));
       if (!Array.isArray(input.artifactChecks) || input.artifactChecks.length > 64) {
         invalid('artifactChecks 必须是有界数组');
