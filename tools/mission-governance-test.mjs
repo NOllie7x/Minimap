@@ -12,6 +12,7 @@ import {
   createMissionGovernanceService, createTrustedMissionContext, MISSION_TRANSITIONS
 } from '../server/mission-governance-service.js';
 import { runtimeMatrix as productionRuntimeMatrix } from '../server/runtime-catalog.js';
+import { pathMatchesScopes } from '../server/security-policy.js';
 import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, disabledSubagentPolicy, fixtureIdentity
@@ -766,11 +767,503 @@ async function invalidPlanCases() {
   console.log('ok: invalid counts, keys, required flag, graph, overlap, tools and budgets rejected');
 }
 
+async function pathPatternConsistencyCases() {
+  const witnessPairs = [
+    ['bmp-file', 'src/*.json', 'src/模型.json', 'src/模型.json'],
+    ['bmp-file-swapped', 'src/模型.json', 'src/*.json', 'src/模型.json'],
+    ['emoji-file', 'src/*.json', 'src/📁.json', 'src/📁.json'],
+    ['emoji-file-swapped', 'src/📁.json', 'src/*.json', 'src/📁.json'],
+    ['extension-b-file', 'src/*.json', 'src/𠮷.json', 'src/𠮷.json'],
+    ['extension-b-file-swapped', 'src/𠮷.json', 'src/*.json', 'src/𠮷.json'],
+    ['question-bmp', 'src/?.json', 'src/模.json', 'src/模.json'],
+    ['double-question-non-bmp', 'src/??.json', 'src/𠮷.json', 'src/𠮷.json'],
+    ['emoji-directory', 'src/📁/*.json', 'src/📁/item.json', 'src/📁/item.json'],
+    ['emoji-directory-swapped', 'src/📁/item.json', 'src/📁/*.json', 'src/📁/item.json'],
+    ['extension-b-directory', 'src/𠮷/*.json', 'src/𠮷/item.json', 'src/𠮷/item.json'],
+    ['windows-separators', 'src\\📁\\*.json', 'src/📁/item.json', 'src/📁/item.json']
+  ];
+  if (process.platform === 'win32') {
+    witnessPairs.push(
+      ['windows-case', 'SRC\\*.JSON', 'src/📁.json', 'src/📁.json']
+    );
+  }
+  for (const [name, left, right, witness] of witnessPairs) {
+    assert.equal(pathMatchesScopes(witness, [left]), true, `${name}: runtime left`);
+    assert.equal(pathMatchesScopes(witness, [right]), true, `${name}: runtime right`);
+    const setup = createSetup({
+      name: `path-witness-${name}`,
+      workerReadScopes: ['**'],
+      workerWriteScopes: ['**']
+    });
+    try {
+      const plan = planV2(setup, [
+        workstream(setup, 'A', {
+          read_only_scope: ['notes/a/**'], write_scope: [left]
+        }),
+        workstream(setup, 'B', {
+          read_only_scope: ['notes/b/**'], write_scope: [right]
+        })
+      ]);
+      const { submitted } = startAndSubmit(setup, plan, `path-witness-${name}`);
+      assert.equal(submitted.plan.status, 'invalid', name);
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_WRITE_CONFLICT'), name);
+      const beforeRequest = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan, {
+        key: `path-witness-request-${name}`
+      }), { code: 'PLAN_NOT_VALID' });
+      assertMissionFactsUnchanged(
+        setup, beforeRequest, `invalid path witness ${name} must not create approval facts`
+      );
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'path-read-write-non-bmp',
+      workerReadScopes: ['**'],
+      workerWriteScopes: ['**']
+    });
+    try {
+      const left = 'src/*.json';
+      const right = 'src/📁.json';
+      assert.equal(pathMatchesScopes(right, [left]), true);
+      assert.equal(pathMatchesScopes(right, [right]), true);
+      const plan = planV2(setup, [
+        workstream(setup, 'A', {
+          read_only_scope: ['notes/a/**'], write_scope: [left]
+        }),
+        workstream(setup, 'B', {
+          read_only_scope: [right], write_scope: ['other/b/**']
+        })
+      ]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_READ_WRITE_CONFLICT'));
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'path-question-width-disjoint',
+      workerReadScopes: ['**'],
+      workerWriteScopes: ['**']
+    });
+    try {
+      const plan = planV2(setup, [
+        workstream(setup, 'A', {
+          read_only_scope: ['notes/a/**'], write_scope: ['src/?.json']
+        }),
+        workstream(setup, 'B', {
+          read_only_scope: ['notes/b/**'], write_scope: ['src/??.json']
+        })
+      ]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      const approved = resolveApprove(
+        setup, approvalRequest(setup, submitted.plan, { key: 'question-width-request' }),
+        'question-width-approve'
+      );
+      assert.equal(approved.tasks.length, 2);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  console.log('ok: path patterns follow runtime UTF-16 code-unit matching without non-BMP gaps');
+}
+
+async function recursiveScopeBoundaryCases() {
+  const concreteCases = [
+    ['parent-file-denied', 'src/allowed/**', 'src/allowed', false],
+    ['direct-child-allowed', 'src/allowed/**', 'src/allowed/child.json', true],
+    ['deep-child-allowed', 'src/allowed/**', 'src/allowed/deep/child.json', true],
+    ['wildcard-recursive-parent-denied', 'src/*/**', 'src/a', false],
+    ['wildcard-recursive-child-allowed', 'src/*/**', 'src/a/child.json', true],
+    ['adjacent-prefix-denied', 'src/allowed/**', 'src/allowed2/child.json', false],
+    ['emoji-file-outside-glob', 'src/allowed-*.json', 'src/📁.json', false],
+    ['bmp-file-outside-glob', 'src/allowed-*.json', 'src/模型.json', false],
+    ['emoji-file-inside-glob', 'src/allowed-*.json', 'src/allowed-📁.json', true],
+    ['emoji-prefix-file-denied', 'src/📁/**', 'src/📁.json', false],
+    ['emoji-prefix-child-allowed', 'src/📁/**', 'src/📁/child.json', true],
+    ['root-recursive-allowed', '**', 'src/allowed', true]
+  ];
+  for (const [name, profileScope, concrete, expectedAuthorized] of concreteCases) {
+    assert.equal(
+      pathMatchesScopes(concrete, [profileScope]), expectedAuthorized,
+      `${name}: runtime scope oracle`
+    );
+    const setup = createSetup({
+      name: `scope-${name}`,
+      workerReadScopes: ['**'],
+      workerWriteScopes: [profileScope]
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A', {
+        read_only_scope: ['**'], write_scope: [concrete]
+      })]);
+      const { submitted } = startAndSubmit(setup, plan, `scope-${name}`);
+      if (expectedAuthorized) {
+        assert.equal(submitted.plan.status, 'valid', name);
+        const approved = resolveApprove(
+          setup, approvalRequest(setup, submitted.plan, {
+            key: `scope-request-${name}`
+          }),
+          `scope-approve-${name}`
+        );
+        assert.equal(approved.tasks.length, 1, name);
+        assertNoExecutionArtifacts(setup);
+      } else {
+        assert.equal(submitted.plan.status, 'invalid', name);
+        assert.ok(submitted.validation.errors.some(error =>
+          error.code === 'PLAN_WRITE_SCOPE_NOT_AUTHORIZED'
+          && error.path === '$.workstreams[0].write_scope'), name);
+        const beforeRequest = missionFacts(setup);
+        assert.throws(() => approvalRequest(setup, submitted.plan, {
+          key: `scope-request-${name}`
+        }), { code: 'PLAN_NOT_VALID' }, name);
+        assertMissionFactsUnchanged(
+          setup, beforeRequest, `unauthorized recursive scope ${name} must not create facts`
+        );
+        assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+        assertNoExecutionArtifacts(setup);
+      }
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'recursive-self-covers',
+      workerReadScopes: ['**'],
+      workerWriteScopes: ['src/allowed/**']
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A', {
+        read_only_scope: ['src/allowed/**'], write_scope: ['src/allowed/**']
+      })]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      const approved = resolveApprove(
+        setup, approvalRequest(setup, submitted.plan, { key: 'recursive-self-request' }),
+        'recursive-self-approve'
+      );
+      assert.equal(approved.tasks.length, 1);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'recursive-parent-physical-conflict',
+      workerReadScopes: ['**'],
+      workerWriteScopes: ['**']
+    });
+    try {
+      const plan = planV2(setup, [
+        workstream(setup, 'A', {
+          read_only_scope: ['notes/a/**'], write_scope: ['src/allowed']
+        }),
+        workstream(setup, 'B', {
+          read_only_scope: ['notes/b/**'], write_scope: ['src/allowed/**']
+        })
+      ]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_WRITE_CONFLICT'));
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'shared-file-parent-recursive',
+      workerReadScopes: ['**'],
+      workerWriteScopes: ['src/allowed/**']
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A', {
+        read_only_scope: ['**'],
+        write_scope: ['src/allowed/**'],
+        shared_files: ['src/allowed']
+      })], {
+        shared_files: [{
+          path: 'src/allowed',
+          access: 'coordinated_write',
+          writers: ['A'],
+          readers: []
+        }]
+      });
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_SHARED_FILE_SCOPE_MISMATCH'));
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+    } finally { cleanup(setup); }
+  }
+  console.log('ok: recursive path scopes require a descendant for authorization and concrete matches');
+}
+
+async function runtimeRequirementConflictCases() {
+  const cases = [
+    {
+      name: 'explicit-unsupported-tool-supported', expected: 'invalid',
+      code: 'PLAN_RUNTIME_REQUIREMENT_CONFLICT', profile: { supports_mcp: 'supported' },
+      declared: { supports_mcp: 'unsupported' }, matrix: {}, useMcp: true
+    },
+    {
+      name: 'explicit-supported-tool-supported', expected: 'valid',
+      profile: { supports_mcp: 'supported' }, declared: { supports_mcp: 'supported' },
+      matrix: {}, useMcp: true
+    },
+    {
+      name: 'tool-implicit-supported', expected: 'valid',
+      profile: { supports_mcp: 'supported' }, declared: {}, matrix: {}, useMcp: true
+    },
+    {
+      name: 'tool-implicit-profile-missing', expected: 'invalid',
+      code: 'PLAN_PROFILE_REQUIREMENT_MISSING', profile: {}, declared: {}, matrix: {}, useMcp: true
+    },
+    {
+      name: 'tool-implicit-matrix-unknown', expected: 'invalid',
+      code: 'PLAN_RUNTIME_REQUIREMENT_UNMET', profile: { supports_mcp: 'supported' },
+      declared: {}, matrix: { supports_mcp: 'unknown' }, useMcp: true
+    }
+  ];
+  for (const item of cases) {
+    const setup = createSetup({
+      name: `runtime-conflict-${item.name}`,
+      capabilityStatuses: completeSupportedStatuses(item.matrix),
+      workerRequirements: item.profile,
+      workerTools: ['read_file', 'write_file', 'run_tests', 'mcp_tool']
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A', {
+        tools: ['read_file', 'write_file', 'run_tests', 'mcp_tool'],
+        runtime_requirements: item.declared
+      })]);
+      const { submitted } = startAndSubmit(setup, plan, `runtime-conflict-${item.name}`);
+      assert.equal(submitted.plan.status, item.expected, item.name);
+      if (item.expected === 'invalid') {
+        assert.ok(submitted.validation.errors.some(error =>
+          error.code === item.code
+          && (error.path === '$.workstreams[0].runtime_requirements.supports_mcp'
+            || error.path === '$.workstreams[0].agent_profile_id')), item.name);
+        const beforeRequest = missionFacts(setup);
+        assert.throws(() => approvalRequest(setup, submitted.plan, {
+          key: `runtime-conflict-request-${item.name}`
+        }), { code: 'PLAN_NOT_VALID' }, item.name);
+        assertMissionFactsUnchanged(
+          setup, beforeRequest, `runtime requirement conflict ${item.name} must not approve`
+        );
+        assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+        assertNoExecutionArtifacts(setup);
+      } else {
+        const approved = resolveApprove(
+          setup, approvalRequest(setup, submitted.plan, {
+            key: `runtime-conflict-request-${item.name}`
+          }),
+          `runtime-conflict-approve-${item.name}`
+        );
+        assert.equal(approved.tasks.length, 1, item.name);
+        assertNoExecutionArtifacts(setup);
+      }
+    } finally { cleanup(setup); }
+  }
+  console.log('ok: explicit, implicit and Profile Runtime requirements conflict without overwrite');
+}
+
+async function plannerRequirementRevalidationCases() {
+  {
+    const setup = createSetup({
+      name: 'planner-requirement-unknown',
+      capabilityStatuses: completeSupportedStatuses({ supports_resume: 'unknown' }),
+      plannerRequirements: { supports_resume: 'supported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_RUNTIME_REQUIREMENT_UNMET'
+        && error.path === '$.planning.planner_profile_id'));
+      const beforeRequest = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan, {
+        key: 'planner-requirement-request'
+      }), { code: 'PLAN_NOT_VALID' });
+      assertMissionFactsUnchanged(
+        setup, beforeRequest, 'planner requirement mismatch must not create approval facts'
+      );
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'planner-requirement-optional-unknown',
+      capabilityStatuses: completeSupportedStatuses({ supports_resume: 'unknown' })
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      const approved = resolveApprove(
+        setup, approvalRequest(setup, submitted.plan, { key: 'optional-planner-request' }),
+        'optional-planner-approve'
+      );
+      assert.equal(approved.tasks.length, 1);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'planner-requirement-supported',
+      plannerRequirements: { supports_resume: 'supported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      const approved = resolveApprove(
+        setup, approvalRequest(setup, submitted.plan, { key: 'supported-planner-request' }),
+        'supported-planner-approve'
+      );
+      assert.equal(approved.tasks.length, 1);
+    } finally { cleanup(setup); }
+  }
+  {
+    let reviewerCalls = 0;
+    let revisionCalls = 0;
+    const setup = createSetup({
+      name: 'planner-drift-before-review',
+      reviewerCallbacks: [() => {
+        reviewerCalls += 1;
+        return {
+          verdict: 'changes_required',
+          findings: [{
+            id: 'PLANNER-REVIEW-1', code: 'FIX_PLAN', severity: 'high',
+            evidence: 'fixture', recommendation: 'revise'
+          }],
+          evidence: 'fixture'
+        };
+      }],
+      revise: ({ plan }) => {
+        revisionCalls += 1;
+        return {
+          plan: {
+            ...plan,
+            planning: { ...plan.planning, revision: 1, proposal_id: 'planner-drift-revision' }
+          },
+          addressedFindingIds: ['PLANNER-REVIEW-1']
+        };
+      }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')], {
+        risks: [{ description: 'review required', severity: 'high' }]
+      });
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      setup.repository.updateAgentProfile(setup.projectId, setup.planner.id, {
+        expectedVersion: setup.planner.version,
+        capabilities: baseCapabilities(setup.identity, {
+          requirements: { supports_resume: 'supported' }
+        })
+      });
+      const beforeReview = missionFacts(setup);
+      assert.throws(() => setup.service.reviewPlan(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'planner-drift-review',
+        planId: submitted.plan.id,
+        expectedPlanVersion: submitted.plan.version,
+        expectedPlanHash: submitted.plan.planHash
+      }), { code: 'PLAN_VALIDATION_STALE' });
+      assertMissionFactsUnchanged(
+        setup, beforeReview, 'stale planner facts must not call or persist review/revision'
+      );
+      assert.equal(reviewerCalls, 0);
+      assert.equal(revisionCalls, 0);
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'planner-requirement-before-request',
+      plannerRequirements: { supports_resume: 'supported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      const driftedMatrix = createFixtureRuntimeMatrix({
+        identity: setup.identity,
+        statuses: completeSupportedStatuses({ supports_resume: 'unknown' })
+      });
+      const driftedService = createMissionGovernanceService({
+        repository: setup.repository, runtimeMatrix: driftedMatrix, clock: setup.clock
+      });
+      const beforeRequest = missionFacts(setup);
+      assert.throws(() => driftedService.requestPlanApproval(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'planner-requirement-drifted-request',
+        planId: submitted.plan.id,
+        expectedPlanVersion: submitted.plan.version,
+        expectedPlanHash: submitted.plan.planHash,
+        title: 'Approve drifted planner?',
+        question: 'Must reject?',
+        context: {},
+        options: ['approve', 'reject'],
+        riskLevel: 'low',
+        expiresAt: '2099-01-01T00:00:00.000Z'
+      }), { code: 'PLAN_VALIDATION_STALE' });
+      assertMissionFactsUnchanged(
+        setup, beforeRequest, 'drifted planner capability must not create an approval decision'
+      );
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'planner-requirement-after-request',
+      plannerRequirements: { supports_resume: 'supported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      const requested = approvalRequest(setup, submitted.plan, {
+        key: 'planner-requirement-approval-request'
+      });
+      const driftedMatrix = createFixtureRuntimeMatrix({
+        identity: setup.identity,
+        statuses: completeSupportedStatuses({ supports_resume: 'unknown' })
+      });
+      const driftedService = createMissionGovernanceService({
+        repository: setup.repository, runtimeMatrix: driftedMatrix, clock: setup.clock
+      });
+      const beforeApproval = missionFacts(setup);
+      assert.throws(() => driftedService.resolvePlanApproval(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'planner-requirement-drifted-approval',
+        decisionId: requested.decision.id,
+        expectedPlanId: requested.plan.id,
+        expectedPlanVersion: requested.plan.version,
+        expectedPlanHash: requested.plan.planHash,
+        expectedCurrentApprovedPlanId: null,
+        outcome: 'approved',
+        resolution: { reason: 'must reject drifted planner capability' }
+      }), { code: 'PLAN_EVIDENCE_STALE' });
+      assertMissionFactsUnchanged(
+        setup, beforeApproval, 'drifted planner capability must roll back approval completely'
+      );
+      assert.equal(setup.repository.getHumanDecision({
+        projectId: setup.projectId, missionId: setup.mission.id, id: requested.decision.id
+      }).status, 'pending');
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  console.log('ok: Lead Planner hard requirements revalidate through submit, review, request and approval');
+}
+
 async function reviewAndRevisionCases() {
   let reviewerCalls = 0;
   let revisionCalls = 0;
   const setup = createSetup({
     name: 'review-revision',
+    plannerRequirements: { supports_resume: 'supported' },
     reviewerCallbacks: [
       () => {
         reviewerCalls += 1;
@@ -820,6 +1313,8 @@ async function reviewAndRevisionCases() {
     assert.equal(reviewerCalls, 2);
     assert.equal(revisionCalls, 1);
     assert.equal(reviewed.plan.validationResult.review_resolution.status, 'addressed');
+    assert.equal(reviewed.plan.validationResult.validator_version, 'mission-plan-validator-v2.2');
+    assert.equal(reviewed.plan.validationResult.evidence.planner.id, setup.planner.id);
     const repeated = setup.service.reviewPlan(setup.context, {
       missionId: setup.mission.id,
       idempotencyKey: 'review-v2',
@@ -3450,6 +3945,10 @@ async function main() {
   await normalPathCase();
   await minimalPathCase();
   await invalidPlanCases();
+  await pathPatternConsistencyCases();
+  await recursiveScopeBoundaryCases();
+  await runtimeRequirementConflictCases();
+  await plannerRequirementRevalidationCases();
   await reviewAndRevisionCases();
   await versionAndExpiryCases();
   await faultInjectionCases();

@@ -5,7 +5,7 @@ import {
 import { capabilityNames, strictToolNames } from './runtime-definitions.js';
 
 export const PLAN_SCHEMA_VERSION = 2;
-export const PLAN_VALIDATOR_VERSION = 'mission-plan-validator-v2.1';
+export const PLAN_VALIDATOR_VERSION = 'mission-plan-validator-v2.2';
 export const ACTIVE_MISSION_STATES = Object.freeze([
   'planning', 'awaiting_plan_approval', 'running', 'blocked', 'synthesizing', 'awaiting_review'
 ]);
@@ -114,7 +114,8 @@ function segmentNfa(pattern) {
 function segmentAlphabet(left, right) {
   const literals = new Set();
   for (const pattern of [left, right]) {
-    for (const character of pattern) {
+    for (let index = 0; index < pattern.length; index += 1) {
+      const character = pattern[index];
       if (character !== '*' && character !== '?') literals.add(character);
     }
   }
@@ -187,7 +188,8 @@ function pathPatternParts(pattern) {
 function segmentMatches(pattern, value) {
   const nfa = segmentNfa(pattern);
   let states = nfa.start;
-  for (const character of value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
     states = nfa.move(states, character);
     if (states.size === 0) return false;
   }
@@ -198,7 +200,7 @@ function concreteMatches(pattern, concrete) {
   const wildcard = pathPatternParts(pattern);
   const path = concrete.split('/');
   if (wildcard.recursive) {
-    return path.length >= wildcard.prefix.length
+    return path.length > wildcard.prefix.length
       && wildcard.prefix.every((segment, index) => segmentMatches(segment, path[index]));
   }
   return path.length === wildcard.prefix.length
@@ -213,7 +215,9 @@ function scopeCovers(broad, narrow) {
     return wide.prefix.every((segment, index) =>
       segmentLanguageCovers(segment, small.prefix[index]));
   }
-  if (small.prefix.length < wide.prefix.length) return false;
+  const wideMinimumSegments = wide.prefix.length + 1;
+  const narrowMinimumSegments = small.prefix.length + (small.recursive ? 1 : 0);
+  if (narrowMinimumSegments < wideMinimumSegments) return false;
   return wide.prefix.every((segment, index) =>
     segmentLanguageCovers(segment, small.prefix[index]));
 }
@@ -291,6 +295,23 @@ function profileEvidenceRecord(profile) {
     permissionDigest: digest(profile.permissionScope ?? null),
     budgetDigest: digest(profile.budget ?? null)
   };
+}
+
+function checkProfileRuntimeRequirements({
+  runtimeMatrix, snapshot, requirements, path, label, push, workstreamKey = null
+}) {
+  if (!snapshot || !isJsonObject(requirements)) return;
+  for (const [name, expected] of Object.entries(requirements)) {
+    if (!capabilityNames.includes(name)
+        || !['supported', 'unsupported'].includes(expected)) continue;
+    const comparison = runtimeMatrix.compareRequirements(snapshot, { [name]: expected });
+    if (comparison.reason !== 'matched' || comparison.matches !== true) {
+      const actual = comparison.unmet.find(item => item.name === name)?.actual ?? 'unknown';
+      push('PLAN_RUNTIME_REQUIREMENT_UNMET', path,
+        `${label} 自身要求 Runtime ${name}=${expected}，实际 ${actual}，绑定原因 ${comparison.reason}`,
+        workstreamKey);
+    }
+  }
 }
 
 export function validateMissionPlan({ mission, project, charter, latestCharter, profiles,
@@ -390,6 +411,14 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
         push('PLAN_PLANNER_RUNTIME_UNBOUND', '$.planning.planner_profile_id',
           `Lead Planner Runtime 绑定无效：${inspected.reason}`);
       }
+      checkProfileRuntimeRequirements({
+        runtimeMatrix,
+        snapshot: plannerSnapshot,
+        requirements: planner.capabilities?.requirements,
+        path: '$.planning.planner_profile_id',
+        label: 'Lead Planner Profile',
+        push
+      });
     } catch (error) {
       push('PLAN_PLANNER_PROFILE_INVALID', '$.planning.planner_profile_id',
         error.message || 'Lead Planner Profile 配置无效');
@@ -517,22 +546,15 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
           push('PLAN_PROFILE_RUNTIME_UNBOUND', `${base}.agent_profile_id`,
             `Profile Runtime 绑定无效：${inspected.reason}`, key);
         }
-        const profileRequirements = profile.capabilities?.requirements;
-        if (snapshot && isJsonObject(profileRequirements)) {
-          for (const [name, expected] of Object.entries(profileRequirements)) {
-            if (!capabilityNames.includes(name)
-                || !['supported', 'unsupported'].includes(expected)) continue;
-            const comparison = runtimeMatrix.compareRequirements(
-              snapshot, { [name]: expected }
-            );
-            if (comparison.reason !== 'matched' || comparison.matches !== true) {
-              const actual = comparison.unmet.find(item => item.name === name)?.actual ?? 'unknown';
-              push('PLAN_RUNTIME_REQUIREMENT_UNMET', `${base}.agent_profile_id`,
-                `Profile 自身要求 Runtime ${name}=${expected}，实际 ${actual}，绑定原因 ${comparison.reason}`,
-                key);
-            }
-          }
-        }
+        checkProfileRuntimeRequirements({
+          runtimeMatrix,
+          snapshot,
+          requirements: profile.capabilities?.requirements,
+          path: `${base}.agent_profile_id`,
+          label: 'Profile',
+          push,
+          workstreamKey: key
+        });
       } catch (error) {
         push('PLAN_PROFILE_CONFIG_INVALID', `${base}.agent_profile_id`,
           error.message || 'Profile 配置无效', key);
@@ -578,11 +600,27 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
           }
         }
       }
-      const effectiveRuntimeRequirements = {
-        ...(isJsonObject(workstream.runtime_requirements) ? workstream.runtime_requirements : {})
-      };
+      const declaredRuntimeRequirements = isJsonObject(workstream.runtime_requirements)
+        ? { ...workstream.runtime_requirements } : {};
+      const effectiveRuntimeRequirements = { ...declaredRuntimeRequirements };
+      const implicitRuntimeRequirements = {};
       if (workstreamTools.includes('mcp_tool')) {
-        effectiveRuntimeRequirements.supports_mcp = 'supported';
+        implicitRuntimeRequirements.supports_mcp = {
+          expected: 'supported',
+          source: 'mcp_tool'
+        };
+      }
+      for (const [name, implicit] of Object.entries(implicitRuntimeRequirements)) {
+        if (Object.hasOwn(declaredRuntimeRequirements, name)
+            && declaredRuntimeRequirements[name] !== implicit.expected) {
+          push('PLAN_RUNTIME_REQUIREMENT_CONFLICT',
+            `${base}.runtime_requirements.${name}`,
+            `工作项显式要求 ${name}=${declaredRuntimeRequirements[name]}，`
+              + `但工具 ${implicit.source} 隐含要求 ${name}=${implicit.expected}`,
+            key);
+          continue;
+        }
+        effectiveRuntimeRequirements[name] = implicit.expected;
       }
       for (const [name, expected] of Object.entries(effectiveRuntimeRequirements)) {
         if (!capabilityNames.includes(name) || !['supported', 'unsupported'].includes(expected)) continue;
