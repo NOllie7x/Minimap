@@ -2,7 +2,7 @@
 
 **d81b1d1 首轮开发自测结论（历史记录）：** 完整实施清单 §4.1（10）、§4.2（18）、§4.3（7）共 35 项中，34 项通过，M06 最终交付拒绝为部分完成：拒绝语义、证据门槛与错误态安全拒绝已实现，正向 `awaiting_review → rejected` 依赖阶段 8 独立验证，不在本轮伪造。该结论保留为开发自测历史；独立复核随后发现 R1～R7，返修结果见第零节，不能把本节视为独立复验或产品验收。本轮使用现有 Schema v11，没有新增迁移；Planner/Reviewer 使用同步确定性替身，不代表真实模型或异步 Runtime 已接入。批准后生成 Mission Task 和依赖，但没有创建 Agent Run、Dispatch、Lease 或启动许可。
 
-首轮起点为阶段 2 收尾提交 `4cfb8b1`；上一轮代码/文档提交为 `4b89e21` / `2e0e378`，首轮代码提交为 `2063a8064f701a69132fa2626aeea163f0d8a666`，其文档提交为 `d81b1d1`。本轮定向返修以 `d81b1d1` 为起点，仍为 Schema v11；返修代码提交为 `873ae8ef77d974f74c599093e5de4aa44365101e`。实施者自测不等于架构师独立复验或产品验收；返修文档提交哈希由聊天交付记录。
+首轮起点为阶段 2 收尾提交 `4cfb8b1`；上一轮代码/文档提交为 `4b89e21` / `2e0e378`，首轮代码提交为 `2063a8064f701a69132fa2626aeea163f0d8a666`，其文档提交为 `d81b1d1`。第一次定向返修以 `d81b1d1` 为起点，代码提交为 `873ae8ef77d974f74c599093e5de4aa44365101e`，文档提交为 `e9d10a3`。第二次独立复验继续以 `e9d10a3` 为起点，仍为 Schema v11；本轮返修代码提交为 `6d718adf3954e7c27d70725f1935245f41cf2b63`。实施者自测不等于架构师独立复验或产品验收；本轮文档提交哈希由聊天交付记录。
 
 ## 零、独立复核后的定向返修（开发者自测，待独立复验）
 
@@ -19,7 +19,22 @@
 | R7 | Worker Profile 明确要求 `supports_resume=supported`，目录 unknown，工作项未声明要求时 Plan 仍 valid | 通过 — Profile 自身硬要求与 Workstream/工具派生要求分别校验，沿用 `reason==='matched' && matches===true`；unknown/unsupported/冲突均拒绝，无要求 unknown 的单 Agent 正例仍可批准 | `mission-plan-validator.js` `validateMissionPlan` Profile/effective requirements 检查 | `capabilityAndStalenessCases` 四组 Profile 自身能力正反例 | `RR-IND-01`、`RR-MISSION-01` | 能力满足不等于生产 Adapter 已注册或可执行 |
 | J02 | 每个 Worker ready 即单独放行，不能证明先建立全部连接再竞争 | 通过 — 所有独立连接 ready 后统一放行，15 秒超时、异常/早退拒绝、最终 terminate；保留活动名额、同键/异键/相反审批、批准/到期、恢复/审批、恢复/到期与双项目票号竞争；断言最终任务、依赖、事件、回执和 Run 数 | `tools/mission-governance-test.mjs` `runConcurrent` / `concurrencyCases` | `independent connections synchronize Mission slot, approvals, expiry and replay` | `RR-MISSION-01` | 屏障证明独立连接同时起跑，不把“多连接”单独等同于已观测到写锁争用 |
 
-返修后 35 项仍为 **34 项通过、1 项部分完成（M06）**；4 组联合检查保持 **4/4 自测通过**。35 项清单与 4 组联合检查分别计数，均不因新增参数化用例数而增加；所有 R1～R7 与 J02 均等待架构师独立复验。Schema 仍为 v11：审查来源写入服务端事件、阻塞等待绑定写入既有 `mission.blocked` 事件，不需要迁移。
+第一次返修后 35 项为 **34 项通过、1 项部分完成（M06）**；第二轮独立复核已确认第一份脚本的 1 个正常对照和 8 个原失败场景全部通过，J02 的 ready 屏障已保留。第一轮记录继续作为历史；本轮 A～D 结果见下一节，仍等待架构师独立复验，不代表产品验收。Schema 仍为 v11：审查来源写入服务端事件、阻塞等待绑定写入既有 `mission.blocked` 事件，不需要迁移。
+
+## 零·补、第二次独立复验后的定向返修（开发者自测，待独立复验）
+
+第二次独立复验在 `e9d10a3` 上使用第二份只读脚本直接加载项目服务、路径策略与仓储，在内存 SQLite 和测试矩阵上运行 15 个定向场景。基线为 9 通过、6 失败（C2、C3、C6、C8、C11、C13）；失败路径均错误批准并生成任务。该 15 场景是定向复现集，不是整个产品统计样本。本轮没有修改外部脚本，也没有把外部路径写入仓库。
+
+| 编号 / 场景 | e9d10a3 复现前 | 本轮修复后（工程自测） | 入口函数 | 项目内测试名 | 命令记录 ID | 残余风险 |
+| --- | --- | --- | --- | --- | --- | --- |
+| A / C2、C3 | 非 BMP 文件 `src/📁.json`、`src/𠮷.json` 与 `src/*.json` 共用见证文件但被判 valid，生成 2 Task | `PLAN_WRITE_CONFLICT`，申请审批 `PLAN_NOT_VALID`，Task 2→0；所有模式索引/字母表/具体值/`?` 统一按运行时不带 `u` 正则的 UTF-16 码元处理 | `mission-plan-validator.js` `segmentAlphabet` / `segmentMatches` / `segmentNfa` | `pathPatternConsistencyCases`：普通 ASCII、汉字、扩展汉字、表情、目录、大小写/分隔符、左右对调与 `?`/`??` | `RV2-REVIEW-FINAL-01`、`RV2-MISSION-01` | 输入仍要求 well-formed；分析达到 8192 状态上限时保守按冲突/不覆盖 |
+| A / C11 | Profile 仅允许 `src/allowed-*.json`，具体写 `src/📁.json` 却 valid 并生成 1 Task | `PLAN_WRITE_SCOPE_NOT_AUTHORIZED`，申请审批 `PLAN_NOT_VALID`，Task 1→0；运行时先拒绝时规划端不再批准 | `mission-plan-validator.js` `segmentMatches` / `scopeCovers`；运行时基线 `security-policy.js` `pathMatchesScopes` | `pathPatternConsistencyCases`、`recursiveScopeBoundaryCases` | `RV2-REVIEW-FINAL-01`、`RV2-MISSION-01` | 未修改运行时 Profile 权限 |
+| B / C13 | Profile 只允许 `src/allowed/**`，写同名文件 `src/allowed` 却授权成功并生成 1 Task | `PLAN_WRITE_SCOPE_NOT_AUTHORIZED`，Task 1→0；递归规则最少需要前缀段加 1 个非空后代，不再把父级文件算入；相同递归规则仍包含自身 | `mission-plan-validator.js` `concreteMatches` / `scopeCovers`；`scopesOverlap` 保留文件/同名目录物理冲突的保守拒绝 | `recursiveScopeBoundaryCases`：父级文件、直接/多级子文件、通配递归、相邻前缀、共享文件 writer/reader | `RV2-REVIEW-FINAL-01`、`RV2-MISSION-01` | `src/allowed` 与 `src/allowed/**` 作为并行写范围仍保守冲突；未实现物理文件/目录模型 |
+| C / C6 | tools 含 `mcp_tool` 且显式 `supports_mcp=unsupported`，Profile/矩阵 supported，被工具隐含值覆盖后生成 1 Task | 显式要求不被覆盖；首个稳定错误码 `PLAN_RUNTIME_REQUIREMENT_CONFLICT`（路径 `runtime_requirements.supports_mcp`），随后保留 Profile 冲突/矩阵不满足诊断；审批 `PLAN_NOT_VALID`，Task 1→0 | `mission-plan-validator.js` `validateMissionPlan` declared/implicit 合并检查 | `runtimeRequirementConflictCases`：显式冲突/一致、工具隐含未写明、Profile 缺失、矩阵 unknown | `RV2-REVIEW-FINAL-01`、`RV2-MISSION-01` | 新增错误码不改变既有码；冲突按无效 Plan 保存，不产生批准 |
+| D / C8 | Lead Planner 要求 `supports_resume=supported`、矩阵 unknown、Worker 无要求，仍 valid 并生成 1 Task | `PLAN_RUNTIME_REQUIREMENT_UNMET` 指向 `$.planning.planner_profile_id`，申请审批 `PLAN_NOT_VALID`，Task 1→0；同时要求 `reason==='matched' && matches===true` | `mission-plan-validator.js` `checkProfileRuntimeRequirements`；Planner/Worker 共用能力判断 | `plannerRequirementRevalidationCases`；加强后的 `reviewAndRevisionCases` 覆盖自动修订后的证据 | `RV2-REVIEW-FINAL-01`、`RV2-MISSION-01` | 同步 Planner 仍不等于真实 Runtime 已执行；unknown 不记作 supported |
+| 回归 / 正例 | C1、C4、C5、C7、C9、C10、C12、C14、C15 基线已通过 | 最终脚本 15/15 PASS：C5 保持生成 2 个可并行 Task，C7/C14/C15 保持 1 Task；C1/C4 冲突与 C9/C10/C12 拒绝保持无执行资格；Run/Dispatch/Execution Command 均为 0 | 同一 `validateMissionPlan` 与 Mission 服务命令 | 原 18 行专项全部保持，新增 4 行专项输出 | `RV2-REVIEW-FINAL-01`、`RV2-MISSION-01` | 仅工程自测，等待架构师复验 |
+
+校验器版本由 `mission-plan-validator-v2.1` 提升为 `mission-plan-validator-v2.2`。旧 Plan 与旧 validation result 保持可读；证据指纹包含 validator version，旧 v2.1 或缺少 evidence 的历史记录不会在申请审批/批准时静默重绑：`requestPlanApproval` 重验后返回 `PLAN_VALIDATION_STALE`，已有待审批 Decision 的批准事务返回 `PLAN_EVIDENCE_STALE` 并保留 pending Decision、Task 0。当前仍为 Schema v11，未新增迁移。
 
 ## 一、基线与环境
 
@@ -85,14 +100,14 @@
 确定性结果：
 
 - 稳定拓扑顺序和并行批次；环、未知/重复/自依赖拒绝；
-- 保守路径规则：规范化回斜杠和大小写后按路径段计算通配语言交集/包含（`*`、`?`、递归尾 `**`）；只证明不相交才放行，并行写写和读写冲突拒绝，有序重叠进入 Review；
+- 保守路径规则：规范化回斜杠和大小写后，按与运行时不带 `u` 正则一致的 UTF-16 码元计算段级通配语言交集/包含（`*`、`?`、递归尾 `**`）。递归规则最少需要前缀段加 1 个非空后代，不把父级同名文件算入授权；只证明不相交才放行，并行写写/读写冲突拒绝，有序重叠进入 Review，同名文件与递归目录的物理冲突继续保守拒绝；
 - Lead Planner 与参与 Workstream 的 Profile 都必须属于当前 Project、active、v2 安全配置、工具与路径覆盖；
-- Runtime 只按服务端证据匹配；Profile 自身硬要求、Workstream 声明和工具隐含要求分别检查，沿用 `reason==='matched'` 与 `matches===true` 双判定。无关能力保持 unknown 不阻塞单 Agent；
+- Runtime 只按服务端证据匹配；Lead Planner 与 Worker Profile 自身硬要求、Workstream 显式要求和工具隐含要求分别保留并检查，同名要求冲突返回 `PLAN_RUNTIME_REQUIREMENT_CONFLICT`，不得由后者覆盖前者。矩阵比较沿用 `reason==='matched'` 与 `matches===true` 双判定；无关能力保持 unknown 不阻塞单 Agent；
 - 所有 Workstream 数组先做形状校验再派生，畸形 `tools` 等领域错误不会触发底层 TypeError；
 - Profile、Mission、Workstream 预算逐层校验，缺失不等于无限；
 - 接口 producer/consumer 与共享文件 writer/reader 引用必须一致。
 
-验证记录（当前 `mission-plan-validator-v2.1`）包含 Plan ID/hash/schema、稳定拓扑、预算合计、错误路径/代码、Lead Planner、参与 Profile 的角色/版本/状态/身份/权限/预算/能力绑定摘要、章程版本/hash、Runtime revision 和整体证据指纹。旧验证记录保持可读；审批申请与批准事务都按当前事实重验，Lead Planner/Worker Profile 更新或停用、目录变化会让旧证据失效。审批后的事实漂移以 `PLAN_EVIDENCE_STALE` 拒绝，不静默沿用旧指纹。
+验证记录（当前 `mission-plan-validator-v2.2`）包含 Plan ID/hash/schema、稳定拓扑、预算合计、错误路径/代码、Lead Planner、参与 Profile 的角色/版本/状态/身份/权限/预算/能力绑定摘要、章程版本/hash、Runtime revision 和整体证据指纹。旧验证记录保持可读；审批申请与批准事务都按当前事实重验，Lead Planner/Worker Profile 更新或停用、能力要求变化或目录变化会让旧证据失效。审批后的事实漂移以 `PLAN_EVIDENCE_STALE` 拒绝，不静默沿用旧指纹；v2.1 旧记录不会静默升级为 v2.2。
 
 ## 四、有界审查与人工决策
 
@@ -196,13 +211,29 @@ git diff --cached --check
 
 `RR-MISSION-01` 中原 14 组覆盖继续保留；新增输出为 `review provenance, generic-decision isolation and explicit human outcomes`、`completed Plan review is terminal across keys/restarts and never blocks again`、`blocked Plan approval is precisely bound, resumed once and never left expired/stale`、`HTTP malformed Workstream tools return a stable domain validation result`，以及加强后的 `independent connections synchronize Mission slot, approvals, expiry and replay`。这些是行为用例统计，不把新增函数数或 `ok` 行数冒充 35 项清单与 4 项联合检查的完成数。
 
+### 7.2 第二次独立复验与本轮返修命令记录
+
+| 运行记录 ID | 实际命令 | 环境 / 起点或版本 | 退出码与工具统计 |
+| --- | --- | --- | --- |
+| `RV2-REVIEW-BASE-01` | 运行复核提供的第二份外部只读脚本 `node <外部独立复验脚本>` | Windows 普通用户 / Node 24.18.0 / 起点 `e9d10a3` | 退出码 `1`；15 场景中 9 PASS、6 FAIL（C2、C3、C6、C8、C11、C13），`Unexpected outcomes: 6` |
+| `RV2-IND-01` | 运行复核提供的第一份外部只读脚本 `node <外部独立复验脚本>` | Windows / Node 24.18.0 / 本轮最终代码 | 退出码 `0`；1 个正常对照与 R1～R7 原 8 个失败场景全部 PASS，`Unexpected outcomes: 0` |
+| `RV2-REVIEW-FINAL-01` | 同一第二份外部只读脚本 | Windows / Node 24.18.0 / 本轮最终代码 `6d718ad` | 退出码 `0`；15/15 PASS，`Unexpected outcomes: 0`；C2/C3 `PLAN_WRITE_CONFLICT` Task 0，C6 `PLAN_RUNTIME_REQUIREMENT_CONFLICT` Task 0，C8 `PLAN_RUNTIME_REQUIREMENT_UNMET` Task 0，C11/C12/C13 `PLAN_WRITE_SCOPE_NOT_AUTHORIZED` Task 0，C5/C7/C14/C15 正例仍生成 Task |
+| `RV2-MISSION-01` | `npm.cmd run mission:governance:test` | Windows / Node 24.18.0 / 本轮最终源码与夹具 | 退出码 `0`；22 行 `ok`，`Mission planning governance passed` 1 次；新增 4 行路径/递归/要求冲突/Planner 用例，原 18 行保持 |
+| `RV2-FULL-01` | `npm.cmd test` | Windows / Node 24.18.0 / 本轮最终代码 | 退出码 `0`；`tools/test-all.mjs` 注册 28/28 套件通过；Mission planning governance 内 22 行 `ok` |
+| `RV2-PERSIST-01` | `npm.cmd run verify:persistence` | Windows / Node 24.18.0 / Schema v11 临时库与恢复演练 | 退出码 `0`；v11→v11、20 表摘要一致、完整性 `ok`、外键违规 `0`、负向约束 `ok` |
+| `RV2-MATRIX-01` | `npm.cmd run runtime:matrix -- --json` | Windows / Node 24.18.0 / 生产目录不变 | 退出码 `0`；3 行 × 16 能力；两个 Codex 行仅 `mcp_config` supported，真实执行能力仍 unknown |
+| `RV2-DIFF-01` | `git diff --check` | 本轮最终未暂存差异 | 退出码 `0`；无空白错误 |
+| `RV2-CACHED-01` | `git diff --cached --check` | 提交前仅暂存本轮相关文件 | 退出码 `0`；无空白错误；未夹带 `AGENTS.md` 或私人记录 |
+
+本轮项目内专项新增/加强的测试名为：`pathPatternConsistencyCases`（用 `pathMatchesScopes` 对预定义具体路径作独立 oracle，并检查所有共享见证文件）、`recursiveScopeBoundaryCases`、`runtimeRequirementConflictCases`、`plannerRequirementRevalidationCases`，以及带 Planner 硬要求并核对 validator v2.2 的 `reviewAndRevisionCases`。每个无效计划均断言申请审批被拒且 `missionFacts` 中的计划/决定/Task/依赖/事件/回执/Run/Dispatch/Execution Command 不变。
+
 专项覆盖：
 
 1. 正常 A/B/C：A、B 可并行，C 依赖两者；任务号 1/2/3、2 条边、事件连续、重启一致、无 Run/Dispatch。
 2. 最小单 Workstream：无 Reviewer、无依赖，单 Agent 不因 native subagents/function tools unknown 失败。
-3. 非法 Plan：0/4 Workstream、重复 key、无 required、自依赖/未知依赖/环、模式交集写写/读写冲突、未授权工具、跨 Project Profile、Profile 自身未知能力、预算缺失/越界、600 KB 输入、畸形 tools 等数组字段；`src`/`src2` 证明互斥时仍 valid。
+3. 非法 Plan：0/4 Workstream、重复 key、无 required、自依赖/未知依赖/环、ASCII/汉字/扩展汉字/表情的 UTF-16 路径交集与授权、递归父文件边界、模式交集写写/读写冲突、未授权工具、跨 Project Profile、Planner/Worker 自身未知能力、显式/工具隐含要求冲突、预算缺失/越界、600 KB 输入、畸形 tools 等数组字段；`src`/`src2` 与 `?`/`??` 证明互斥时仍 valid。
 4. 版本与 Decision：v1 审批失效、v2 再批准、批准计划替换、拒批、取消、到期、Profile 版本/停用与目录漂移、错误 hash、旧版/重复处理。
-5. Review：2 Reviewer、1 次修订、修订仍未解决、Reviewer 异常、受信升级来源、普通 Decision 隔离、明确允许/重规划/拒绝、同版本审查终态、重启/重放不重置次数。
+5. Review：2 Reviewer、1 次修订、修订仍未解决、Reviewer 异常、受信升级来源、普通 Decision 隔离、明确允许/重规划/拒绝、同版本审查终态、重启/重放不重置次数；修订验证携带 Planner 硬要求并记录 validator v2.2。
 6. 并发：全连接屏障释放；两独立连接争同 Project 活动 Mission、双击 Start、同/异键审批、相反审批、批准/到期、恢复/审批、恢复/到期、两个项目同时生成票号，并由最终库状态/事件/Task/Run 计数证明唯一结果。
 7. 故障：第二 Task、Dependency、Event、Receipt、COMMIT 延迟外键失败均整体回滚，移除故障后用原键重试成功。
 8. 兼容：旧 Task API 可读 Mission Task，但旧 Transition 返回 `MISSION_RUN_REQUIRED`，旧 Lease Claim 不会领取；Worker 不能写入 `mission.*`、`plan.*`、`human_decision.*` 保留事件。
@@ -221,7 +252,7 @@ git diff --cached --check
 | M08 | 通过 | `addMissionEvent`、Decision 记录、UnitOfWork | 事件写入注入故障；actor/reason/time 断言 | 事件失败时状态/回执/Decision 全部回滚 | `R3-MISSION-02` | 无 |
 | M09 | 通过 | service/repository 稳定错误 | 乱序 Start/Approval/Resume/Synthesis/Reject | 返回稳定领域码，无裸 SQLite 错误或成功 | `R3-MISSION-02` | 无 |
 | M10 | 通过 | `missionCommandTransaction`；HTTP 每次重验成员 | 同键同参/异键并发、撤权后重放、重启恢复 | 同键原回执、异键至多一个成功；唯一审批事件和 Task；冲突/撤权稳定拒绝 | `RR-MISSION-01` | 全连接屏障不单独宣称写锁竞争观测 |
-| P01 | 通过 | `validatePlannerProfile`、Planner 证据记录 | 可写/停用/版本漂移、伪造 revision/valid、普通 Decision 冒充 | 申请前漂移 `PLAN_VALIDATION_STALE`；申请后 `PLAN_EVIDENCE_STALE`；原 Decision pending、Task 0 | `RR-MISSION-01` | 旧证据可读但需重新校验；真实 Planner 未接 |
+| P01 | 通过 | `validatePlannerProfile`、Planner 证据记录、自身硬要求检查 | 可写/停用/版本/能力漂移、未知硬要求、伪造 revision/valid、普通 Decision 冒充 | C8 `PLAN_RUNTIME_REQUIREMENT_UNMET`、Task 0；申请前 `PLAN_VALIDATION_STALE`、申请后 `PLAN_EVIDENCE_STALE`；原 Decision pending | `RV2-MISSION-01` | 旧 v2.1 证据需重新校验；真实 Planner 未接 |
 | P02 | 通过 | `runPlanReview` 触发点、受信升级事件与完成终态 | 无触发、高风险、普通 pending 不抢占、单/双 Reviewer、同/异键/重启重放 | 无触发 0 次；最多 2 次；已完成不重复调用/不建 Decision/不阻塞 | `RR-MISSION-01` | 当前为同步确定性替身 |
 | P03 | 通过 | `runPlanReview` 自动修订 | 一次修订成功；修订仍 unresolved；Reviewer 异常 | 第二修订拒绝；新版本或阻塞 Decision；调用数不回滚 | `R3-MISSION-02` | 异步 Runtime 需持久 job |
 | P04 | 通过 | validator 顶层字段检查 | 逐字段缺失/错类型；空 acceptance/空 optional arrays | 错误消息定位字段；空验收拒绝，空 optional 合法 | `R3-MISSION-02` | 无 |
@@ -229,15 +260,15 @@ git diff --cached --check
 | P06 | 通过 | validator `WORKSTREAM_FIELDS` 与安全数组局部变量 | 19 字段逐一删除；tools 对象/数字/字符串/null/坏元素/重复；相邻数组错形；HTTP | 稳定 `INVALID_WORKSTREAM_TOOLS` 与字段路径，无 TypeError/500；Task 0 | `RR-MISSION-01` | 无效草稿按契约保留为 invalid |
 | P07 | 通过 | validator interfaces/shared/integration | 接口 v1 正例；重复/缺失引用；无明确 writer | `version` 必填；唯一 writer/引用一致；有序集成顺序 | `R3-MISSION-02` | 复杂模式保守拒绝 |
 | P08 | 通过 | Kahn topology、`parallelizable`、`max_parallel` | A/B 独立、C 依赖 A/B；输入顺序变化 | 稳定 `[A,B]`/`[C]`；C 永不在前置前 | `R3-MISSION-02` | 物理并行留给 Scheduler |
-| P09 | 通过 | Profile 自身 requirements、Workstream/工具派生要求 + Runtime Matrix | Profile 自身 unknown/unsupported/冲突；无关 unknown 单 Agent 批准 | 双判定 `reason==='matched' && matches===true`；硬要求不满足拒绝，未要求 unknown 不误伤 | `RR-MISSION-01` | 真实 Adapter 仍关闭 |
+| P09 | 通过 | Planner/Worker Profile 自身 requirements、Workstream 显式/工具隐含要求分别合并 + Runtime Matrix | C6 显式 unsupported 与 `mcp_tool` 冲突；C7 一致；C8 Planner unknown；C14/C15 正例 | 冲突 `PLAN_RUNTIME_REQUIREMENT_CONFLICT` 且不覆盖；双判定不满足均拒绝，无要求 unknown 不误伤 | `RV2-MISSION-01` | 新增冲突码；真实 Adapter 仍关闭 |
 | P10 | 通过 | Kahn 图校验 | 自环、两点/三点环、未知依赖、重复边 | 全部拒绝并带工作/路径信息 | `R3-MISSION-02` | 无 |
 | P11 | 通过 | Profile 项目/状态/role 校验 | 缺失/跨 Project/停用/metadata 变化 | 全部拒绝；当前启用且同项目才可解析 | `R3-MISSION-02` | 无 |
-| P12 | 通过 | 段级 NFA `scopesOverlap`/`scopeCovers`/`concreteMatches` | 通配交集的掉换/读写/Windows 分隔符大小写/`?`/递归；`src`/`src2` | 模式共享文件必 `PLAN_WRITE_CONFLICT`；明确互斥目录仍 valid；前缀不混淆 | `RR-MISSION-01` | 8192 状态保守上限，不证明不相交即拒绝 |
-| P13 | 通过 | Profile permission、workspace、Runtime 证据、Lead Planner 证据 | 只读工具、路径越权、Planner/Worker 漂移与目录绑定变化 | 可存/可审/可批准边界分离；当前证据不满足时阻止申请或批准 | `RR-MISSION-01` | 执行启动另走阶段 2 门禁 |
+| P12 | 通过 | UTF-16 码元段级 NFA、递归最少段数 `scopeCovers`/`concreteMatches`、保守 `scopesOverlap` | C2/C3/emoji/扩展汉字/? 与 ??、C11/C13、父文件与子文件、相邻前缀 | 共享见证必冲突；运行时拒绝的 Profile 范围不得批准；C13 Task 1→0；明确互斥仍 valid | `RV2-MISSION-01` | 8192 状态上限与同名文件/目录物理冲突保守拒绝 |
+| P13 | 通过 | Profile permission、Runtime 证据、Planner/Worker 硬要求、证据版本 | 只读工具、路径越权、C6/C8/C11/C13、Planner/Worker 能力漂移 | 可存/可审/可批准分离；冲突/不满足/旧 v2.1 证据均阻止批准且 Task 0 | `RV2-MISSION-01` | 执行启动另走阶段 2 门禁 |
 | P14 | 通过 | validator 预算与 `max_parallel` | 四个维度 exact/over；Profile 预算变化 | exact 全 valid；over 全 invalid；缺值拒绝；变化 stale | `R3-MISSION-02` | 真实费用依赖 Provider 报告 |
 | P15 | 通过 | validator workstream count | 0/1/2/3/4 工作结构 | 1/2/3 valid，0/4 invalid，无部分 Task | `R3-MISSION-02` | 无 |
 | P16 | 通过 | DB 版本不可变、revision/proposal 唯一 | 并发两提交同旧版本；直接 revision=1；proposal 复用 | 仅一版本胜出，另一 `PLAN_VERSION_CONFLICT` | `R3-MISSION-02` | 无 |
-| P17 | 通过 | Decision binding、Lead Planner/Worker 证据、expected approved/version/hash | 错 hash、旧 v1、申请前/后 Planner 漂移、跨版本请求 | 每个字段替换均拒绝；原 Decision pending；无 Task/Run | `RR-MISSION-01` | 旧 v2.0 验证需重新生成 |
+| P17 | 通过 | Decision binding、Lead Planner/Worker 证据、validator v2.2、expected approved/version/hash | 错 hash、旧 v1/v2.1、申请前/后 Planner 版本与能力漂移、跨版本请求 | 每个字段/版本替换均拒绝；原 Decision pending；无 Task/Run | `RV2-MISSION-01` | 旧 v2.1 证据可读但必须重新校验 |
 | P18 | 通过 | `reopenPlanning`、`resolvePlanApprovalAndMaterialize` | 新草稿不改旧批准；新批准保留旧源；在途保护 | 草稿阶段旧 Task 仍 ready/旧 Plan approved；批准后旧 Task closed | `R3-MISSION-02` | 无 |
 | D01 | 通过 | schema 8 类型、通用/专用服务 | 7 通用类型 + 专用 Plan Approval；plan_approval 误入通用 | 8 类均定义；通用绕过 Plan Approval 返回 `UNSUPPORTED_DECISION_TYPE` | `R3-MISSION-02` | 后续类型只落实状态合同 |
 | D02 | 通过 | Decision relation SQL、service `pick`、受信审查事件来源 | 跨 Project/Mission Plan/Run、普通 clarification/scope_conflict 冒充审查 | 关联越权拒绝；普通 Decision 无审查语义，审批仍 `PLAN_REVIEW_REQUIRED`、Task 0 | `RR-MISSION-01` | 无来源历史决定要求重新审查 |
@@ -293,7 +324,19 @@ git diff --cached --check
   2. R6：已完成的单 Reviewer 审查在换键后误入 blocked；现先恢复同版本同证据终态，再决定是否调用剩余 Reviewer。
   3. J02：并发 Worker 曾在各自 ready 后立即启动；现等待全部连接 ready 后统一释放，并增加超时、异常退出与 terminate 清理。新增最终库计数断言覆盖异键同计划、恢复/审批和恢复/到期竞争。
 
-本轮自审未发现新的绕过路径；仍需首席架构师按 R1～R7 与 J02 逐项独立复验。特别是多连接屏障不直接证明 SQLite 写锁在同一时刻被两个事务持有，只证明所有连接已完成初始化后竞争同一业务命令。
+第一次返修自审未发现新的绕过路径；其 R1～R7 与 J02 已由第二轮独立复验基线确认通过。特别是多连接屏障不直接证明 SQLite 写锁在同一时刻被两个事务持有，只证明所有连接已完成初始化后竞争同一业务命令。
+
+### 第二次独立复验返修自审（实施者）
+
+- **P0：** 未发现仍可批准绕过路径的 P0。两轮外部脚本均只触发项目服务、仓储、迁移与内存/临时库，没有真实 Provider、外部 MCP 或生产执行器；生产 Adapter 注册表保持为空。
+- **P1 已修复：**
+  1. A：路径模式索引、字母表和具体值遍历统一为 UTF-16 码元，与现有无 `u` 正则的运行时语义一致。非 BMP 文件或目录不会再因拆分单位不同而漏判交集或授权。
+  2. B：递归尾 `**` 最少要求前缀段加 1 个非空后代；`concreteMatches` 不再把父级同名文件当命中，`scopeCovers` 按最少段数证明覆盖。相同递归规则包含自身、根 `**` 和非空后代正例保持。
+  3. C：显式要求与工具隐含要求先独立保留再合并，冲突返回 `PLAN_RUNTIME_REQUIREMENT_CONFLICT`，不再最后写入者覆盖；随后继续检查 Profile 声明与矩阵证据。
+  4. D：Lead Planner 与 Worker 复用同一 Profile 硬要求检查；身份/矩阵 matched 不再代替能力满足，C8 写入 `PLAN_RUNTIME_REQUIREMENT_UNMET` 并保持无效草案语义。
+- **P2：** 证据版本提升至 v2.2，旧记录只读不回写；`scopesOverlap` 对父文件与递归后代继续保守冲突，没有为了 C13 放宽并行安全；8192 状态上限保持保守失败关闭。
+
+本轮自审未发现需扩大到 3.4 的问题。以下结论仍需架构师复验：第二份脚本 15/15、专项 22 行 `ok`、完整回归 28 套件以及 v11 恢复演练均属本轮开发自测证据，不是产品验收。
 
 ### 残余风险与明确边界
 

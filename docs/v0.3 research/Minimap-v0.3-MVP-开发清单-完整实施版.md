@@ -375,7 +375,7 @@ Agent = Model + Role + Tools + Workspace + Permissions + Budget + Runtime
 
 ## 4. 阶段 3：Mission / Plan / Run 生命周期与服务层
 
-> **子阶段 3.1–3.3 开发自测与定向返修（2026-12-27）：** 首轮 `d81b1d1` 自测结果与历史提交保留在[Mission 规划与治理报告](../mission-planning-governance-report.md)；独立复核随后提出 R1～R7 与 J02 补强，返修自测已通过，等待独立复验。§4.1（10）、§4.2（18）、§4.3（7）共 35 项仍为 34 项通过、M06 部分完成，正向最终拒绝等待阶段 8 独立验证；联合检查 J01～J04 保持 4/4 开发自测。Schema 仍为 v11，确定性 Planner/Reviewer 替身不冒充真实模型。后续编号固定为：3.4 = §4.4 Agent Run 生命周期，3.5 = §4.5 Worker / 服务重启恢复；Worktree Manager 属阶段 4，Scheduler / Run Supervisor 属阶段 5。本轮停在 3.3，不开始 3.4/3.5。
+> **子阶段 3.1–3.3 开发自测与两轮定向返修（2026-12-27）：** 首轮 `d81b1d1` 与第一次返修 `e9d10a3` 历史保留在[Mission 规划与治理报告](../mission-planning-governance-report.md)。第二轮独立复验确认原 R1～R7/J02 脚本全部通过，并提出 C2、C3、C6、C8、C11、C13 定向返修；本轮工程自测现为第二份脚本 15/15、专项 22 行 `ok`、完整回归 28/28，仍等待架构师复验。路径校验对齐运行时的 UTF-16 码元与递归最少段数，Planner/Worker 自身硬要求、显式/工具隐含要求冲突显式拒绝，`mission-plan-validator-v2.2` 使旧 v2.1 证据需重新校验。§4.1（10）、§4.2（18）、§4.3（7）共 35 项仍为 34 项通过、M06 部分完成；联合检查 J01～J04 保持 4/4 开发自测。Schema 仍为 v11，确定性 Planner/Reviewer 替身不冒充真实模型。后续编号固定为：3.4 = §4.4 Agent Run 生命周期，3.5 = §4.5 Worker / 服务重启恢复；Worktree Manager 属阶段 4，Scheduler / Run Supervisor 属阶段 5。本轮停在 3.3，不开始 3.4/3.5。
 
 ### 4.1 Mission 生命周期
 

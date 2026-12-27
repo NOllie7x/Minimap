@@ -60,7 +60,7 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 
 旧 `schema_version=1` Plan 仍可由仓储读取和解释，不能通过新业务校验或新的审批服务。服务端 `server/mission-plan-validator.js` 计算结果；HTTP 不能提交验证结果。任何实质修订都插入新 Plan 版本并重算 Hash。
 
-路径冲突分析把大小写规范化后的每个路径段构造成通配 NFA，分别计算语言交集与包含关系，覆盖 `*`、`?` 和递归尾 `**`；不能证明范围不相交时保守拒绝。并行写写、并行读写冲突直接拒绝；有依赖顺序的重叠范围可进入有界审查。共享文件 `coordinated_write`、接口冲突和高风险项触发 Reviewer。
+路径冲突分析把大小写规范化后的每个路径段构造成通配 NFA，按与运行时不带 `u` 正则一致的 UTF-16 码元计算语言交集与包含关系，覆盖 `*`、`?` 和递归尾 `**`。模式索引、字母表、具体值和 `?` 必须使用同一单位；输入仍要求 well-formed，不能把非 BMP 字符拆成不一致的码点/码元分支。递归规则最少需要前缀段加 1 个非空后代，父级同名文件不属于 `parent/**`。不能证明范围不相交时保守拒绝；同名文件与递归目录的物理冲突可继续保守拒绝。并行写写、并行读写冲突直接拒绝；有依赖顺序的重叠范围可进入有界审查。共享文件 `coordinated_write`、接口冲突和高风险项触发 Reviewer。
 
 ### 4. 验证事实指纹绑定审批
 
@@ -68,10 +68,10 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 
 - Plan ID、版本、Hash、schema 和 validator 版本；
 - Project、章程版本/Hash、Mission 不可变目标与预算；
-- Lead Planner 与参与 Workstream 的 Profile 版本、状态、角色/身份、权限摘要、预算摘要和 Runtime 能力绑定（validator v2.1）；
+- Lead Planner 与参与 Workstream 的 Profile 版本、状态、角色/身份、权限摘要、预算摘要和 Runtime 能力绑定；
 - 稳定拓扑顺序、并行批次、预算合计、错误/警告和审查触发点。
 
-指纹不包含可变 Mission 状态，否则“申请审批”导致状态变化会错误自失效。审批申请前和批准事务内都按当前事实重算；Lead Planner 或 Worker Profile 的启用状态/版本/权限预算、目录指纹或章程发生变化时，旧审批以 `PLAN_VALIDATION_STALE` / `PLAN_EVIDENCE_STALE` 失效，不生成 Task。旧验证记录保持可读，但当前审批必须重新生成 v2.1 证据。Profile 自身硬要求、Workstream 声明与工具派生要求分别用 `compareRequirements` 校验，必须同时满足 `reason === 'matched'` 和 `matches === true`；只在未声明要求时允许能力保持 unknown。
+指纹不包含可变 Mission 状态，否则“申请审批”导致状态变化会错误自失效。审批申请前和批准事务内都按当前事实重算；Lead Planner 或 Worker Profile 的启用状态/版本/权限预算/能力要求、目录指纹或章程发生变化时，旧审批以 `PLAN_VALIDATION_STALE` / `PLAN_EVIDENCE_STALE` 失效，不生成 Task。当前证据版本为 `mission-plan-validator-v2.2`；旧验证记录保持可读，但 v2.1 证据因 validator version 进入指纹，必须重新校验，不能静默重绑。Planner/Worker Profile 自身硬要求、Workstream 显式声明与工具隐含要求分别保留；显式与隐含冲突先返回 `PLAN_RUNTIME_REQUIREMENT_CONFLICT`，不得覆盖。所有能力比较继续用 `compareRequirements`，必须同时满足 `reason === 'matched'` 和 `matches === true`；只在未声明要求时允许能力保持 unknown。
 
 ### 5. 有界审查在同步离线事务内完成
 
@@ -114,6 +114,16 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 5. 并发测试先建立全部独立连接再统一放行；最终结论只来自持久化状态、唯一回执、事件、Task/依赖和 Run=0，而不是连接数或固定毫秒等待。
 
 该修正不新增迁移，不把多个连接等同于已观察到写锁争用，也不改变 3.4/3.5 边界：3.4 是 §4.4 Agent Run 生命周期，3.5 是 §4.5 Worker/服务重启恢复；Worktree Manager 在阶段 4，Scheduler/Run Supervisor 在阶段 5。
+
+### 8. 第二次独立复验的路径与能力统一
+
+第二次独立复验确认运行时路径策略与计划期证明仍有四处不一致：非 BMP 字符的 UTF-16/码点混用、`parent/**` 对父级同名文件的错误包含、工具隐含能力覆盖显式声明、Lead Planner 硬要求未检查。ADR 采用以下约束：
+
+1. 规划期路径 NFA 与 `server/security-policy.js` 的无 `u` 正则统一按 UTF-16 码元处理；不按中文或表情文件名设置例外，不放宽运行时授权。
+2. `concreteMatches` 与 `scopeCovers` 都遵守递归规则的非空后代下界；`scopesOverlap` 可对文件/同名目录物理冲突作更保守的拒绝，不能为通过正例而放宽授权。
+3. `mcp_tool` 隐含 `supports_mcp=supported` 是独立事实，不能覆盖显式 `unsupported`；冲突写入稳定领域错误和字段路径。
+4. Lead Planner 与 Worker 共用 Profile 自身硬要求检查，不把 runtime identity matched 当能力满足。
+5. 校验器语义变更提升到 v2.2，旧 Plan 可读；旧证据指纹失效必须重新校验并生成新版本证据，不自动重写历史。
 
 ## 被拒绝的方案
 
