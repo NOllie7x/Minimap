@@ -496,6 +496,8 @@ pending
 状态转换合法；服务端拥有状态权威；Attempt、Lease、恢复和取消机制可通过故障注入测试。
 
 > **子阶段 3.4–3.5 开发自测（2026-12-27）：** 上述 20 项已由 `server/mission-run-lifecycle-service.js`、`server/dispatch-repository.js`、`server/mission-run-recovery.js`、`server/process-tree.js` 与 `server/git-workspace-observer.js` 实现，并纳入 `run:lifecycle:test`、`run:recovery:test`、`run:joint:test`。开发自测覆盖真实本地 Node 子进程、独立连接同步屏障、故障回滚/COMMIT、精确 Lease 到期、Windows 三层进程树和临时真实 Git 仓库。生产 Adapter 仍为空、独立 verifier 未接线、真实 Runtime Session 重新附着与真实原生 Subagent 均未做行为实验；本段结论是本地工程自测，等待首席架构师独立复验。阶段 4 的 Worktree Manager、阶段 5 的 Scheduler / Run Supervisor、阶段 8 的真实 Worker 接线仍未开始。
+>
+> **首次独立复验与定向返修（2026-12-27）：** 架构师在 `3a4f99d` 上确认外部定向场景 5/17，通过 12 项失败定位到 A 受信上下文身份、B pending/claimed 取消权限与截止、C 产物策略/路径/验收唯一性、D API 超时后迟到结果和 E Windows 进程树实际停止五组问题。返修代码 `4cae1b3` 改用私有 `WeakSet` 身份、严格取消与租约截止、Workstream 有效策略产物授权、规范 `storageRef` 唯一产物/唯一验收、API 首因结算以及 Windows Job Object 完整边界；外部脚本修后 17/17，`npm.cmd test` 保持 31/31。上述 20 项现为本轮定向返修自测通过，仍等待首席架构师复验；真实 Provider、外部 MCP、原生 Subagent 与远端任务停止没有行为实验，生产 Adapter/verifier 继续关闭。
 
 ------------------------------------------------------------------------
 

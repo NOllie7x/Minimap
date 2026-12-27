@@ -4,7 +4,7 @@
 >
 > 日期：2026-12-27
 >
-> 起点：`e2bfca1`；Schema v11
+> 起点：`e2bfca1`；首次独立复验基线 `3a4f99d`；定向返修代码 `4cae1b3`；Schema v11
 >
 > 关联：[Run 生命周期与恢复报告](../run-lifecycle-recovery-report.md)、[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §4.4–§4.5、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)
 
@@ -73,6 +73,8 @@ Worker/Adapter 可以提交带稳定 `completionId` 的完成请求，但只产�
 - 验证证据绑定 Run、Attempt、generation、可信退出事件、当前 Attempt 的必需产物、实际摘要、工作区摘要、验收项和验证器 ID；
 - 验证失败可按失败策略终止当前 Attempt 并产生人工决定，但不改变 Mission 终态。
 
+首次独立复验后进一步收紧：`expected_artifacts` 含 `/` 或 `\` 时按路径要求处理，只允许以规范 `storageRef` 唯一匹配当前 Attempt 的 `relative_path` 产物，不能用显示 `name` 冒充路径；裸逻辑名继续按显示名兼容。同一必需路径出现多个候选直接拒绝。每个验收测试必须恰有一条一致结果，重复同名、必需项缺失、整体通过但必需项失败或同时携带 `failureReason` 均在事务写入前拒绝。
+
 ### 5. Retry 必须显式创建新 Attempt
 
 普通 `createExecutionRun` 在 Task 已有任何历史 Attempt 后返回 `RUN_RETRY_REQUIRED`。只有显式 `retryRun` 能在同一写锁中：
@@ -89,7 +91,7 @@ Worker/Adapter 可以提交带稳定 `completionId` 的完成请求，但只产�
 
 取消先写 `run.cancel.requested`，再向本进程中匹配 Run 与 generation 的调用发送 AbortSignal。只有 Adapter 返回可信停止事实并完成 `run.cancel.confirmed`，Run 才进入 `cancelled/closed`。
 
-若执行器忽略中断、结果未知或中断处理无法证明进程树已停止，状态进入 `blocked/uncertain`，保留名额、工作区、日志引用和精确 `run_recovery` Decision。不同幂等键的重复在线取消复用已有请求事实，不重复写事件或发信号。未入队的 pending 与尚未发许可的 queued/claimed 可在同一事务安全关闭；已发许可的 `starting` 必须走恢复协议。
+若执行器忽略中断、结果未知或中断处理无法证明进程树已停止，状态进入 `blocked/uncertain`，保留名额、工作区、日志引用和精确 `run_recovery` Decision。不同幂等键的重复在线取消复用已有请求事实，不重复写事件或发信号。无派发 `pending` 只允许 manager/admin 按版本取消；queued 保持既有角色规则；claimed 的 Worker 必须是当前 holder 且严格满足 `now < expiresAt`，等于或晚于截止时间留给恢复路径。未发许可的 claimed 可由恢复安全回队；已发许可的 `starting` 必须走恢复协议。
 
 任何取消、失败、重试和恢复路径都不执行 `reset`、`checkout`、`clean`、`stash`、删除 Worktree 或删除日志。工作区摘要和 dirty/untracked 内容在服务重启后仍可核对。
 
@@ -114,13 +116,29 @@ Windows 进程树工具以随机 ownership token 识别本次创建的父/子/�
 
 Git 观察器只接受服务端配置的绝对 Git 可执行文件，清理环境、禁用系统/全局配置、fsmonitor、untracked cache 和可选锁，只运行只读命令。它区分仓库根、分支、HEAD、base commit、tracked 修改、untracked 文件、截断和路径不可用；不修改仓库，也不把检查失败当作干净。
 
-### 9. 受信上下文不可被对象展开复制
+### 9. 受信上下文绑定模块私有对象身份
 
-Mission 与 Mission Run 的受信上下文使用不可枚举、不可写、不可配置的私有 Symbol。对象展开只复制普通字段而丢失私有标记，再改 `role` 也不能通过 `requireTrusted`。HTTP 身份仍只来自认证主体与项目成员关系，请求体中的 Actor、角色、generation、工作区根和验证结论全部拒绝。
+Mission 与 Mission Run 的受信上下文在构造时登记到各自模块私有的 `WeakSet`，不在对象上保留任何可读、可复制或沿原型链查找的授权标记。`requireTrusted` 在读取 `role`、`actions` 等字段前先用对象身份查询 `WeakSet`；普通展开、`Object.create`、属性描述符复制、修改字段和 Proxy 包装都不是原对象。工厂只用于服务端可信身份映射，不能由请求体提供角色或 grants。HTTP 身份仍只来自认证主体与项目成员关系，请求体中的 Actor、角色、generation、工作区根和验证结论全部拒绝。
 
 ### 10. 生产执行继续失败关闭
 
 生产 Adapter 注册表继续为空，生产独立 verifier 为 `null`，因此真实启动得到 `ADAPTER_UNAVAILABLE`，生产验证得到 `RUN_VERIFIER_UNAVAILABLE`。测试矩阵、本地 Node 进程 Adapter、确定性 verifier、fake Adapter 和临时 Git 仓库只在显式测试依赖中启用，不通过 HTTP、环境变量片段或默认值进入生产目录。
+
+### 11. 首次独立复验后的产物、超时与取消补强
+
+1. 受信上下文改用 `WeakSet` 后，代理、继承和描述符克隆均由对象身份直接拒绝。
+2. Artifact 授权统一消费 Workstream 收窄后的有效执行策略：必须在当前有效工具集合中拥有 `create_artifact`、不命中 deny、工作区非只读，且 `relative_path` 位于有效写范围；`opaque_ref` 不能替代无法证明的路径范围。Launcher/HTTP/MCP 先校验 Mission 根与当前 raw worktree 的真实包含，仓储事务内再次核对 Lease holder、generation、阶段、工具与规范路径。审计写入失败不改变拒绝结果。
+3. 独立验证按 canonical path 唯一解析要求，拒绝显示名冒充、重复候选和矛盾验收；证据绑定 Run、Attempt、generation、退出事件、Artifact 摘要、工作区和 verifier。
+4. API Adapter 把取消/超时首次原因锁定；AbortSignal、传输结束和是否存在可信结束状态分别进入结果/错误详情。等待窗口耗尽只说明没有停止证据，不推断远端停止；超时后迟到的普通成功不能形成正常退出，只有解码器显式给出 `timed_out`/失败终止状态才可按失败关闭并保留 `RUN_TIMEOUT`。
+5. Worker claimed 取消严格在截止前；无派发 pending 仅管理角色；旧低层 `cancelClaimedRun` 也复核 holder 与到期时间，不能作为绕过入口。
+
+### 12. Windows CLI 使用完整 Job Object 边界
+
+Windows `createCliAdapter` 不再通过 `taskkill /T` 或根进程 `exitCode` 推断整树停止。受信 helper 在目标恢复运行前调用 Win32 Job Object API，以 `CREATE_SUSPENDED` 创建目标、先 `AssignProcessToJobObject` 再 `ResumeThread`，并设置 `KILL_ON_JOB_CLOSE`、不授予 breakaway。所有后代自动属于同一 Job，包括 detached 孙进程。
+
+取消、超时和输出超限时，helper 调用 `TerminateJobObject` 并查询 `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses`；只有归零才写入 `stopped-confirmed`。目标自然退出时也确认 Job 为空并写入 `exited-confirmed`，从而区分自然退出与强制终止。helper 丢失或结果文件缺失时客户端返回 unknown，由 Launcher 进入 uncertain，而不是声称已停止；helper 退出时在 `finally` 关闭 Job 句柄仍由 OS 兜底，但不能替代确认证据。
+
+helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时目录，不使用 shell、外部依赖或用户配置。独立 `process-tree.js` ownership-token 工具保留为测试观察器；不以“扫描到空”替代 Job 边界确认。
 
 ## 被拒绝的方案
 
@@ -129,6 +147,9 @@ Mission 与 Mission Run 的受信上下文使用不可枚举、不可写、不�
 - **启动失败自动重试或自动释放 uncertain 名额**：丢失停止证据时旧进程可能仍在运行；拒绝。必须显式核实与退休。
 - **以零退出码或 Adapter 自报 `passed` 判定完成**：拒绝。必须是可信退出加独立验证。
 - **以 PID、进程名、根进程消失或 `taskkill` 返回码判断整树停止**：拒绝。必须核对实例身份并在停止后复测剩余集合。
+- **用 `opaque_ref`、显示名或受信对象副本替代路径/身份证明**：拒绝。路径必须绑定 `storageRef`，产物要求必须唯一，上下文必须通过 `WeakSet` 对象身份。
+- **超时后收到普通成功便转为待验收退出**：拒绝；等待窗口与迟到结果都不能证明远端停止。
+- **把根进程自然退出当成取消成功**：拒绝。Job 结果必须区分 `exited-confirmed` 与 `stopped-confirmed`。
 - **重启扫描发现 queued/claimed 就自动启动**：阶段 5 之前没有常驻调度与预算编排；拒绝。扫描只分类和建议。
 - **允许历史 v2.1 或夹具 `lifecycleManaged:false` 启动新 execution Run**：拒绝。历史保持可读，新授权必须来自当前 v2.2 事实。
 
@@ -140,6 +161,7 @@ Mission 与 Mission Run 的受信上下文使用不可枚举、不可写、不�
 - Schema 保持 v11；状态、租约、事件、回执和文件保留均可通过故障注入验证。
 - 未确认结果不会误报成功，不会自动重发许可，也不会自动删除 dirty 工作区。
 - HTTP、Launcher、仓储和旧 Task 之间的权限边界有一致的拒绝语义。
+- Windows 本地 CLI 的取消、超时和输出超限可以通过完整 Job 边界留下可验证停止证据，不再被 detached 后代欺骗。
 
 代价与未完成条件：
 
@@ -147,4 +169,5 @@ Mission 与 Mission Run 的受信上下文使用不可枚举、不可写、不�
 - 没有阶段 5 的常驻调度器、自动调度循环和全局预算编排，启动扫描不会执行任何 Run；
 - 没有阶段 4 的 Worktree Manager，Git 观察器只提供只读事实，不创建、切换、清理分支或 Worktree；
 - 多服务端实例共享一个 SQLite 仍不受支持；本阶段的并发证明是独立 SQLite 连接，不等于生产多实例部署；
-- 恢复中的“同会话重新附着”只有合同和精确候选分类，真实 Runtime 能力当前保持 `unknown`。
+- 恢复中的“同会话重新附着”只有合同和精确候选分类，真实 Runtime 能力当前保持 `unknown`；
+- Job Object 覆盖本地 Windows 受管进程；真实 Provider 的外部远端任务是否停止仍需 Runtime 适配器/阶段 8 的真实结束协议，不能由本地 Job 证明。

@@ -1,6 +1,6 @@
 # Minimap v0.3 阶段 3.4–3.5 Agent Run 生命周期与重启恢复报告
 
-**结论（开发自测，等待独立复验）：** 起点为 `e2bfca1f462fd6a6579da093842c63c9e6ef53a3`，本轮代码提交为 `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c`。完整实施清单 §4.4 的 L01～L12（12 项）和 §4.5 的 H01～H08（8 项）在本地工程范围均为“通过”；J01～J10（10 项）为 10/10 开发自测通过。`npm.cmd test` 实际注册并完成 31/31 套件（原 28 组 + 新增 3 组）。本结论不是首席架构师独立验收，也不表示真实模型、外部 MCP、生产 Adapter 或真实 Runtime Session 恢复已经验证。
+**当前结论（首次定向返修开发自测，等待独立复验）：** 首次开发起点为 `e2bfca1f462fd6a6579da093842c63c9e6ef53a3`，首次代码提交为 `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c`，首次文档提交为 `3a4f99de4c4d0c02b5b21283d187b51aadf3553a`。首席架构师首次独立复验在该 HEAD 上确认外部定向场景 5/17、12 项失败；本轮返修代码提交为 `4cae1b3b24cc5d6d0db823bd92a2d1d9172fe09c`，修后同一外部脚本 17/17、退出码 0，`npm.cmd test` 仍为 31/31。§4.4 L01～L12、§4.5 H01～H08 与 J01～J10 保持本地开发自测；A～E 的独立复验发现均已有仓内回归，但本结论不是架构师复验或产品验收，也不表示真实模型、外部 MCP、生产 Adapter、真实 Subagent 或远端 Runtime 停止已经验证。
 
 Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产独立 verifier 仍为 `null`，本轮真实模型、真实外部 MCP、原生 Subagent 和真实人工审批调用次数为 0。所有测试只使用临时数据库、临时工作区、回环 HTTP、可控 Node 子进程、测试矩阵或确定性替身。
 
@@ -10,7 +10,9 @@ Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产
 | --- | --- |
 | 工作目录 / 分支 | `D:/Minimap` / `main` |
 | 起点 | `e2bfca1f462fd6a6579da093842c63c9e6ef53a3` |
-| 本轮代码提交 | `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c` |
+| 首次开发代码提交 | `b6811ce9e8a60fd1a0062c8b72fb58c2988b0d0c` |
+| 首次文档提交 / 首次独立复验基线 | `3a4f99de4c4d0c02b5b21283d187b51aadf3553a` |
+| 本轮返修代码提交 | `4cae1b3b24cc5d6d0db823bd92a2d1d9172fe09c` |
 | 文档提交 | 本报告提交后的最终 HEAD；按约定不在仓库内自引用文档提交哈希 |
 | Schema | v11；原迁移未改写 |
 | 环境 | Windows / Node.js `v24.18.0` / npm `11.16.0` / Git `2.56.1.windows.1` |
@@ -25,6 +27,7 @@ Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产
 - [`server/mission-run-launcher.js`](../server/mission-run-launcher.js)：受控上下文、只读预检、唯一许可、受租约 Adapter 调用、输入投递和迟到身份。
 - [`server/mission-run-recovery.js`](../server/mission-run-recovery.js)：启动/运行期扫描、精确探测、候选分类、诊断和显式退休。
 - [`server/process-tree.js`](../server/process-tree.js)：Windows ownership token 进程树观察与停止。
+- [`server/windows-job-runner.js`](../server/windows-job-runner.js) 与 [`server/runtime-adapters.js`](../server/runtime-adapters.js)：Windows CLI Job Object 完整进程边界、API 超时/取消首因结算和 Adapter 结果契约。
 - [`server/git-workspace-observer.js`](../server/git-workspace-observer.js)：只读 Git/Worktree 状态观察。
 - [`server/index.js`](../server/index.js)：Mission Run 和恢复的最小 HTTP 接线；不安全/未授权路径失败关闭。
 
@@ -201,3 +204,102 @@ git diff --check e2bfca1..b6811ce
 ```
 
 关键复核点：`server/mission-run-lifecycle-service.js` 的任务/策略重验、`server/dispatch-repository.js` 的状态与事务、`mission-run-launcher.js` 的一次许可与事务外边界、`mission-run-recovery.js` 的候选/退休分类、`run-lifecycle-joint-test.mjs` 的同步屏障和故障注入。独立复核应优先尝试测试未覆盖的入口绕过、真实 Runtime 身份歧义和故障后的重复副作用，而不是只复查本轮自测通过数。
+
+## 十一、首次独立复验与 A～E 定向返修
+
+本节保留上一节的首次开发自测历史，并单独记录首席架构师首次独立复验发现与本轮返修自测；不能把两者合并为独立验收。
+
+### 11.1 基线与外部定向脚本
+
+- 独立复验区间：`e2bfca1..3a4f99d`，首次开发代码 `b6811ce`。
+- 返修起点：`3a4f99de4c4d0c02b5b21283d187b51aadf353a`。
+- 返修代码提交：`4cae1b3b24cc5d6d0db823bd92a2d1d9172fe09c`。
+- 外部脚本：`C:\Users\olive\.codex\visualizations\2026\12\27\01a2b56f-8980-78b3-9a45-bd29a931790e\R35-independent-v1.mjs`，SHA-256 `74E178E230F16151EAFEA10B9D21EE28AEC0ADB5BED219C9825060568B368FB5`，与指令一致；脚本在仓库外且未修改。
+- 修前：`node <audit>` 退出码 1，`{cases:17, failed:12}`。
+- 修后：同一命令退出码 0，`{cases:17, failed:0}`。
+
+### 11.2 A～E 结论
+
+| 分组 | 状态 | 根因修复 | 仓内证据 | 残余 |
+| --- | --- | --- | --- | --- |
+| A 受信上下文身份 | 通过（返修自测） | 两个上下文工厂改为模块私有 `WeakSet`；`requireTrusted` 在字段读取前验证精确对象身份 | `run-lifecycle-joint`: forged spread/inherited/descriptor/Proxy、wrong action、normal manager、HTTP 映射；`mission-governance-test` 同步覆盖 | 进程内对象契约，不声称 HTTP 能传对象原型 |
+| B 取消权限与截止 | 通过（返修自测） | pending Worker 拒绝、manager 允许；claimed Worker 必须 holder 且 `now < expiresAt`；旧 `cancelClaimedRun` 同 fence；HTTP 拒绝审计 | `run-lifecycle-joint`: pending HTTP writer/manager、before/equal/after、wrong holder、reclaim generation、scan/cancel race、manager expired、replay；`run-lifecycle-test`: 重复取消 | 管理角色保留其既有取消流程；恢复仍以持久租约与决定为准 |
+| C 产物登记与验证 | 通过（返修自测） | Adapter/HTTP/MCP 使用 Workstream 有效策略；`create_artifact` + 写范围 + Mission root 真实包含 + `relative_path`；仓储事务二次核对；路径型产物只按规范 `storageRef` 唯一匹配；验收唯一、无矛盾 | `run-lifecycle-joint`: V01～V06、display alias、outside、no tool、no write、opaque ref、workspace Junction replacement、logical compatibility、case/slash、两个候选、改名/重复/相反 failureReason、修复后同键重试、审计失败不放行；HTTP narrowed policy；`runtime-security-test` MCP | OS “检查后替换”仍非 OS 沙箱；Stage 4 Worktree Manager 后补物理隔离 |
+| D API 超时/取消 | 通过（返修自测） | 首次 timeout/cancel 原因锁定；通知窗口只判 unknown，不推断远端停止；迟到普通成功/拒绝不改变结算；显式 trusted terminal decoder 才能 failed 收口 | `runtime-adapter-test`: 忽略信号、迟到成功、迟到拒绝、迟到 cancelled 洗白、cancel/timeout 两顺序、可信截断失败、及时成功、onStarted 间隙、重启查询 | 真实 Provider 的远端停止/取消协议尚未接线 |
+| E Windows 实际停止 | 通过（返修自测） | `createCliAdapter` 用 suspended→Job Object→resume 建立完整边界；`TerminateJobObject` 后查询 ActiveProcesses=0；区分 `stopped-confirmed`/`exited-confirmed`；helper 丢失无证据走 unknown | `run-recovery-test`: 真实 Launcher→CLI→三层 Node→SQLite 取消、已确认超时、启动确认失败、Job helper 句柄丢失、自然退出、无关进程存活、心跳停止、重启；`runtime-adapter-test`: 输出超限 | 真实 Provider 外部进程/子 Agent 级联仍需真实 Adapter 行为实验；Job Object 的 OS 兜底不等同停止证据 |
+
+### 11.3 V01～V17 修前 / 修后逐项结果
+
+| 编号 | `3a4f99d` 修前 | `4cae1b3` 修后 | 入口与仓内回归 | 数据库 / 外部副作用与残余 |
+| --- | --- | --- | --- | --- |
+| V01 | 通过：completed，Artifact 1 | 通过：completed，Artifact 1 | `createWorkerArtifact` 有效策略 + `recordRunVerification` 规范路径；`artifactAuthorizationAndVerificationCase` | Run 1、Artifact 1、verified 事件 1；正常正例保留 |
+| V02 | 通过：篡改后 failed | 通过：篡改后 failed | `deterministicVerifier` 实际摘要 + 仓储 Evidence 绑定 | 无 run.verified；无成功回执 |
+| V03 | 失败：实际 `src/a/other.txt`、显示名冒充 `src/a/output.txt` 仍 completed，Artifact 1 | 通过：failed，Artifact 1 仍指向真实 other path，不满足 path requirement | `resolveRequiredArtifact` 路径型只读 `storageRef`；`artifactAuthorizationAndVerificationCase` alias 场景 | 0 成功事件；显示名不再替代路径 |
+| V04 | 失败：范围外路径 Artifact 1 且 completed | 通过：`PERMISSION_DENIED`，Artifact 0、Run failed | Launcher/HTTP/MCP 以收窄 write scope；仓储事务复核；C junction 反例 | 0 artifact.created、1 独立拒绝审计、0 物理外部调用 |
+| V05 | 失败：同测试同时 passed/failed 仍 completed | 通过：`RUN_ACCEPTANCE_EVIDENCE_CONFLICT`，Run blocked、Artifact 1 | `acceptanceEvidenceProblem` 在归一化与仓储双检；duplicate/renamed/contradiction 用例 | 0 run.verified、0 success verify receipt、0 部分 Artifact verified |
+| V06 | 失败：workstream 无 `create_artifact` 仍登记 Artifact 1/completed | 通过：`PERMISSION_DENIED`，Artifact 0、Run failed | 有效策略 tools 交集；launcher context 与 `workerWrite` 双检；C noTool 用例 | 0 artifact.created、1 拒绝审计、0 Adapter `createArtifact` 写入 |
+| V07 | 通过：manager 取消 pending | 通过：cancelled/closed | `cancelRunLifecycle` manager 分支；HTTP pending manager 正例 | 1 cancel event、1 receipt；Run 1 |
+| V08 | 失败：worker 取消 pending 成功 | 通过：`PERMISSION_DENIED`，Run 仍 pending，0 Dispatch/Receipt/信号 | pendingManagerOnly + HTTP writer 拒绝；B 仓内用例 | 状态/版本/Dispatch/事件/回执均不变；只有独立审计 |
+| V09 | 通过：普通展开被拒，0 Run | 通过：`PERMISSION_DENIED`，0 Run | WeakSet；`forged-context` spread | 0 Run、0 receipt、0 Adapter |
+| V10 | 失败：原型继承/覆盖字段创建 1 Run | 通过：`PERMISSION_DENIED`，0 Run | WeakSet；`forged-context` `Object.create` | 0 Run、0 receipt、0 Adapter |
+| V11 | 失败：Properties/descriptor 复制创建 1 Run | 通过：`PERMISSION_DENIED`，0 Run | WeakSet；属性描述符克隆 | 0 Run、0 receipt、0 Adapter |
+| V12 | 失败：1s 到点即 failed/closed，传输未结束 | 通过：blocked/uncertain，`RUN_TIMEOUT`，名额保留，recovery Decision 1 | `createApiAdapter` 原因锁定 + Launcher uncertain；API 忽略/晚结果用例 | 外部调用 1，ExecutionCommand launch 1，Run 1；迟到结果不改状态 |
+| V13 | 失败：超时 25ms 后普通成功被当 blocked/exited | 通过：blocked/uncertain、`RUN_TIMEOUT`，非正常待验收 | 同 V12；输入结果明确不可信为停止证据 | 无 executor.exited，无成功回执；Decision 1 |
+| V14 | 通过：15ms 正常返回 blocked/exited | 通过：同上 | API timely success 仓内回归 | 外部调用 1；不误判 timeout |
+| V15 | 失败：claimed 在 `now == expiresAt` 被取消 | 通过：`RUN_LEASE_NOT_HELD`，仍 dispatching/claimed，不释放名额 | 取消 Worker strict `now <`；`run-lifecycle-test`、joint 三时点/旧低层 fence | Run/Dispatch/版本/事件/回执/信号均不变 |
+| V16 | 失败：cancel 返回 cancelled/closed，confirmed true，根退出后孙进程仍写心跳 | 通过：cancel 请求后 Job 终止全部三层，cancelled/closed、confirmed true、心跳停止、无关进程存活 | `createCliAdapter` Job Object + `run-recovery-test` 真实 Launcher→CLI→Node 树 | 外部调用 1；心跳长度前后稳定；工作区保留；`stopped-confirmed` |
+| V17 | 失败：timeout 后 failed/closed，但孙进程继续心跳 | 通过：Job 边界确认整树停止后 failed/closed、`RUN_TIMEOUT`、confirmed=false（无取消确认），心跳停止 | 同上 + 重启数据库查询 | timeout 只产生 1 failure-policy clarification；0 run_recovery，0 重复 launch |
+
+### 11.4 返修命令记录
+
+| 运行记录 ID | 实际命令 | 代码 / 环境 | 退出码与真实输出摘要 |
+| --- | --- | --- | --- |
+| `R35-R1-AUDIT-BEFORE` | `node R35-independent-v1.mjs` | `3a4f99d` / Windows / Node 24.18.0 | `1`；外部脚本 `cases:17, failed:12` |
+| `R35-R1-AUDIT-AFTER` | 同一外部脚本（未修改） | `4cae1b3` / Windows | `0`；`cases:17, failed:0` |
+| `R35-R1-LIFE` | `npm.cmd run run:lifecycle:test` | `4cae1b3` | `0`；8 行 `ok` |
+| `R35-R1-ADAPTER` | `npm.cmd run runtime:adapter:test` | `4cae1b3` | `0`；5 行 `ok`（CLI Job Object、API timeout/cancel/late、失败关闭） |
+| `R35-R1-REC` | `npm.cmd run run:recovery:test` | `4cae1b3` / Windows | `0`；7 行 `ok`（H07 独立 token 树 + Launcher→CLI Job 端到端） |
+| `R35-R1-JOINT` | `npm.cmd run run:joint:test` | `4cae1b3` | `0`；14 行 `ok`（V07-V11/V15、V01-V06、HTTP narrowed policy、额外交叉反例） |
+| `R35-R1-SEC` | `npm.cmd run runtime:security:test` | `4cae1b3` | `0`；6 行 `ok` + 宿主文件 symlink 限制声明；Junction 已覆盖 |
+| `R35-R1-GOV` | `npm.cmd run mission:governance:test` | `4cae1b3` | `0`；22 行 `ok` |
+| `R35-R1-TEST` | `npm.cmd test` | `4cae1b3` / 代码冻结后 | `0`；31/31 注册套件实际完成 |
+| `R35-R1-PERSIST` | `npm.cmd run verify:persistence` | `4cae1b3` | `0`；v11→v11，20 表摘要一致，`integrity=ok`，外键违规 0，`digests_match=true` |
+| `R35-R1-MATRIX` | `npm.cmd run runtime:matrix -- --json` | `4cae1b3` | `0`；3×16；两个 Codex 版本均只有 `mcp_config=supported` |
+| `R35-R1-CAPS` | `node tools/runtime-capabilities-test.mjs` | `4cae1b3` | `0`；5 行 `ok` |
+| `R35-R1-GIT-CODE` | `git diff --check 3a4f99d..4cae1b3` | 返修代码区间 | `0`；16 文件，`2793 insertions, 213 deletions` |
+
+### 11.5 返修仓内回归与额外反例
+
+新增或扩展的仓内用例：
+
+- `tools/run-lifecycle-joint-test.mjs`：V09～V11 的身份副本/Proxy、pending manager-only/claimed 严格截止/重入代际/扫描竞态、V01～V06 产物路径与策略、opaque_ref、workspace Junction replacement、display-name 与规范路径、两个候选、验收重排/改名/重复/相反理由、修复后同键重试、审计记录失败仍拒绝、HTTP 读到的有效策略与拒绝审计。
+- `tools/runtime-adapter-test.mjs`：API 忽略中断、超时后成功、超时后拒绝、超时后自称 cancelled、取消/超时先后两顺序、确认失败与普通成功、`onStarted` 间隙 abort、超时未知后重启查询、CLI 输出超限。
+- `tools/run-recovery-test.mjs`：真实 `Launcher → createCliAdapter → Windows Job Object → 三层 Node → SQLite` 取消/超时/启动确认失败/helper 丢句柄/自然退出/无关进程/重启。
+- `tools/run-lifecycle-test.mjs`：等待输入期间产物写入拒绝和现有状态转换回归。
+
+额外跨模块反例（不在指令逐字列举）：
+
+1. **审计写入失败不能变成放行：** 在 `security.permission_denied` 插入处注入失败，越权产物仍返回 `PERMISSION_DENIED`、Artifact=0、无 `artifact.created`，拒绝不被审计失败吞掉。
+2. **角色降级后的旧取消键不能复用：** manager 成功取消 pending 后，同 actor 降为 worker 用同 key 重放得到 `IDEMPOTENCY_KEY_CONFLICT`，事件/回执/状态不增。
+3. **超时后的传输自称 cancelled：** API timeout 先发生，迟到 decode 返回 `processStatus=cancelled` 仍保留 `RUN_TIMEOUT` + uncertain，`cancellation.confirmed=false`，不能洗成用户取消。
+4. **等待中的产物写入：** `waiting_input` 期间 Adapter 先写真实文件再登记 Artifact 被 `PERMISSION_DENIED`，不产生 Artifact；恢复后普通产物登记仍需有效租约。
+5. **workspace root 被 Junction 替换：** 产物真实路径在 Mission 根之外时，即使相对路径在 Workstream 写范围内，也返回 `PATH_OUTSIDE_WORKSPACE` 且 Artifact=0。
+
+### 11.6 返修自审问题与修复
+
+| 严重度 | 发现 | 修复 / 证据 |
+| --- | --- | --- |
+| P0 | 初版 WeakSet 改动不完整时，Symbol 虽不可枚举仍可沿原型链/描述符复制；Proxy 可伪装受信对象 | 两个上下文工厂统一为私有 `WeakSet`，所有字段读取前精确身份检查；联合测试覆盖 spread/inherited/descriptors/Proxy |
+| P1 | 取消等待前的 pending Worker 可越权；claimed 在精确到期仍可被 Worker 取消 | manager-only pending 与租约 holder/截止双条件；HTTP 与旧低层 fence 同步；拒绝路径无状态/事件/回执变化 |
+| P1 | 产物只检查代码路径存在，未复用最终有效策略；显示 `name` 能冒充路径；同一验收重复结果可被 `.some()` 放过；`opaque_ref` 可绕过路径范围 | 有效策略 + 工具/写范围/真实根包含 + 仓储二次检查；路径型必需产物按规范 `storageRef` 唯一匹配；验收唯一性/相反 `failureReason` 双检；契约拒绝 opaque_ref |
+| P1 | API timeout 后晚到成功被当正常退出，超时未知却落 failed；取消与超时无唯一首因 | 首因锁定；未确认结果 unknown/uncertain；显式 terminal decoder 才 failed；取消/超时两顺序与迟到结果回归 |
+| P1 | Windows `taskkill /T` 让脱离父链的孙进程逃逸，根退出被误报整树停止 | 在目标运行前建立非 breakaway Job Object；Job 活跃数归零才确认；丢 helper/结果缺失保持 unknown；自然退出区分 `exited-confirmed` |
+| P2 | 审计失败路径可能抛异常覆盖原拒绝；Job helper 输出/临时目录清理不足 | 拒绝优先保留原错误、审计异常吞掉且不放行；helper stdout/stderr 结果文件限界、临时编译目录清理；测试覆盖 |
+
+### 11.7 返修后未解决条件
+
+- 外部脚本 17/17 只证明已知反例回归，不等于 Runtime 真实行为验证；
+- 生产 Adapter 仍为空、生产独立 verifier 仍为 `null`；
+- 真实 Windows provider 进程树、真实 Session 重连、真实外部 MCP、真实原生 Subagent 均未在本轮调用；
+- 普通文件 symlink 因宿主策略不可创建，安全套件以 Junction 覆盖；两者验收边界继续分开；
+- 阶段 4 Worktree Manager、阶段 5 Scheduler/Run Supervisor、阶段 8 真实 Worker/Provider 接线仍从本报告之后开始。

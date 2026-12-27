@@ -10,9 +10,14 @@ All notable changes to Minimap are documented here.
 - Mission Run completion requests and executor exit code 0 now remain `blocked/exited` until a trusted verifier proves current-Attempt artifacts, workspace, exit and acceptance; production verifier wiring remains unavailable and fail-closed.
 - Explicit Retry now creates a new Run ID and incremented Attempt only from `failed/closed`, revalidating current Plan/Profile/Policy, side effects, budget, backoff and Mission concurrency.
 - Cancellation now records request, signal delivery and confirmed stop separately; `starting` cannot be written directly to `closed`, Worker cancellation is lease-owner scoped, and unconfirmed stop retains an uncertain slot.
+- Pending Runs now require manager/admin cancellation; Worker cancellation of a claimed Run requires the current holder and `now < expiresAt`, while exact-expiry/late Worker cancellation is rejected for recovery. Legacy `cancelClaimedRun` applies the same owner/expiry fence.
 - Startup and explicit recovery scans classify pending/unmanaged, queued, claimed, starting, running, waiting input, uncertain, awaiting verification and closed Runs without spawning; exact same-session identity is candidate-only.
-- Windows process-tree tests use a random ownership token and PID/CreationDate/command-line revalidation; read-only Git observation preserves dirty/untracked files and distinguishes branch, HEAD and base-commit drift.
-- Mission and Mission Run trusted contexts now use non-enumerable private markers, so object-spread copies cannot retain authority while changing role/actor fields.
+- Artifact registration now consumes the Workstream-narrowed execution policy, requires `create_artifact` plus a contained `relative_path`, rejects `opaque_ref` bypasses, rechecks ownership in the repository transaction and emits an independent denial audit whose failure cannot turn denial into allow.
+- Independent verification now binds required path artifacts to canonical `storageRef`/storage kind rather than display name, rejects ambiguous candidates, and requires unique consistent acceptance evidence with no contradictory failure reason.
+- API Adapter cancellation/timeout locks the first cause; ignored/late transport completion without trusted stop evidence enters `blocked/uncertain` with `RUN_TIMEOUT`/`CANCEL_NOT_CONFIRMED`, while explicit terminal transport evidence can still close as failed.
+- Windows CLI Adapter runs targets inside a non-breakaway Job Object, terminates the whole job and checks active-process count before confirming stop; root exit alone, process names, `taskkill` results and unbounded enumeration are not stop evidence.
+- Windows process-tree tests keep random ownership-token/PID/CreationDate/command-line checks and add real Launcher→CLI→Job Object→SQLite coverage; read-only Git observation preserves dirty/untracked files and distinguishes branch, HEAD and base-commit drift.
+- Mission and Mission Run trusted contexts now use module-private `WeakSet` object identity, so spreads, inherited copies, descriptor clones and Proxies cannot retain authority while changing role/action fields.
 - Runtime error taxonomy now classifies lifecycle, input, retry, verification, recovery and persistence codes with stable categories, retryability, redaction and HTTP status.
 - Added server-authoritative Mission commands and strict transition table over the existing Schema v11; no timestamp-based version lock or new migration is used.
 - Mission planning, Plan validation and Plan Approval now use project-scoped `mission-v1-` idempotency receipts in `idempotency_keys`, with replay authorization and same-key/different-body conflict handling.
@@ -67,6 +72,7 @@ All notable changes to Minimap are documented here.
 
 ### Added
 
+- `server/windows-job-runner.js` compiled Windows Job Object helper and in-repository review regressions for trusted-context forgery, cancellation fences, artifact policy/verification, API timeout races, Job Object stop evidence, lost handles and startup-confirmation failures. The external directed audit moved from 5/17 at `3a4f99d` to 17/17 at remediation self-test.
 - `server/run-lifecycle-policy.js`, `mission-run-lifecycle-service.js`, `mission-run-recovery.js`, `git-workspace-observer.js` and the ownership-token Windows process-tree utility.
 - Mission Run HTTP create/command/status/recovery routes with role checks, allowlisted commands, idempotent receipts and no arbitrary PID/state/verification input.
 - `run:lifecycle:test`, `run:recovery:test` and `run:joint:test`; local fault injection covers enqueue, state/event/artifact/Decision/receipt/COMMIT rollback, independent-connection races, real local Node process restart, HTTP/legacy isolation and dirty Git retention. `npm test` now registers 31 suites.
