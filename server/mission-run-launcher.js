@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import {
-  canonicalJson, normalizeStrictPermissionScope, PROFILE_CONFIG_VERSION,
+  canonicalJson, isJsonObject, normalizeStrictPermissionScope, PROFILE_CONFIG_VERSION,
   validateRuntimePolicy, validateStrictBudget
 } from './mission-domain.js';
 import {
@@ -23,6 +23,9 @@ const TRUSTED_CONTEXT = Symbol('minimap.trusted-mission-run-context');
 const trustedRoles = new Set(['worker', 'manager', 'admin']);
 const requestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
 const cancelRequestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
+const inputDeliveryFields = [
+  'runId','expectedGeneration','idempotencyKey','requestId','decisionId','deliveryId'
+];
 
 export function createTrustedMissionRunContext({ actor, projectId, missionId, role = 'worker',
   grants = [], actions = ['launch', 'cancel', 'status'] }) {
@@ -34,15 +37,21 @@ export function createTrustedMissionRunContext({ actor, projectId, missionId, ro
   if (!Array.isArray(grants) || !Array.isArray(actions)) {
     throw createRuntimeError('INVALID_ADAPTER_REQUEST', '受信授权上下文无效');
   }
-  return Object.freeze({
-    [TRUSTED_CONTEXT]: true,
+  const context = {
     actor,
     projectId,
     missionId,
     role,
     grants: Object.freeze([...grants]),
     actions: Object.freeze([...actions])
+  };
+  Object.defineProperty(context,TRUSTED_CONTEXT,{
+    value:true,
+    enumerable:false,
+    writable:false,
+    configurable:false
   });
+  return Object.freeze(context);
 }
 
 function requireTrusted(trusted, action) {
@@ -53,6 +62,15 @@ function requireTrusted(trusted, action) {
     throw createRuntimeError('PERMISSION_DENIED', '当前受信上下文未授权该入口');
   }
   return trusted;
+}
+
+export function requireTrustedMissionRunContext(trusted, action, allowedRoles = null) {
+  const context = requireTrusted(trusted, action);
+  if (allowedRoles && !allowedRoles.includes(context.role)) {
+    throw createRuntimeError('PERMISSION_DENIED',
+      `角色 ${context.role} 不允许执行 Mission Run 动作 ${action}`);
+  }
+  return context;
 }
 
 function requireRequest(input, allowed) {
@@ -174,6 +192,9 @@ export function createMissionRunLauncher({
         throw createRuntimeError('PERMISSION_DENIED', '服务端授权拒绝本次 Mission Run 启动');
       }
     }
+    // Read-only fast check before credentials and Adapter hooks. The same
+    // mutable facts are checked again under the write lock in beginRunLaunch.
+    repository.validateRunDispatchEligibility({ ...ids, runId:run.id });
 
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
@@ -192,11 +213,30 @@ export function createMissionRunLauncher({
     }
     let permissionScope;
     let budget;
+    let boundPolicy = null;
     try {
-      permissionScope = normalizeStrictPermissionScope(snapshot.permission_scope);
-      validateStrictBudget(snapshot.budget);
-      budget = structuredClone(snapshot.budget);
+      if (run.runType === 'execution') {
+        boundPolicy = repository.getRunExecutionPolicy({
+          ...ids, runId: run.id
+        });
+        if (!boundPolicy?.policy) {
+          throw createRuntimeError('RUN_EXECUTION_POLICY_MISSING',
+            'execution Run 缺少服务端有效执行策略绑定');
+        }
+        permissionScope = normalizeStrictPermissionScope(
+          boundPolicy.policy.permissionScope
+        );
+        validateStrictBudget(boundPolicy.policy.budget);
+        budget = structuredClone(boundPolicy.policy.budget);
+      } else {
+        permissionScope = normalizeStrictPermissionScope(snapshot.permission_scope);
+        validateStrictBudget(snapshot.budget);
+        budget = structuredClone(snapshot.budget);
+      }
     } catch (error) {
+      if (['RUN_EXECUTION_POLICY_MISSING','RUN_EXECUTION_POLICY_INVALID'].includes(error?.code)) {
+        throw error;
+      }
       throw createRuntimeError('PROFILE_CONFIG_REQUIRED', error.message || 'Profile 权限或预算无效');
     }
     if (run.agentProfileId !== snapshot.profile_id
@@ -329,8 +369,16 @@ export function createMissionRunLauncher({
       }
     }
 
+    const effectiveCapabilities = {
+      ...snapshot.capabilities,
+      subagent_policy: boundPolicy?.policy?.subagentPolicy
+        ?? snapshot.capabilities.subagent_policy,
+      execution_policy: boundPolicy?.policy?.executionPolicy
+        ?? snapshot.capabilities.execution_policy
+    };
+    const effectiveSnapshot = { ...snapshot, capabilities: effectiveCapabilities };
     const subagents = evaluateSubagentPolicy({
-      snapshot,
+      snapshot: effectiveSnapshot,
       matrix: runtimeMatrix,
       adapterEnforcement: adapter.enforcement,
       parentBudget: budget,
@@ -387,7 +435,8 @@ export function createMissionRunLauncher({
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
-      workspacePath, credentialBinding, credentialRef, policy: snapshot.capabilities
+      workspacePath, credentialBinding, credentialRef, policy: effectiveCapabilities,
+      boundPolicy
     };
   }
 
@@ -499,7 +548,9 @@ export function createMissionRunLauncher({
       plan,
       started: false,
       processId: null,
-      sessionId: null
+      sessionId: null,
+      waiters: new Map(),
+      closed: false
     };
     active.set(activeKey, activeEntry);
     const secrets = [];
@@ -629,6 +680,85 @@ export function createMissionRunLauncher({
         },
         async emitEvent(event) {
           await emitEvents([event]);
+        },
+        async requestInput(rawInput) {
+          if (!isJsonObject(rawInput)) {
+            throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'requestInput 必须是对象');
+          }
+          const allowed = ['requestKey','reason','title','question','options','expiresAt'];
+          if (Object.keys(rawInput).some(key => !allowed.includes(key))
+              || typeof rawInput.requestKey !== 'string' || !rawInput.requestKey.trim()
+              || typeof rawInput.reason !== 'string' || !rawInput.reason.trim()
+              || typeof rawInput.title !== 'string' || !rawInput.title.trim()
+              || typeof rawInput.question !== 'string' || !rawInput.question.trim()
+              || !Array.isArray(rawInput.options)) {
+            throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'requestInput 参数无效');
+          }
+          const result = repository.beginRunInputWait({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey(
+              'input-wait-' + rawInput.requestKey,
+              plan.run.id,
+              request.expectedGeneration
+            ),
+            requestKey: rawInput.requestKey,
+            reason: rawInput.reason,
+            title: rawInput.title,
+            question: rawInput.question,
+            options: rawInput.options,
+            expiresAt: rawInput.expiresAt ?? null,
+            ...(request.requestId ? { requestId: request.requestId } : {})
+          });
+          if (activeEntry.waiters.has(result.decisionId)) {
+            throw createRuntimeError('RUN_INPUT_WAIT_EXISTS',
+              '当前 Attempt 已在等待同一个输入 Decision');
+          }
+          if (result.replayed === true) {
+            throw createRuntimeError('RUN_INPUT_REQUEST_REPLAYED',
+              '该输入请求已经结束，Adapter 不能沿用旧 requestKey 重新等待');
+          }
+          return await new Promise((resolve, reject) => {
+            activeEntry.waiters.set(result.decisionId, {
+              resolve,
+              reject,
+              requestKey: rawInput.requestKey,
+              delivery: null
+            });
+          });
+        },
+        async acknowledgeInput({ decisionId, deliveryId } = {}) {
+          if (typeof decisionId !== 'string' || !decisionId
+              || typeof deliveryId !== 'string' || !deliveryId) {
+            throw createRuntimeError('INVALID_ADAPTER_REQUEST',
+              'acknowledgeInput 需要 decisionId 与 deliveryId');
+          }
+          const requestResult = repository.confirmRunInputDelivery({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey(
+              `input-delivered-${deliveryId}`,
+              plan.run.id,
+              request.expectedGeneration
+            ),
+            decisionId,
+            deliveryId
+          });
+          activeEntry.waiters.delete(decisionId);
+          return requestResult;
+        },
+        async createArtifact(artifact) {
+          return repository.createWorkerArtifact({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            artifact
+          });
         }
       });
 
@@ -697,6 +827,40 @@ export function createMissionRunLauncher({
       }
       activeEntry.sessionId = result.runtimeSessionId ?? activeEntry.sessionId;
       activeEntry.processId = result.processId ?? activeEntry.processId;
+
+      if (result.runtimeSessionId !== null || result.processId !== null) {
+        try {
+          repository.bindRunRuntimeIdentity({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey('late-identity', plan.run.id, request.expectedGeneration),
+            executorSessionId: result.runtimeSessionId,
+            processId: result.processId
+          });
+        } catch (error) {
+          return await markUncertain({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration
+          }, plan, error);
+        }
+      }
+      if (result.logRef) {
+        try {
+          repository.bindRunLogReference({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration,
+            idempotencyKey: commandKey('log-ref', plan.run.id, request.expectedGeneration),
+            logRef: result.logRef
+          });
+        } catch (error) {
+          return await markUncertain({
+            ...ids, actor: trusted.actor, generation: request.expectedGeneration
+          }, plan, error);
+        }
+      }
 
       try {
         await emitEvents(result.events, true);
@@ -819,6 +983,12 @@ export function createMissionRunLauncher({
     } finally {
       credential = null;
       secrets.length = 0;
+      activeEntry.closed = true;
+      for (const waiter of activeEntry.waiters.values()) {
+        waiter.reject(createRuntimeError('RUN_INPUT_WAIT_CLOSED',
+          '执行 Attempt 已结束，等待输入会话不再可用'));
+      }
+      activeEntry.waiters.clear();
       active.delete(activeKey);
     }
   }
@@ -870,17 +1040,19 @@ export function createMissionRunLauncher({
     const trusted = requireTrusted(trustedInput, 'cancel');
     const request = requireRequest(rawRequest, cancelRequestFields);
     const ids = { projectId: trusted.projectId, missionId: trusted.missionId };
-    const receipt = repository.requestRunCancellation({
+    const receipt = repository.cancelRunLifecycle({
       ...ids,
       runId: request.runId,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration,
+      expectedVersion: null,
       idempotencyKey: request.idempotencyKey,
+      leaseOwnerOnly: trusted.role === 'worker',
       ...(request.requestId ? { requestId: request.requestId } : {})
     });
     const activeKey = `${request.runId}\0${request.expectedGeneration}`;
     const activeEntry = active.get(activeKey);
-    if (activeEntry) {
+    if (activeEntry && receipt.replayed !== true && receipt.reused !== true) {
       activeEntry.cancelRequested = true;
       activeEntry.controller.abort('cancel_requested');
     }
@@ -891,6 +1063,97 @@ export function createMissionRunLauncher({
       activeInvocation: Boolean(activeEntry),
       requestVersion: receipt.version,
       generation: receipt.generation
+    };
+  }
+
+  function signalCancellation(trustedInput, { runId, expectedGeneration }) {
+    const trusted = requireTrusted(trustedInput, 'cancel');
+    if (typeof runId !== 'string' || !runId
+        || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) {
+      throw createRuntimeError('INVALID_ADAPTER_REQUEST', '取消信号参数无效');
+    }
+    if (trusted.role === 'worker') {
+      const run = repository.getAgentRun({
+        projectId:trusted.projectId, missionId:trusted.missionId, id:runId
+      });
+      if (!run || run.leaseOwner !== trusted.actor) {
+        throw createRuntimeError('PERMISSION_DENIED',
+          '只有当前 Run 租约持有人可以发送取消信号');
+      }
+    }
+    const activeKey = `${runId}\0${expectedGeneration}`;
+    const activeEntry = active.get(activeKey);
+    let signalSent = false;
+    if (activeEntry && !activeEntry.cancelRequested) {
+      activeEntry.cancelRequested = true;
+      activeEntry.controller.abort('cancel_requested');
+      signalSent = true;
+    }
+    return {
+      runId,
+      generation: expectedGeneration,
+      activeInvocation: Boolean(activeEntry),
+      signalSent,
+      confirmed: false,
+      trustedActor: trusted.actor
+    };
+  }
+
+  async function deliverInput(trustedInput, rawRequest) {
+    const trusted = requireTrusted(trustedInput, 'input');
+    const request = requireRequest(rawRequest, inputDeliveryFields);
+    if (typeof request.decisionId !== 'string' || !request.decisionId
+        || typeof request.deliveryId !== 'string' || !request.deliveryId) {
+      throw createRuntimeError('INVALID_ADAPTER_REQUEST',
+        '输入投递需要 decisionId 与 deliveryId');
+    }
+    const ids = { projectId: trusted.projectId, missionId: trusted.missionId };
+    const activeKey = `${request.runId}\0${request.expectedGeneration}`;
+    const activeEntry = active.get(activeKey);
+    const waiter = activeEntry?.waiters.get(request.decisionId) || null;
+    if (!activeEntry || activeEntry.closed || !waiter) {
+      throw createRuntimeError('RUN_INPUT_SESSION_UNAVAILABLE',
+        '当前没有可安全投递的同会话等待实例');
+    }
+    const receipt = repository.beginRunInputDelivery({
+      ...ids,
+      runId: request.runId,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration,
+      idempotencyKey: request.idempotencyKey,
+      decisionId: request.decisionId,
+      deliveryId: request.deliveryId,
+      ...(request.requestId ? { requestId: request.requestId } : {})
+    });
+    const decision = repository.getHumanDecision({
+      ...ids, id: request.decisionId
+    });
+    if (!decision || decision.status !== 'approved'
+        || !Object.hasOwn(decision.resolution ?? {}, 'answer')) {
+      throw createRuntimeError('RUN_INPUT_NOT_APPROVED',
+        '绑定的人工输入已失效');
+    }
+    if (waiter.delivery && waiter.delivery !== request.deliveryId) {
+      throw createRuntimeError('RUN_INPUT_DELIVERY_PENDING',
+        '同一等待输入已使用其他投递标识');
+    }
+    waiter.delivery = request.deliveryId;
+    waiter.resolve({
+      decisionId: request.decisionId,
+      deliveryId: request.deliveryId,
+      requestKey: waiter.requestKey,
+      answer: structuredClone(decision.resolution.answer)
+    });
+    return {
+      runId: request.runId,
+      decisionId: request.decisionId,
+      deliveryId: request.deliveryId,
+      status: 'delivery_requested',
+      generation: receipt.generation,
+      answerDigest: receipt.answerDigest,
+      confirmed: false,
+      activeInvocation: true,
+      replayed: receipt.replayed === true
     };
   }
 
@@ -912,6 +1175,46 @@ export function createMissionRunLauncher({
       const latest = exitEvents.at(-1);
       if (Number.isSafeInteger(latest?.payload?.exitCode)) exitCode = latest.payload.exitCode;
     }
+    const verificationEvents = [
+      ...repository.listRunEventsAfterCursor({
+        ...ids, runId, type: 'run.verified', limit: 200
+      }),
+      ...repository.listRunEventsAfterCursor({
+        ...ids, runId, type: 'run.verification_failed', limit: 200
+      })
+    ].filter(event => event.payload?.attempt === run.attempt
+      && event.payload?.generation === run.leaseGeneration)
+      .sort((left,right) => right.sequence - left.sequence);
+    const verified = verificationEvents[0] || null;
+    const verification = verified
+      ? {
+        status: verified.type === 'run.verified' ? 'passed' : 'failed',
+        passed: verified.type === 'run.verified',
+        independent: true,
+        verificationId: verified.payload.verificationId ?? null,
+        verifierId: verified.payload.verifierId ?? null,
+        evidenceDigest: verified.payload.evidenceDigest ?? null,
+        verifiedAt: verified.createdAt ?? null
+      }
+      : {
+        status: run.state === 'completed' ? 'integrity_error'
+          : ['failed','cancelled'].includes(run.state) ? 'not_applicable' : 'pending',
+        passed: false,
+        independent: false
+      };
+    const cancellationEvents = [
+      ...repository.listRunEventsAfterCursor({
+        ...ids, runId, type: 'run.cancel.requested', limit: 200
+      }),
+      ...repository.listRunEventsAfterCursor({
+        ...ids, runId, type: 'run.cancel.confirmed', limit: 200
+      })
+    ].filter(event => (event.payload?.generation ?? null) === run.leaseGeneration);
+    const cancelRequested = cancellationEvents.some(event =>
+      event.type === 'run.cancel.requested');
+    const cancelConfirmed = cancellationEvents.some(event =>
+      event.type === 'run.cancel.confirmed')
+      || run.state === 'cancelled';
     return {
       runId,
       runtimeSessionId: run.executorSessionId ?? null,
@@ -923,10 +1226,19 @@ export function createMissionRunLauncher({
       leaseExpiresAt: run.leaseExpiresAt ?? null,
       activeInvocation: Boolean(activeEntry),
       recoveryRequired: dispatch?.status === 'uncertain',
+      awaitingInput: run.state === 'waiting_input',
+      pendingInputDecisionIds: repository.listHumanDecisions({
+        ...ids, runId, status: 'pending'
+      }).map(decision => decision.id),
+      cancellation: {
+        requested: cancelRequested,
+        confirmed: cancelConfirmed,
+        status: cancelConfirmed ? 'confirmed' : cancelRequested ? 'requested' : 'none'
+      },
       failureCode: run.failureCode ?? null,
-      verification: { status: 'pending', passed: false, independent: false }
+      verification
     };
   }
 
-  return Object.freeze({ launch, cancel, status });
+  return Object.freeze({ launch, cancel, signalCancellation, status, deliverInput });
 }

@@ -1559,6 +1559,13 @@ async function capabilityAndStalenessCases() {
         actor: 'self-declared-admin',
         projectId: 'foreign-project'
       }), { code: 'INVALID_MISSION_COMMAND' });
+      assert.throws(() => setup.service.startPlanning({
+        ...setup.context, role:'owner'
+      }, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'spread-context-forgery',
+        reason: 'spreading a trusted object must lose the private marker'
+      }), { code: 'PERMISSION_DENIED' });
       setup.database.prepare('UPDATE projects SET archived_at = ? WHERE id = ?')
         .run('2026-12-27T06:00:00.000Z', setup.projectId);
       assert.throws(() => setup.service.startPlanning(setup.context, {

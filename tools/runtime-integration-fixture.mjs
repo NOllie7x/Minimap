@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { capabilityNames, createRuntimeMatrix } from '../server/runtime-capabilities.js';
 import { createRepository } from '../server/repository.js';
 import { runMigrations } from '../server/migrations.js';
+import { PLAN_VALIDATOR_VERSION } from '../server/mission-plan-validator.js';
+import { digestJson } from '../server/run-lifecycle-policy.js';
 
 export const TEST_NOW = '2099-01-01T00:00:00.000Z';
 export const testDocumentation = {
@@ -272,6 +274,12 @@ export function createPreparedRun({
   };
   let run = repository.createAgentRun(runInput);
   if (runType === 'execution') {
+    appendFixtureExecutionPolicy(repository, {
+      projectId:'p', missionId:'m', run, plan,
+      taskId:'task-fixture', workstreamKey:'work'
+    });
+  }
+  if (runType === 'execution') {
     const worktreePath = path.join(root, `worktree-${run.id}`);
     mkdirSync(worktreePath, { recursive: true });
     run = repository.bindRunWorkspace({
@@ -297,4 +305,49 @@ export function createPreparedRun({
 
 export function closePreparedRun(prepared) {
   prepared?.database?.close();
+}
+
+export function appendFixtureExecutionPolicy(repository, {
+  projectId, missionId, run, plan, taskId, workstreamKey = 'work'
+}) {
+  const snapshot = run.profileSnapshot;
+  const policy = {
+    schemaVersion: 1,
+    workstreamKey,
+    permissionScope: snapshot.permission_scope,
+    budget: snapshot.budget,
+    subagentPolicy: snapshot.capabilities.subagent_policy,
+    executionPolicy: snapshot.capabilities.execution_policy,
+    failureStrategy: 'block_on_failure',
+    requiredTools: snapshot.permission_scope.tools,
+    requiredArtifacts: ['report'],
+    runtimeRequirements: snapshot.capabilities.requirements
+  };
+  const binding = {
+    runType: 'execution',
+    planId: plan.id,
+    planVersion: plan.version,
+    planHash: plan.planHash,
+    taskId,
+    workstreamKey,
+    profileId: run.agentProfileId,
+    profileVersion: run.agentProfileVersion,
+    snapshotDigest: digestJson(snapshot),
+    validatorVersion: PLAN_VALIDATOR_VERSION,
+    logicalRunKey: `workstream:${taskId}`
+  };
+  return repository.appendRunEvent({
+    projectId,
+    missionId,
+    runId: run.id,
+    source: 'server',
+    type: 'run.execution_policy_bound',
+    summary: 'Fixture execution policy binding',
+    payload: {
+      binding,
+      policy,
+      policyDigest: digestJson(policy),
+      lifecycleManaged: false
+    }
+  });
 }

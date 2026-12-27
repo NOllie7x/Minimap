@@ -68,7 +68,6 @@ export async function authorizeMissionRunRequest({
     deny('租约代际已过期');
   }
   if (!['running'].includes(dispatchStatus(dispatch))) deny('派发尚未确认启动或已经关闭');
-  if (run.state !== 'running') deny('Run 当前不处于运行阶段');
   const leaseExpiresAt = pickRun(run, 'lease_expires_at', 'leaseExpiresAt');
   if (!leaseExpiresAt || leaseExpiresAt <= now) deny('Run 租约已过期');
   if (!(MISSION_PHASES[pickRun(run, 'run_type', 'runType')] || []).includes(mission.state)) {
@@ -83,6 +82,18 @@ export async function authorizeMissionRunRequest({
     deny('Run 身份与不可变 Profile 快照不一致');
   }
 
+  if (action === 'run.context') {
+    if (!['running','waiting_input'].includes(run.state)) {
+      deny('Run 当前阶段不允许读取上下文');
+    }
+  } else if (action === 'run.event' || action === 'run.artifact') {
+    if (run.state !== 'running') {
+      deny('Run 当前阶段不允许写入普通事件或产物');
+    }
+  } else {
+    deny('未知 Mission Run 授权动作');
+  }
+
   if (action === 'run.context' || action === 'run.event') {
     authorizeTool(permissionScope, tool || 'mcp_tool', 'mcp_tool');
   } else if (action === 'run.artifact') {
@@ -95,8 +106,6 @@ export async function authorizeMissionRunRequest({
       if (!root) deny('Run 没有可用于产物检查的工作区');
       await resolveContainedPath(root, relative, 'artifact.storageRef');
     }
-  } else {
-    deny('未知 Mission Run 授权动作');
   }
   return { allowed: true, permissionScope };
 }

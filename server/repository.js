@@ -4520,6 +4520,31 @@ export function createRepository({
   // transaction. SQL is hardcoded per entity; identifiers never come from
   // request input.
   return {
+    getProject(projectIdInput) {
+      const projectId = requireNonEmptyString(projectIdInput, 'projectId', 'INVALID_PROJECT');
+      const row = database.prepare(`
+        SELECT id, prefix, title, visibility, owner, created_at, archived_at
+        FROM projects WHERE id = ?
+      `).get(projectId);
+      return row ? {
+        id: row.id, prefix: row.prefix, title: row.title, visibility: row.visibility,
+        owner: row.owner, createdAt: row.created_at, archivedAt: row.archived_at ?? null
+      } : null;
+    },
+
+    getMissionTask(input) {
+      requireInputObject(input);
+      const projectId = requireNonEmptyString(input.projectId, 'projectId', 'INVALID_MISSION');
+      const missionId = requireNonEmptyString(input.missionId, 'missionId', 'INVALID_MISSION');
+      const taskId = requireNonEmptyString(input.taskId, 'taskId', 'INVALID_MISSION');
+      requireProject(projectId);
+      requireMission(projectId, missionId);
+      const row = database.prepare(`
+        SELECT * FROM tasks WHERE project_id = ? AND mission_id = ? AND id = ?
+      `).get(projectId, missionId, taskId);
+      return row ? mapMissionTaskRow(row) : null;
+    },
+
     begin() {
       return new UnitOfWork(database);
     },

@@ -37,7 +37,14 @@ export function createTrustedMissionContext({
   if (role === 'planner' && (typeof plannerProfileId !== 'string' || !plannerProfileId)) {
     throw serviceError('INVALID_MISSION_CONTEXT', 400, 'Planner 上下文需要 plannerProfileId');
   }
-  return Object.freeze({ [TRUSTED_CONTEXT]: true, actor, projectId, role, plannerProfileId });
+  const context = { actor, projectId, role, plannerProfileId };
+  Object.defineProperty(context,TRUSTED_CONTEXT,{
+    value:true,
+    enumerable:false,
+    writable:false,
+    configurable:false
+  });
+  return Object.freeze(context);
 }
 
 function requireTrusted(trusted, roles = MANAGEMENT_ROLES) {

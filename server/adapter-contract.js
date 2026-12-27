@@ -19,6 +19,10 @@ export const adapterEventTypes = Object.freeze([
 
 const reservedLifecycleTypes = new Set([
   'run.created', 'run.queued', 'run.lease_claimed', 'run.launch_requested', 'run.started',
+  'run.execution_policy_bound', 'run.identity_bound', 'run.completion_requested',
+  'run.waiting_input', 'run.input_delivery_requested', 'run.input_delivered',
+  'run.failure_policy_evaluated', 'run.attempt_retried',
+  'run.verified', 'run.verification_failed',
   'executor.exited', 'run.recovery_required', 'run.retired', 'artifact.created',
   'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved'
 ]);
@@ -166,7 +170,7 @@ export function normalizeAdapterResult(raw, { runId, started, secrets = [] }) {
   if (!isJsonObject(raw)) throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter 返回值必须是对象');
   const allowed = [
     'runId', 'runtimeSessionId', 'processId', 'processStatus', 'exitCode', 'exitSignal',
-    'events', 'usage', 'error', 'verification'
+    'events', 'usage', 'error', 'verification', 'logRef'
   ];
   for (const key of Object.keys(raw)) {
     if (!allowed.includes(key)) throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter 返回值包含未知字段');
@@ -192,6 +196,14 @@ export function normalizeAdapterResult(raw, { runId, started, secrets = [] }) {
   if (exitSignal !== null && (typeof exitSignal !== 'string' || exitSignal.length > 64)) {
     throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter exitSignal 无效');
   }
+  const logRef = raw.logRef ?? null;
+  if (logRef !== null && (typeof logRef !== 'string' || !logRef || logRef.length > 1024
+      || logRef.includes('\0') || !logRef.isWellFormed()
+      || logRef.replaceAll('\\','/').split('/').some(part =>
+        !part || part === '.' || part === '..')
+      || /^[A-Za-z]:/.test(logRef) || logRef.startsWith('/') || logRef.startsWith('\\\\'))) {
+    throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter logRef 必须是受管相对路径');
+  }
   const events = normalizeAdapterEvents(raw.events, { runId, secrets });
   return {
     runId,
@@ -201,6 +213,7 @@ export function normalizeAdapterResult(raw, { runId, started, secrets = [] }) {
     processStatus: raw.processStatus,
     exitCode,
     exitSignal,
+    logRef,
     availability: {
       processId: processId !== null,
       exitCode: exitCode !== null
@@ -228,6 +241,7 @@ export function adapterFailureResult({ runId, code, message, details, retryable,
     processStatus,
     exitCode,
     exitSignal: null,
+    logRef: null,
     availability: { processId: processId !== null, exitCode: exitCode !== null },
     events: [],
     usage: { tokens: null, cost_micros: null, wall_time_seconds: null, turns: null },

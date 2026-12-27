@@ -16,7 +16,7 @@ import { createApiAdapter, createCliAdapter } from '../server/runtime-adapters.j
 import { createRuntimeError } from '../server/runtime-errors.js';
 import { runtimeMatrix as productionRuntimeMatrix } from '../server/runtime-catalog.js';
 import {
-  baseBudget, basePermission, closePreparedRun, completeSupportedStatuses,
+  appendFixtureExecutionPolicy, baseBudget, basePermission, closePreparedRun, completeSupportedStatuses,
   createFixtureRuntimeMatrix, createPreparedRun, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
 
@@ -435,6 +435,10 @@ async function profileEvolutionCases() {
     assert.equal(next.attempt, 2);
     assert.equal(next.profileSnapshot.model, 'model-next');
     assert.equal(oldSnapshot.model, 'fixture-model');
+    appendFixtureExecutionPolicy(prepared.repository, {
+      projectId:'p', missionId:'m', run:next, plan:prepared.plan,
+      taskId:prepared.taskId, workstreamKey:'work'
+    });
     const nextWorktree = path.join(prepared.mission.workspaceRoot, `worktree-${next.id}`);
     mkdirSync(nextWorktree);
     const bound = prepared.repository.bindRunWorkspace({

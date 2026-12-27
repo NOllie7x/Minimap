@@ -8,8 +8,12 @@ const MAX = Number.MAX_SAFE_INTEGER;
 const MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024;
 const RESERVED_WORKER_EVENT_TYPES = new Set([
   'run.created', 'run.queued', 'run.lease_claimed', 'run.launch_requested', 'run.started',
+  'run.execution_policy_bound', 'run.identity_bound', 'run.completion_requested',
+  'run.waiting_input', 'run.input_delivery_requested', 'run.input_delivered',
+  'run.failure_policy_evaluated', 'run.attempt_retried',
+  'run.verified', 'run.verification_failed',
   'executor.exited', 'run.recovery_required', 'run.retired', 'run.launch_failed',
-  'run.cancel.requested', 'run.cancel.confirmed', 'artifact.created',
+  'run.cancel.requested', 'run.cancel.confirmed', 'run.cancelled', 'artifact.created',
   'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved'
 ]);
 

@@ -28,7 +28,10 @@ const tests = [
   ['Runtime Subagent boundary', 'tools/runtime-subagent-test.mjs'],
   ['Runtime security and credentials', 'tools/runtime-security-test.mjs'],
   ['Runtime joint acceptance', 'tools/runtime-joint-acceptance-test.mjs'],
-  ['Mission planning governance', 'tools/mission-governance-test.mjs']
+  ['Mission planning governance', 'tools/mission-governance-test.mjs'],
+  ['Agent Run lifecycle', 'tools/run-lifecycle-test.mjs'],
+  ['Agent Run recovery', 'tools/run-recovery-test.mjs'],
+  ['Agent Run joint acceptance', 'tools/run-lifecycle-joint-test.mjs']
 ];
 
 for (const [name, script] of tests) {

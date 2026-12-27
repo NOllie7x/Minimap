@@ -1,0 +1,277 @@
+import { createHash } from 'node:crypto';
+import {
+  canonicalJson, defaultSubagentPolicy, normalizeStrictPermissionScope, validateStrictBudget
+} from './mission-domain.js';
+import { PLAN_VALIDATOR_VERSION } from './mission-plan-validator.js';
+import { runtimeErrorTaxonomy } from './runtime-errors.js';
+
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+
+function pick(run, snake, camel) {
+  return run?.[camel] ?? run?.[snake];
+}
+
+function boundedUniqueStrings(values, label) {
+  if (!Array.isArray(values) || values.length > 64
+      || values.some(value => typeof value !== 'string' || !value || value.length > 2048
+        || !value.isWellFormed() || value.includes('\0'))) {
+    throw Object.assign(new Error(`${label} 必须是有界字符串数组`), {
+      status: 409, code: 'RUN_POLICY_INVALID'
+    });
+  }
+  return [...new Set(values)];
+}
+
+function normalizeScopes(values, label) {
+  const normalized = boundedUniqueStrings(values || [], label).map(value =>
+    value.replaceAll('\\', '/').toLowerCase());
+  if (normalized.some(value => value.startsWith('/') || /^[a-z]:/.test(value)
+      || value.split('/').some(part => !part || part === '.' || part === '..'))) {
+    throw Object.assign(new Error(`${label} 包含不可证明的相对路径模式`), {
+      status: 409, code: 'RUN_POLICY_INVALID'
+    });
+  }
+  return normalized;
+}
+
+export function digestJson(value) {
+  return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
+}
+
+export function effectiveSubagentPolicy(snapshot, workstream) {
+  const runtimeRequirements = workstream.runtime_requirements || {};
+  const configured = snapshot.capabilities?.subagent_policy;
+  if (runtimeRequirements.native_subagents === 'supported'
+      && configured?.enabled === true) {
+    return structuredClone(configured);
+  }
+  return defaultSubagentPolicy();
+}
+
+// This policy is derived from the approved Plan and the immutable Profile snapshot.
+// The Profile snapshot itself remains byte-for-byte compatible with v10 triggers.
+export function buildBoundExecutionPolicy({ profile, profileSnapshot, mission, planRecord,
+  task, workstream }) {
+  if (!profile || !profileSnapshot || !mission || !planRecord || !task || !workstream) {
+    throw Object.assign(new Error('生成执行策略缺少受信 Plan/Task/Profile 上下文'), {
+      status: 409, code: 'RUN_POLICY_INVALID'
+    });
+  }
+  if (planRecord.schemaVersion !== 2
+      || planRecord.validationResult?.validator_version !== PLAN_VALIDATOR_VERSION) {
+    throw Object.assign(new Error('新 execution Run 只能消费当前 validator 的 v2 Plan'), {
+      status: 409, code: 'PLAN_EVIDENCE_STALE'
+    });
+  }
+  const basePermission = normalizeStrictPermissionScope(profileSnapshot.permission_scope);
+  const tools = boundedUniqueStrings(workstream.tools || [], 'workstream.tools');
+  const writeScope = normalizeScopes(workstream.write_scope || [], 'workstream.write_scope');
+  const readScope = normalizeScopes([
+    ...(workstream.read_only_scope || []), ...(workstream.write_scope || [])
+  ], 'workstream.read_only_scope');
+  const permissionScope = normalizeStrictPermissionScope({
+    ...basePermission,
+    tools,
+    read: readScope,
+    write: writeScope
+  });
+  const profileBudget = profileSnapshot.budget;
+  validateStrictBudget(profileBudget);
+  const requestedBudget = {
+    schema_version: 2,
+    tokens: workstream.budget?.tokens,
+    cost_micros: workstream.budget?.cost_micros,
+    wall_time_seconds: workstream.budget?.wall_time_seconds,
+    turns: workstream.budget?.turns
+  };
+  validateStrictBudget(requestedBudget);
+  const budget = {
+    schema_version: 2,
+    tokens: Math.min(profileBudget.tokens, requestedBudget.tokens),
+    cost_micros: Math.min(profileBudget.cost_micros, requestedBudget.cost_micros),
+    wall_time_seconds: Math.min(profileBudget.wall_time_seconds, requestedBudget.wall_time_seconds),
+    turns: Math.min(profileBudget.turns, requestedBudget.turns)
+  };
+  const executionPolicy = structuredClone(profileSnapshot.capabilities.execution_policy);
+  const subagentPolicy = effectiveSubagentPolicy(profileSnapshot, workstream);
+  const policy = {
+    schemaVersion: 1,
+    workstreamKey: workstream.key,
+    permissionScope,
+    budget,
+    subagentPolicy,
+    executionPolicy,
+    failureStrategy: workstream.failure_strategy,
+    requiredTools: tools,
+    requiredArtifacts: boundedUniqueStrings(workstream.expected_artifacts || [],
+      'workstream.expected_artifacts'),
+    runtimeRequirements: structuredClone(workstream.runtime_requirements || {})
+  };
+  const binding = {
+    runType: 'execution',
+    planId: planRecord.id,
+    planVersion: planRecord.version,
+    planHash: planRecord.planHash,
+    taskId: task.id,
+    workstreamKey: workstream.key,
+    profileId: profile.id,
+    profileVersion: profile.version,
+    snapshotDigest: digestJson(profileSnapshot),
+    validatorVersion: PLAN_VALIDATOR_VERSION,
+    logicalRunKey: `workstream:${task.id}`
+  };
+  return {
+    binding,
+    policy,
+    policyDigest: digestJson(policy)
+  };
+}
+
+export function verifyBoundExecutionPolicy(payload, { run, approvedPlan = null, task = null }) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+      || !payload.binding || !payload.policy || typeof payload.policyDigest !== 'string') {
+    return { valid: false, reason: 'missing' };
+  }
+  const binding = payload.binding;
+  const rawSnapshot = pick(run, 'profile_snapshot_json', 'profileSnapshot');
+  let snapshot = rawSnapshot;
+  if (typeof rawSnapshot === 'string') {
+    try { snapshot = JSON.parse(rawSnapshot); }
+    catch { return { valid: false, reason: 'snapshot' }; }
+  }
+  const expected = {
+    runType: pick(run, 'run_type', 'runType'),
+    planId: pick(run, 'plan_id', 'planId'),
+    planVersion: approvedPlan?.version ?? null,
+    planHash: approvedPlan?.planHash ?? null,
+    taskId: task?.id ?? null,
+    workstreamKey: pick(task, 'workstream_key', 'workstreamKey') ?? null,
+    profileId: pick(run, 'agent_profile_id', 'agentProfileId'),
+    profileVersion: pick(run, 'agent_profile_version', 'agentProfileVersion'),
+    snapshotDigest: digestJson(snapshot ?? {}),
+    validatorVersion: PLAN_VALIDATOR_VERSION,
+    logicalRunKey: pick(run, 'logical_run_key', 'logicalRunKey')
+  };
+  for (const field of Object.keys(expected)) {
+    if (binding[field] !== expected[field]) return { valid: false, reason: `binding:${field}` };
+  }
+  if (binding.runType !== 'execution' || binding.validatorVersion !== PLAN_VALIDATOR_VERSION
+      || payload.policyDigest !== digestJson(payload.policy)) {
+    return { valid: false, reason: 'digest' };
+  }
+  if (binding.planId !== approvedPlan?.id
+      || binding.planHash !== approvedPlan?.planHash
+      || pick(task, 'source_plan_id', 'sourcePlanId') !== approvedPlan?.id) {
+    return { valid: false, reason: 'plan' };
+  }
+  return { valid: true, binding, policy: payload.policy };
+}
+
+function classifyFailureCode(code) {
+  const entry = runtimeErrorTaxonomy()[code] || null;
+  return {
+    retryable: entry?.retryable === true,
+    category: entry?.category || 'runtime'
+  };
+}
+
+function remainingBudget(limit, used) {
+  for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+    if (!Number.isSafeInteger(limit?.[field]) || limit[field] < 0
+        || !Number.isSafeInteger(used?.[field]) || used[field] < 0) {
+      return { ok: false, field };
+    }
+    if (used[field] >= limit[field]) return { ok: false, field };
+  }
+  return { ok: true, field: null };
+}
+
+export function assessFailurePolicy({ run, snapshot, workstream, failureCode, attempts,
+  logicalUsage, missionUsage, missionBudget, now }) {
+  const classification = classifyFailureCode(failureCode);
+  const executionPolicy = snapshot.capabilities?.execution_policy || {};
+  const maxRetries = Number.isSafeInteger(executionPolicy.max_retries)
+    ? executionPolicy.max_retries : 0;
+  const maxAttempts = 1 + maxRetries;
+  const strategy = workstream.failure_strategy;
+  const attempt = Number(run.attempt);
+  let reason;
+  let recommendedAction;
+  let requiresHumanDecision = false;
+  if (strategy === 'fail_fast') {
+    reason = 'FAIL_FAST_REVIEW';
+    recommendedAction = 'halt_mission_review';
+    requiresHumanDecision = true;
+  } else if (strategy !== 'retry_then_block') {
+    reason = 'STRATEGY_BLOCKS_RETRY';
+    recommendedAction = 'block_for_human';
+    requiresHumanDecision = true;
+  } else if (!classification.retryable) {
+    reason = 'FAILURE_NOT_RETRYABLE';
+    recommendedAction = 'block_for_human';
+    requiresHumanDecision = true;
+  } else if (attempt >= maxAttempts) {
+    reason = 'RETRY_LIMIT_REACHED';
+    recommendedAction = 'block_for_human';
+    requiresHumanDecision = true;
+  } else if ((snapshot.permission_scope?.external_side_effects?.mode ?? 'deny') !== 'deny') {
+    reason = 'SIDE_EFFECTS_UNKNOWN';
+    recommendedAction = 'block_for_human';
+    requiresHumanDecision = true;
+  } else {
+    const logicalRemain = remainingBudget(snapshot.budget, logicalUsage);
+    const missionRemain = remainingBudget(missionBudget, missionUsage);
+    if (!logicalRemain.ok || !missionRemain.ok) {
+      reason = 'BUDGET_EXHAUSTED';
+      recommendedAction = 'block_for_human';
+      requiresHumanDecision = true;
+    } else {
+      reason = 'RETRY_ALLOWED';
+      recommendedAction = 'retry';
+    }
+  }
+  const backoff = Number.isSafeInteger(executionPolicy.retry_backoff_seconds)
+    ? executionPolicy.retry_backoff_seconds : 0;
+  const earliestRetryAt = recommendedAction === 'retry'
+    ? new Date(Date.parse(now) + backoff * 1000).toISOString() : null;
+  return {
+    recommendedAction,
+    reason,
+    requiresHumanDecision,
+    retryable: classification.retryable,
+    category: classification.category,
+    attempt,
+    attempts,
+    maxRetries,
+    maxAttempts,
+    failureStrategy: strategy,
+    earliestRetryAt,
+    budget: {
+      logical: { ...logicalUsage },
+      mission: { ...missionUsage }
+    }
+  };
+}
+
+export const RUN_LIFECYCLE_COMMANDS = Object.freeze({
+  create: { from: null, to: ['pending'], roles: ['manager', 'admin'] },
+  enqueue: { from: ['pending'], to: ['dispatching/queued'], roles: ['manager', 'admin', 'worker'] },
+  claim: { from: ['dispatching/queued'], to: ['dispatching/claimed'], roles: ['worker', 'manager', 'admin'] },
+  launch: { from: ['dispatching/claimed'], to: ['dispatching/starting'], roles: ['worker', 'manager', 'admin'] },
+  start_confirm: { from: ['dispatching/starting'], to: ['running/running'], roles: ['worker', 'manager'] },
+  request_input: { from: ['running/running'], to: ['waiting_input/running'], roles: ['worker'] },
+  deliver_input: { from: ['waiting_input/running'], to: ['waiting_input/running'], roles: ['worker'] },
+  confirm_input: { from: ['waiting_input/running'], to: ['running/running'], roles: ['worker'] },
+  request_completion: { from: ['running/running'], to: ['running/running'], roles: ['worker'] },
+  exit: { from: ['running/running', 'waiting_input/running'], to: ['blocked/exited'], roles: ['worker'] },
+  verify: { from: ['blocked/exited'], to: ['completed/closed', 'failed/closed'], roles: ['manager', 'admin'] },
+  retry: { from: ['failed/closed'], to: ['pending'], roles: ['manager', 'admin'] },
+  cancel_pending: { from: ['pending'], to: ['cancelled'], roles: ['manager', 'admin'] },
+  cancel_queued: { from: ['dispatching/queued'], to: ['cancelled/closed'], roles: ['manager', 'admin', 'worker'] },
+  cancel_claimed: { from: ['dispatching/claimed'], to: ['cancelled/closed'], roles: ['manager', 'admin', 'worker'] },
+  cancel_requested: { from: ['starting/running', 'running/running', 'waiting_input/running'], to: ['requested'], roles: ['worker', 'manager', 'admin'] },
+  cancel_confirmed: { from: ['running/running', 'waiting_input/running'], to: ['cancelled/closed'], roles: ['worker', 'manager'] },
+  uncertain: { from: ['starting/running', 'running/running', 'waiting_input/running'], to: ['blocked/uncertain'], roles: ['worker', 'manager'] }
+});
+
+export const MAX_SAFE_INTEGER_BOUND = MAX_SAFE;

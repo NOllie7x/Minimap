@@ -2,6 +2,7 @@ import http from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,6 +17,9 @@ import {
 import {
   createMissionRunLauncher, createTrustedMissionRunContext
 } from './mission-run-launcher.js';
+import { createMissionRunLifecycleService } from './mission-run-lifecycle-service.js';
+import { createMissionRunRecoveryService } from './mission-run-recovery.js';
+import { createGitWorkspaceObserver } from './git-workspace-observer.js';
 import { createCredentialStore } from './credential-store.js';
 import { runtimeMatrix } from './runtime-catalog.js';
 import { productionAdapters } from './runtime-adapter-registry.js';
@@ -130,6 +134,8 @@ let state;
 let database;
 let repository;
 let missionRunLauncher;
+let missionRunLifecycleService;
+let missionRunRecoveryService;
 let missionGovernanceService;
 let stateRecoveryHealthy = true;
 
@@ -503,7 +509,21 @@ async function loadState() {
       namespace: 'production'
     })
   });
-  repository.recoverDispatchesOnStartup();
+  missionRunLifecycleService = createMissionRunLifecycleService({
+    repository,
+    runtimeMatrix,
+    launcher: missionRunLauncher,
+    verifier: null
+  });
+  missionRunRecoveryService = createMissionRunRecoveryService({
+    repository,
+    runtimeMatrix,
+    workspaceObserver: createGitWorkspaceObserver({
+      gitExecutable: process.env.MINIMAP_GIT_EXECUTABLE || null
+    }),
+    hostIdentity: os.hostname()
+  });
+  await missionRunRecoveryService.recoverOnStartup();
   const projectRows = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
   if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) {
     state = normalizeLegacy(JSON.parse(await readFile(LEGACY_DATA_FILE, 'utf8')));
@@ -1193,6 +1213,153 @@ async function route(req, res) {
   if (!pathname.startsWith('/api/v1/')) return serveStatic(res, pathname.slice(1));
   try {
     if (await prepareIdempotentRequest(req, res, subject, pathname, url)) return;
+    const missionRunCreateMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs$/.exec(pathname);
+    if (missionRunCreateMatch) {
+      const project = projectByPrefix(decodeURIComponent(missionRunCreateMatch[1]).toUpperCase());
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'POST') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission Run 创建入口只支持 POST');
+      }
+      if (!checkWrite(res, project, subject)) return;
+      const missionId = decodeURIComponent(missionRunCreateMatch[2]);
+      const input = await body(req);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)
+          || Object.getPrototypeOf(input) !== Object.prototype) {
+        return error(res, 400, 'INVALID_RUN_LIFECYCLE_COMMAND', '请求体必须是 JSON 对象');
+      }
+      const idempotencyKey = input.idempotencyKey
+        ?? (req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined);
+      if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+          || idempotencyKey.length > 256) {
+        return error(res, 400, 'INVALID_RUN_LIFECYCLE_COMMAND',
+          'Command 需要 idempotencyKey 或 Idempotency-Key');
+      }
+      const memberRole = membership(project.id,subject)?.role;
+      const trustedRole = project.owner === subject || ['manager','admin'].includes(memberRole)
+        ? (memberRole === 'admin' ? 'admin' : 'manager') : 'worker';
+      const trusted = createTrustedMissionRunContext({
+        actor:subject,projectId:project.id,missionId,role:trustedRole,actions:['create-run']
+      });
+      const result = missionRunLifecycleService.createExecutionRun(trusted,{
+        ...input,
+        missionId,
+        idempotencyKey,
+        requestId:input.requestId ?? res.requestId
+      });
+      return send(res,201,{result,request_id:res.requestId});
+    }
+    const missionRunCommandMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/commands\/(bind-workspace|enqueue|claim|completion-request|deliver-input|verify|retry|cancel)$/
+        .exec(pathname);
+    if (missionRunCommandMatch) {
+      const project = projectByPrefix(decodeURIComponent(missionRunCommandMatch[1]).toUpperCase());
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'POST') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission Run 命令入口只支持 POST');
+      }
+      if (!checkWrite(res, project, subject)) return;
+      const missionId = decodeURIComponent(missionRunCommandMatch[2]);
+      const runId = decodeURIComponent(missionRunCommandMatch[3]);
+      const commandName = missionRunCommandMatch[4];
+      const input = await body(req);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)
+          || Object.getPrototypeOf(input) !== Object.prototype) {
+        return error(res, 400, 'INVALID_RUN_LIFECYCLE_COMMAND', '请求体必须是 JSON 对象');
+      }
+      const idempotencyKey = input.idempotencyKey
+        ?? (req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined);
+      if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+          || idempotencyKey.length > 256) {
+        return error(res, 400, 'INVALID_RUN_LIFECYCLE_COMMAND',
+          'Command 需要 idempotencyKey 或 Idempotency-Key');
+      }
+      const commandMap = {
+        'bind-workspace': ['bind-workspace',(service,context,value) => service.bindWorkspace(context,value)],
+        enqueue: ['enqueue-run',(service,context,value) => service.enqueueExecutionRun(context,value)],
+        claim: ['claim-run',(service,context,value) => service.claimExecutionRun(context,value)],
+        'completion-request': ['complete-run',(service,context,value) => service.requestCompletion(context,value)],
+        'deliver-input': ['input',(service,context,value) => service.deliverInput(context,value)],
+        verify: ['verify-run',(service,context,value) => service.verifyRun(context,value)],
+        retry: ['retry-run',(service,context,value) => service.retryRun(context,value)],
+        cancel: ['cancel',(service,context,value) => service.cancelRun(context,value)]
+      };
+      const [action,invoke] = commandMap[commandName];
+      const memberRole = membership(project.id,subject)?.role;
+      const trustedRole = project.owner === subject || ['manager','admin'].includes(memberRole)
+        ? (memberRole === 'admin' ? 'admin' : 'manager') : 'worker';
+      const trusted = createTrustedMissionRunContext({
+        actor:subject,projectId:project.id,missionId,role:trustedRole,actions:[action]
+      });
+      const result = await invoke(missionRunLifecycleService,trusted,{
+        ...input,missionId,runId,idempotencyKey,requestId:input.requestId ?? res.requestId
+      });
+      return send(res,200,{result,request_id:res.requestId});
+    }
+    const missionRunLifecycleStatusMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/lifecycle-status$/
+        .exec(pathname);
+    if (missionRunLifecycleStatusMatch) {
+      const project = projectByPrefix(decodeURIComponent(missionRunLifecycleStatusMatch[1]).toUpperCase());
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'GET') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission Run 状态入口只支持 GET');
+      }
+      const missionId = decodeURIComponent(missionRunLifecycleStatusMatch[2]);
+      const runId = decodeURIComponent(missionRunLifecycleStatusMatch[3]);
+      const memberRole = membership(project.id,subject)?.role;
+      const trustedRole = project.owner === subject || ['manager','admin'].includes(memberRole)
+        ? (memberRole === 'admin' ? 'admin' : 'manager') : 'worker';
+      const trusted = createTrustedMissionRunContext({
+        actor:subject,projectId:project.id,missionId,role:trustedRole,actions:['status']
+      });
+      return send(res,200,{
+        result:missionRunLifecycleService.status(trusted,{missionId,runId}),
+        request_id:res.requestId
+      });
+    }
+    const missionRunRecoveryMatch =
+      /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/recovery\/(scan|inspect|diagnose|retire)$/
+        .exec(pathname);
+    if (missionRunRecoveryMatch) {
+      const project = projectByPrefix(decodeURIComponent(missionRunRecoveryMatch[1]).toUpperCase());
+      if (!checkRead(res, project, subject)) return;
+      if (req.method !== 'POST') {
+        return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission Run 恢复入口只支持 POST');
+      }
+      if (!checkWrite(res, project, subject)) return;
+      const missionId = decodeURIComponent(missionRunRecoveryMatch[2]);
+      const operation = missionRunRecoveryMatch[3];
+      const input = await body(req);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)
+          || Object.getPrototypeOf(input) !== Object.prototype) {
+        return error(res, 400, 'INVALID_RUN_LIFECYCLE_COMMAND', '请求体必须是 JSON 对象');
+      }
+      if (operation !== 'retire'
+          && Object.keys(input).some(key => !['requestId'].includes(key))) {
+        return error(res, 400, 'INVALID_RUN_LIFECYCLE_COMMAND',
+          '恢复查询不接受额外输入字段');
+      }
+      const memberRole = membership(project.id,subject)?.role;
+      const trustedRole = project.owner === subject || ['manager','admin'].includes(memberRole)
+        ? (memberRole === 'admin' ? 'admin' : 'manager') : 'worker';
+      const action = operation === 'retire' ? 'recovery-retire'
+        : `recovery-${operation}`;
+      const trusted = createTrustedMissionRunContext({
+        actor:subject,projectId:project.id,missionId,role:trustedRole,actions:[action]
+      });
+      let result;
+      if (operation === 'retire') {
+        result = missionRunRecoveryService.retireUncertain(trusted,{
+          ...input,missionId,requestId:input.requestId ?? res.requestId
+        });
+      } else {
+        const method = operation === 'scan' ? 'scanMission'
+          : operation === 'inspect' ? 'inspectMission' : 'diagnose';
+        result = await missionRunRecoveryService[method](trusted,{missionId});
+      }
+      return send(res,200,{result,request_id:res.requestId});
+    }
     const adapterMatch = /^\/api\/v1\/projects\/([^/]+)\/missions\/([^/]+)\/runs\/([^/]+)\/adapter\/(launch|cancel|status)$/.exec(pathname);
     if (adapterMatch) {
       const project = projectByPrefix(decodeURIComponent(adapterMatch[1]).toUpperCase());
