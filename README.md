@@ -41,11 +41,11 @@ npm run runtime:joint:test
 
 ## Mission 规划与人工审批
 
-v0.3 子阶段 3.1–3.3 已建立可调用的 Mission 规划服务。项目负责人可以创建 Mission、开始单 Planner 规划、提交并校验 Plan v2、按明确触发点完成至多 2 名 Reviewer 的有界审查、申请并处理绑定具体版本的 Plan Approval Decision。批准与 1～3 个 Mission Task/依赖生成在同一个 SQLite 写事务内提交。
+v0.3 子阶段 3.1–3.3 已建立可调用的 Mission 规划服务。项目负责人可以创建 Mission、开始单 Planner 规划、提交并校验 Plan v2、按明确触发点完成至多 2 名 Reviewer 的有界审查、申请并处理绑定具体版本的 Plan Approval Decision。批准与 1～3 个 Mission Task/依赖生成在同一个 SQLite 写事务内提交。独立复核后的返修进一步限定了审查来源和阻塞恢复语义，当前为实施者自测、等待独立复验。
 
 Mission 状态只经服务端命令变更；不提供任意 `setState`。同一 Project 的 `planning/awaiting_plan_approval/running/blocked/synthesizing/awaiting_review` 均占用活动名额，`blocked` 不会释放名额。命令回执使用现有 `idempotency_keys` 的 `mission-v1-` 命名空间，同一键同参返回原回执，同键异参返回 `409 IDEMPOTENCY_KEY_CONFLICT`。
 
-Plan v2 校验依赖图、Write/Read 冲突、Profile 权限与 Runtime 证据、预算、并发、接口/共享文件契约和确定性拓扑。审批前与生成 Task 前都重验事实指纹；Profile、目录、章程或权限变化会使旧验证失效。批准后只生成 Mission Task 和依赖，不创建 Run、Dispatch、Lease 或启动许可。
+Plan v2 校验依赖图、按路径段计算交集的 Write/Read 通配冲突、Lead Planner 与 Worker Profile 的权限/Runtime 硬要求、预算、并发、接口/共享文件契约和确定性拓扑。审批前与生成 Task 前都重验事实指纹；Lead Planner/Work Profile、目录、章程或权限变化会使旧验证失效。审查升级只有服务端专用事件精确绑定 Decision 后才有效，普通 clarification/scope_conflict 不能替代审查；接受 findings 必须重规划，只有显式 `allow_original` 才能继续原版本。等待审批进入 blocked 时保存精确绑定，恢复只保留仍有效的那一笔，其他 pending 仍阻止恢复，到期/失效审批会在恢复事务中收口并返回 planning。批准后只生成 Mission Task 和依赖，不创建 Run、Dispatch、Lease 或启动许可。
 
 ```powershell
 npm run mission:governance:test
@@ -184,7 +184,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收和 Mission 规划治理等 28 组测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收和 Mission 规划治理等 28 组测试；Mission 规划治理套件当前输出 18 行行为结果，包含审查来源、完成态重放、阻塞审批恢复、畸形输入和全连接屏障并发。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 

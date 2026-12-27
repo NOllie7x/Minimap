@@ -60,7 +60,7 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 
 旧 `schema_version=1` Plan 仍可由仓储读取和解释，不能通过新业务校验或新的审批服务。服务端 `server/mission-plan-validator.js` 计算结果；HTTP 不能提交验证结果。任何实质修订都插入新 Plan 版本并重算 Hash。
 
-路径冲突分析采用保守包含/重叠算法：无法证明安全的模式拒绝。并行写写、并行读写冲突直接拒绝；有依赖顺序的重叠范围可进入有界审查。共享文件 `coordinated_write`、接口冲突和高风险项触发 Reviewer。
+路径冲突分析把大小写规范化后的每个路径段构造成通配 NFA，分别计算语言交集与包含关系，覆盖 `*`、`?` 和递归尾 `**`；不能证明范围不相交时保守拒绝。并行写写、并行读写冲突直接拒绝；有依赖顺序的重叠范围可进入有界审查。共享文件 `coordinated_write`、接口冲突和高风险项触发 Reviewer。
 
 ### 4. 验证事实指纹绑定审批
 
@@ -68,10 +68,10 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 
 - Plan ID、版本、Hash、schema 和 validator 版本；
 - Project、章程版本/Hash、Mission 不可变目标与预算；
-- 使用的 Profile 版本、状态、权限摘要、预算摘要和 Runtime 能力指纹；
+- Lead Planner 与参与 Workstream 的 Profile 版本、状态、角色/身份、权限摘要、预算摘要和 Runtime 能力绑定（validator v2.1）；
 - 稳定拓扑顺序、并行批次、预算合计、错误/警告和审查触发点。
 
-指纹不包含可变 Mission 状态，否则“申请审批”导致状态变化会错误自失效。审批申请前和批准事务内都按当前事实重算；Profile 启用状态/版本、目录指纹、章程或权限预算发生变化时，旧审批以 `PLAN_VALIDATION_STALE` / `PLAN_EVIDENCE_STALE` 失效，不生成 Task。
+指纹不包含可变 Mission 状态，否则“申请审批”导致状态变化会错误自失效。审批申请前和批准事务内都按当前事实重算；Lead Planner 或 Worker Profile 的启用状态/版本/权限预算、目录指纹或章程发生变化时，旧审批以 `PLAN_VALIDATION_STALE` / `PLAN_EVIDENCE_STALE` 失效，不生成 Task。旧验证记录保持可读，但当前审批必须重新生成 v2.1 证据。Profile 自身硬要求、Workstream 声明与工具派生要求分别用 `compareRequirements` 校验，必须同时满足 `reason === 'matched'` 和 `matches === true`；只在未声明要求时允许能力保持 unknown。
 
 ### 5. 有界审查在同步离线事务内完成
 
@@ -81,7 +81,10 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 - Reviewer 返回带证据的结构化意见，身份由服务端注册信息覆盖；
 - Planner 最多自动修订 1 次，修订生成新版本；
 - 未解决、Reject、无 Reviewer 或 Reviewer 异常都创建 pending Human Decision 并进入 `blocked`；
-- 事件持久化 Reviewer 次数、finding ID 和证据摘要，重启/重放不会重置上限。
+- 服务端 `runPlanReview` 同事务写 `plan.review.escalated` 事件，精确绑定 Project/Mission/Plan/version/hash/证据/Decision；只有该受信事实使人工决定具有审查语义，普通 clarification、scope_conflict、客户端 context 或伪造字段无效；
+- 人工审查结果必须显式为 `allow_original`、`accept_findings` 或 `reject_plan`；接受发现必须创建新版本并重新审查，只有明确允许才能审批原版本；
+- 事件持久化 Reviewer 次数、finding ID、证据摘要和完成终态；同版本同证据已完成时先恢复终态，同/异键与重启重放不再次调用 Reviewer，不新建决定或错误进入 `blocked`；
+- 等待审批进入 `blocked` 时把原 Plan Approval ID、Plan version/hash 和证据指纹写入服务端 `mission.blocked` 事件。恢复只排除这一笔仍有效审批；其他 pending 继续 blocking。原审批到期、取消或证据失效时在恢复事务内收口并回到 `planning`，不保留幽灵审批。
 
 真实异步 Planner/Reviewer 接入时必须改为持久化 planning job + lease，不得在 SQLite 事务内发起网络调用。
 
@@ -99,6 +102,18 @@ enterSynthesis / cancelMission / failMission / rejectFinalMission
 8. Mission 从 `awaiting_plan_approval` 进入 `running`。
 
 此事务不创建 Agent Run、Dispatch、Lease、Worktree 或启动许可。返回 `executionEligibility.status='not_dispatched'`。正常退出、物理启动、验证和验收仍属于后续阶段。
+
+### 7. 独立复核后的来源、恢复与并发补强
+
+独立复核确认以下边界必须由持久事实而非调用方声明决定：
+
+1. 审查来源使用服务端专属事件和精确绑定；Worker 事件入口拒绝 `mission.*`、`plan.*`、`human_decision.*` 保留命名空间。
+2. 阻塞等待审批使用既有事件承载精确 Decision/Plan 版本绑定，不新增 Schema；恢复时只保留仍有效的一笔，其他 pending 不可被一并忽略。
+3. 路径安全采用段级 NFA 交集/包含，不能把另一条通配模式当作普通文件名或只比较字符串前缀。
+4. Lead Planner 与 Worker Profile 同属审批证据；Profile 自身硬要求不能由空的 Workstream 要求覆盖。
+5. 并发测试先建立全部独立连接再统一放行；最终结论只来自持久化状态、唯一回执、事件、Task/依赖和 Run=0，而不是连接数或固定毫秒等待。
+
+该修正不新增迁移，不把多个连接等同于已观察到写锁争用，也不改变 3.4/3.5 边界：3.4 是 §4.4 Agent Run 生命周期，3.5 是 §4.5 Worker/服务重启恢复；Worktree Manager 在阶段 4，Scheduler/Run Supervisor 在阶段 5。
 
 ## 被拒绝的方案
 

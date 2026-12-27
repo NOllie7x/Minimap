@@ -375,7 +375,7 @@ Agent = Model + Role + Tools + Workspace + Permissions + Budget + Runtime
 
 ## 4. 阶段 3：Mission / Plan / Run 生命周期与服务层
 
-> **子阶段 3.1–3.3 本地工程验收（2026-12-27）：** 见[Mission 规划与治理报告](../mission-planning-governance-report.md)和 [ADR-0005](../adr/0005-mission-planning-command-authority.md)。本轮 §4.1（10）、§4.2（18）、§4.3（7）共 35 项中 34 项通过；最终拒绝交付 M06 部分完成，正向操作等待阶段 8 独立验证。确定性 Planner/Reviewer 替身不冒充真实模型。§4.4–§4.5、真实 Runtime、Worktree、调度器、Synthesis、SSE 和前端未启动。
+> **子阶段 3.1–3.3 开发自测与定向返修（2026-12-27）：** 首轮 `d81b1d1` 自测结果与历史提交保留在[Mission 规划与治理报告](../mission-planning-governance-report.md)；独立复核随后提出 R1～R7 与 J02 补强，返修自测已通过，等待独立复验。§4.1（10）、§4.2（18）、§4.3（7）共 35 项仍为 34 项通过、M06 部分完成，正向最终拒绝等待阶段 8 独立验证；联合检查 J01～J04 保持 4/4 开发自测。Schema 仍为 v11，确定性 Planner/Reviewer 替身不冒充真实模型。后续编号固定为：3.4 = §4.4 Agent Run 生命周期，3.5 = §4.5 Worker / 服务重启恢复；Worktree Manager 属阶段 4，Scheduler / Run Supervisor 属阶段 5。本轮停在 3.3，不开始 3.4/3.5。
 
 ### 4.1 Mission 生命周期
 
