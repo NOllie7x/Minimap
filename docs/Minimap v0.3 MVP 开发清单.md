@@ -85,13 +85,13 @@
 
 ### 5.3 Worktree Manager
 
-- [ ] Mission 启动前执行 Git preflight：验证仓库、Git 版本、主工作区路径、base commit。
-- [ ] 每个写 Run 绑定唯一 worktree 与 branch。
-- [ ] 推荐命名 `<worktree-root>/<mission-id>/<run-id>/`、`minimap/<mission-short-id>/<agent>/<workstream>`。
-- [ ] Executor 的 `cwd` 必须是该 Run 的 worktree。
-- [ ] Run 结束时记录 HEAD、changed files、diff stat、untracked files、dirty 状态、日志与产物。
-- [ ] 未验收的 worktree 不自动删除；Synthesis 使用独立 integration worktree。
-- [ ] 处理异常：Git 不可用、仓库冲突、worktree 路径已存在、branch 已存在、base commit 失效、进程退出但 worktree 有未提交文件、Windows 路径与长路径。
+- [x] Mission 启动前执行 Git preflight：验证仓库、Git 版本、主工作区路径、base commit。
+- [x] 每个写 Run 绑定唯一 worktree 与 branch。
+- [x] 推荐命名 `<worktree-root>/<mission-id>/<run-id>/`、`minimap/<mission-short-id>/<agent>/<workstream>`。
+- [x] Executor 的 `cwd` 必须是该 Run 的 worktree。
+- [x] Run 结束时记录 HEAD、changed files、diff stat、untracked files、dirty 状态、日志与产物。
+- [x] 未验收的 worktree 不自动删除；Synthesis 使用独立 integration worktree。
+- [x] 处理异常：Git 不可用、仓库冲突、worktree 路径已存在、branch 已存在、base commit 失效、进程退出但 worktree 有未提交文件、Windows 路径与长路径。
 
 验收：三个写 Agent 不可能共享同一工作目录；每个 Run 的修改可独立查看、测试和追溯。
 

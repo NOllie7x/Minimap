@@ -509,61 +509,63 @@ pending
 
 ## 5. 阶段 4：Worktree Manager 与代码隔离
 
+> 2026-12-27：§5.1～§5.4 共 39 项已完成本地实现与实施者自测，证据见 [阶段 4 实施报告](../../worktree-manager-report.md)。以下勾选不代表原生 Codex 独立复验或产品验收通过。
+
 ### 5.1 Git Preflight
 
--   [ ] Mission 启动前验证仓库存在且可访问。
--   [ ] 检查 Git 版本和必要命令能力。
--   [ ] 解析并规范化主工作区路径。
--   [ ] 记录仓库身份、默认分支和 base commit。
--   [ ] 检查主工作区是否存在未提交修改。
--   [ ] 若主工作区
+-   [x] Mission 启动前验证仓库存在且可访问。
+-   [x] 检查 Git 版本和必要命令能力。
+-   [x] 解析并规范化主工作区路径。
+-   [x] 记录仓库身份、默认分支和 base commit。
+-   [x] 检查主工作区是否存在未提交修改。
+-   [x] 若主工作区
     dirty，默认阻止启动或要求用户明确确认基线策略；不得擅自覆盖用户修改。
--   [ ] 确认 base commit 存在且可检出。
--   [ ] 确认 Worktree Root 可写且有足够磁盘空间。
--   [ ] 对仓库路径、Worktree 路径和 branch 名称进行安全校验。
+-   [x] 确认 base commit 存在且可检出。
+-   [x] 确认 Worktree Root 可写且有足够磁盘空间。
+-   [x] 对仓库路径、Worktree 路径和 branch 名称进行安全校验。
 
 ### 5.2 Worktree 与 Branch 管理
 
--   [ ] 每个写入型 Agent Run 绑定唯一 Worktree 和 branch。
--   [ ] 推荐命名：`<worktree-root>/<mission-id>/<run-id>/`。
--   [ ] 推荐 branch：`minimap/<mission-short-id>/<agent>/<workstream>`。
--   [ ] Executor 的 `cwd` 必须是对应 Run 的 Worktree。
--   [ ] 禁止多个顶层写 Run 使用同一个工作目录。
--   [ ] 只读 Run 可以使用受控只读路径，但必须明确记录其访问范围。
--   [ ] Worktree 创建、删除和恢复操作具备幂等性。
--   [ ] 处理路径已存在、branch 已存在、base commit 失效、Git
+-   [x] 每个写入型 Agent Run 绑定唯一 Worktree 和 branch。
+-   [x] 推荐命名：`<worktree-root>/<mission-id>/<run-id>/`。
+-   [x] 推荐 branch：`minimap/<mission-short-id>/<agent>/<workstream>`。
+-   [x] Executor 的 `cwd` 必须是对应 Run 的 Worktree。
+-   [x] 禁止多个顶层写 Run 使用同一个工作目录。
+-   [x] 只读 Run 可以使用受控只读路径，但必须明确记录其访问范围。
+-   [x] Worktree 创建、删除和恢复操作具备幂等性。
+-   [x] 处理路径已存在、branch 已存在、base commit 失效、Git
     锁文件、仓库冲突等异常。
--   [ ] 处理 Windows 路径长度、空格、特殊字符和权限问题。
--   [ ] 对符号链接、Junction 和仓库外路径引用执行安全检查。
--   [ ] 对 submodule / Git LFS 等能力明确支持范围；未支持时在 Preflight
+-   [x] 处理 Windows 路径长度、空格、特殊字符和权限问题。
+-   [x] 对符号链接、Junction 和仓库外路径引用执行安全检查。
+-   [x] 对 submodule / Git LFS 等能力明确支持范围；未支持时在 Preflight
     中阻止或警告。
 
 ### 5.3 Run 结束快照与提交要求
 
--   [ ] Run 结束记录 HEAD、changed files、diff stat、untracked
+-   [x] Run 结束记录 HEAD、changed files、diff stat、untracked
     files、dirty 状态和日志。
--   [ ] 记录 Run 的 base commit、head commit 和 branch。
--   [ ] 写入型 Run 交付时必须提供可追溯的 commit 或受控快照。
--   [ ] 进入 Synthesis 前检查 Worktree 是否仍有未提交修改。
--   [ ] 若存在未提交或未跟踪文件，按策略要求 Agent 补交、人工处理或标记
+-   [x] 记录 Run 的 base commit、head commit 和 branch。
+-   [x] 写入型 Run 交付时必须提供可追溯的 commit 或受控快照。
+-   [x] 进入 Synthesis 前检查 Worktree 是否仍有未提交修改。
+-   [x] 若存在未提交或未跟踪文件，按策略要求 Agent 补交、人工处理或标记
     Run 不可合成。
--   [ ] 检查改动文件是否全部位于授权范围。
--   [ ] 检查敏感文件、凭证文件和禁止修改路径。
--   [ ] 记录 commit 与 Run、Workstream、Agent Profile 的 provenance。
--   [ ] 不自动删除未验收 Worktree。
--   [ ] 定义保留期限、手动清理和安全清理规则。
+-   [x] 检查改动文件是否全部位于授权范围。
+-   [x] 检查敏感文件、凭证文件和禁止修改路径。
+-   [x] 记录 commit 与 Run、Workstream、Agent Profile 的 provenance。
+-   [x] 不自动删除未验收 Worktree。
+-   [x] 定义保留期限、手动清理和安全清理规则。
 
 ### 5.4 Integration Worktree
 
--   [ ] Synthesis 使用独立 integration worktree。
--   [ ] 从 Mission base commit 创建 integration branch。
--   [ ] 按 Plan 依赖拓扑顺序集成 Run commit。
--   [ ] 选择明确且可重复的 merge / cherry-pick 策略，并写入 ADR。
--   [ ] 记录每个 Run commit 到 integration commit 的 mapping。
--   [ ] 集成失败时保留现场和失败日志。
--   [ ] 支持回滚 integration worktree 到最近一个成功集成点。
--   [ ] 不将 Integration Worktree 的修改直接写回用户主工作区。
--   [ ] 未经用户接受，不合并主分支或执行发布。
+-   [x] Synthesis 使用独立 integration worktree。
+-   [x] 从 Mission base commit 创建 integration branch。
+-   [x] 按 Plan 依赖拓扑顺序集成 Run commit。
+-   [x] 选择明确且可重复的 merge / cherry-pick 策略，并写入 ADR。
+-   [x] 记录每个 Run commit 到 integration commit 的 mapping。
+-   [x] 集成失败时保留现场和失败日志。
+-   [x] 支持回滚 integration worktree 到最近一个成功集成点。
+-   [x] 不将 Integration Worktree 的修改直接写回用户主工作区。
+-   [x] 未经用户接受，不合并主分支或执行发布。
 
 **阶段验收：** 三个写 Run 不共享工作目录；每个 Run
 的修改可独立查看、测试和追溯；集成失败不会污染用户主工作区。

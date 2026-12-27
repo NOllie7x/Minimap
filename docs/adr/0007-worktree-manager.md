@@ -1,0 +1,135 @@
+# ADR-0007：Worktree Manager、结束快照与独立集成
+
+> 状态：阶段 4 已实施，等待原生 Codex 独立复验
+>
+> 日期：2026-12-27
+>
+> 起点：`d5263078fae6bb669286e3c00bf15681ccb3b966`
+>
+> Schema：v12 最小增量
+>
+> 关联：[阶段 4 实施报告](../worktree-manager-report.md)、[ADR-0001](0001-mission-core-decisions.md)、[ADR-0005](0005-mission-planning-command-authority.md)
+
+## 背景
+
+v11 已记录 Agent Run 的单一路径、分支、base/head 和摘要，但阶段 4 还需要证明：
+
+- 哪次数据库操作拥有一个 Git 外部资源，Git 已经成功而数据库尚未提交时如何恢复；
+- 同路径目录重建、Git common-dir 替换、Junction、外部对象库和悬空管理指针；
+- Run 结束后不可变的提交链、文件范围、敏感路径和可交付证据；
+- 独立 Integration Worktree、批准拓扑顺序、逐提交 mapping、冲突现场和回滚点。
+
+仅在现有 `workspace_summary_json` 中追加 JSON 无法解决并发唯一性、跨重启所有权恢复和不可变历史，因此增加 Migration 12。
+
+## 决策
+
+### 1. 增加最小 v12；不改写 v1～v11 事实
+
+v12 新增七张表：
+
+- `mission_git_bindings`：冻结主仓库 realpath、目录 inode/birthtime、Git common-dir 身份、受管根身份、默认/当前分支、精确 Mission base、Git 版本和 Preflight 摘要。
+- `worktree_operations`：记录外部 Git 操作的幂等键、请求摘要、资源键、意图、租约、结果和失败证据。
+- `managed_worktrees`：记录 Run/Integration/Rollback 目录所有权、路径、branch、基线与真实目录/Git 管理目录身份。
+- `run_snapshots`：保存不可变提交链、diff、状态、范围/敏感检查、日志摘要、provenance 和验证状态。
+- `integration_bindings`：保存完整集成或前驱集成点的代次、活动状态、最近成功提交和证据摘要。
+- `integration_commits`：保存源提交到 Integration 提交的一一映射。
+- `integration_checks`：保存固定受信命令在工作树内的检查事实。
+
+已发布 v1～v11 迁移不修改。`runMigrations()` 默认仍构造历史 v11，调用方显式请求 `through: 12`；服务端启动请求 v12。`schema.sql` 保留 v11 历史快照，v12 由迁移安装。
+
+### 2. 主仓库、受管根与实际 Worktree 是三个不同对象
+
+- `missions.workspace_root` 是经服务端授权并规范化的主仓库顶层。
+- 受管根由 `MINIMAP_WORKTREE_ROOT` 或 `DATA_DIR/worktrees` 派生，必须在主仓库外，且不得包含数据库、凭证、备份或其他保留区。
+- 写 Run 目录为 `<worktree-root>/<encoded-mission>/<encoded-run>`；Integration 和 rollback 使用独立节点。
+- ID 段包含稳定摘要，避免大小写碰撞、保留名、路径穿越和机器语言差异。
+- branch 为 `minimap/<mission-short>/<agent>/<workstream>-<run-unique>` 或等价的 Integration 专用前缀。
+
+主仓库与 linked worktree 都同时保存真实路径与文件系统身份。读取时联查 `git worktree list`、Git top-level、绝对 git-dir、common-dir、branch、HEAD、索引/工作树状态；任一侧不对称或指向外部对象源即拒绝写入。
+
+### 3. 客户端不能指定写目录或 Git 身份
+
+- 新 `prepare-workspace` 只接受 `missionId`、`runId`、`expectedVersion` 和幂等键。
+- 路径、branch、base 和仓库身份均由服务端从当前批准 Plan、Task、Run/Attempt、Profile/Workstream 和 Mission 绑定派生。
+- 旧 `bind-workspace` 在启用 Worktree Manager 的生产路径中拒绝路径、branch、base 请求字段；未启用 Manager 的纯领域夹具保留为兼容测试入口。
+- 只读 Run 必须记录访问根、工具、读写范围和网络模式，且保持 `workspace_mode=read_only`。
+
+### 4. Preflight 在 Mission 启动和批准转 running 前执行
+
+Preflight 依次验证：Git 绝对可执行路径、最低版本和命令能力、主仓库顶层、非裸仓库、common-dir、安全本地配置、对象来源、精确 base commit/tree、默认引用、dirty 分类、受管根重叠、可写探针、磁盘空间和 unsupported checkout 特性。
+
+- `submodule/gitlink`、Git LFS 指针/LFS filter、自定义 `filter` 和 `working-tree-encoding` 本批阻断。
+- 主工作区 dirty 默认拒绝，不提供客户端绕过。
+- 默认分支只取可验证的 `refs/remotes/origin/HEAD`；不知道就不猜 `main`，必须显式冻结 base commit。
+- Git 命令固定参数、`shell:false`、环境白名单、禁交互/网络，覆盖 hooks、fsmonitor、签名、editor、credential helper 和危险 local config。
+- 异步 Git 检查完成后，写事务再次核对 Mission/Plan/Decision 版本、状态与证据绑定；Git 失败不会消费审批或生成 Task。
+
+### 5. 写 Run 的准备、派发和启动共用同一证据
+
+- 创建意图和资源所有权先进入短 SQLite 事务，Git 在事务外执行，完成后条件更新 Run、Managed Worktree、Operation 与事件。
+- 同键异参拒绝；异键同路径/ref 只允许一个效果；竞争失败方不删除胜者资源。
+- 执行前检查 Run 状态、版本、依赖、权限、Profile、预算、租约代际和有效 Worktree 身份。
+- 凭据解析和 Adapter preflight 前、Adapter preflight 后、发许可前、发许可后调用适配器前均重新验证。
+- Adapter/Observer 的回调不能扩大写根；产物路径继续使用同一有效权限交集和受管实际目录。
+- SQLite 不能覆盖“最后一次文件系统检查到创建进程”之间的宿主机竞态；该残余窗口要求在启动前阻断并记录为未消除边界，不能据此声称绝对 TOCTOU 安全。
+
+### 6. 结束快照、交付资格和独立验证相互分离
+
+- 仅在确认停止或可信退出后记录 `final` 快照；未确认停止只写 `observation`，不释放 `uncertain` 名额。
+- 快照合并 base→HEAD 的提交链、每提交改动、提交 diff stat、索引/工作树 diff、未跟踪文件、dirty、事件日志摘要、执行日志引用、范围和敏感路径检查。
+- 合并提交、分叉、基线非祖先、空提交、截断、超出 Workstream/Profile 权限交集、敏感或禁止路径均不能成为可交付快照。
+- 快照本身不执行 `add`、`commit`、`stash`、`clean` 或删除。
+- 独立验证结果与 Run 终态、`run_snapshots.verification_status` 和事件在同一 SQLite 事务提交。
+- 通过验证且可交付的前驱 Task 才可置为 `done` 并解析依赖；这只建立后继可执行资格，不自动创建后继 Run、不验收 Mission。
+- Integration 消费前再次核验快照、目录身份、HEAD、branch、clean 和状态摘要，过期证据拒绝。
+
+### 7. 依赖基线按批准图求传递前驱
+
+- 依赖来自当前批准 Plan，不接收调用方提供的子集、路径或 OID。
+- 前驱集合为目标的全部传递前驱，顺序取批准拓扑序中的相对位置。
+- 无前驱 Run 绑定 Mission base；有前驱 Run 绑定一个 `scope=predecessors`、已通过受信步级检查的独立 Integration 提交。
+- 前驱未齐、Run 未完成/未验证、快照过期、基线冲突或检查缺失时，后继 Task 保持 waiting，不能派发或启动。
+- 前驱集成点只作为后继 Run 的冻结基线；Mission base 不变，完整集成仍复核整张 Plan 图和所有 Workstream。
+
+### 8. Integration 顺序来自已批准 Plan，策略固定为逐提交 cherry-pick
+
+消费时重新验证：
+
+- 当前批准 Plan 的 project/mission/plan id、version、hash；
+- 当前 validator 结果、证据 fingerprint、完整依赖图与 Task/Profile 归属；
+- `validationResult.topology.order`、重新计算拓扑序与 `plan.integration_order` 三者一致。
+
+同层顺序取已批准拓扑序中的位置，不按 Task ID、完成时间、请求排列或随机批次重排。
+
+对每条 Run 仅应用其“自身 base→交付 HEAD”的线性提交范围；不接受 merge、分叉或空提交。每个源提交用 `cherry-pick --no-commit` 应用，再用固定 `commit-tree` 元数据创建 Integration 提交，提交正文写入 integration、workstream、run、snapshot、source commit 和 sequence。Git 成功而 mapping 事务失败时，重开后以父提交、树、trailer 和当前操作证据对账；无法证明则转人工。
+
+### 9. 冲突、回滚和检查
+
+- 真实 Git 冲突停止后续步骤，保留工作树冲突、失败路径、源提交和最后成功点；失败提交不得记为成功。
+- 回滚从 `last_success_commit`（首步失败时为 Mission base）创建新的受管目录和 branch，核验树后原子把旧 binding 置为 `superseded` 并切换新活动 binding；旧冲突现场不删除。
+- 回滚新 binding 保留 Mission base，并复制已证明位于成功点之前的 mapping；重试时跳过这些同源提交，避免重复应用。
+- 检查只来自进程内受信固定注册：绝对 executable、固定 args、`shell:false`、最小环境、超时和输出上限；不读取仓库自报的 package script 作为任意命令。
+- 缺少步级检查时不得形成前驱启动资格；完整集成完成 Git 集成但缺少最终检查时保持 `pending_verification`。Git 成功不推导产品通过。
+
+### 10. 清理必须显式、可审计且保守
+
+- 本批不自动删除未验收或已验收 Worktree；默认无限保留，`retention_until` 仅作为提示字段。
+- 清理必须提供当前 Mission 已批准的 `final_acceptance` 或 `synthesis_exception` Decision。
+- 清理前拒绝活动租约、`starting/running/uncertain`、活动 Integration 或 mapping 引用；复验目录/Git 身份，并要求包含 ignored 文件在内完全干净。
+- 不使用 `git worktree remove --force`。普通移除成功后，branch 默认保留；只有 Decision 明确 `deleteBranches=true` 时，才以期望 OID 条件删除。
+- 清理操作幂等；重复不会删除其他资源或创建第二个物理效果。
+
+## Schema 约束与并发语义
+
+- 操作幂等键在 Mission + actor 下不区分操作类型唯一，跨操作复用返回 `IDEMPOTENCY_KEY_CONFLICT`。
+- 活动路径/branch、Managed Worktree 资源和 Integration 活动作用域均有唯一索引。
+- Operation/Managed Worktree 身份字段、Snapshot 证据、Integration mapping/check 历史使用触发器保护不可变或合法状态转换。
+- 每个外部 Git 操作通过短租约认领；活跃租约不可被另一调用方抢占。旧进程租约到期后，同键或启动恢复按完整匹配证据补记。
+
+## 明确限制
+
+- 不实现阶段 5 调度器或常驻 Supervisor；本批只提供可调用的受信准备、复核和 Integration 能力。
+- 不支持 checkout 会执行外部程序或改变对象来源的配置、submodule、Git LFS、自定义 filter、working-tree encoding 和仓库外对象库。
+- 不自动解决语义冲突，不合并主分支，不 Push，不执行发布，不改写 Mission 验收状态。
+- 生产 Integration 检查注册为空，因此 Git 集成只能保持 `pending_verification`；阶段 8 必须注入项目受信检查后才能把集成结果标为已验证。
+- 真实 Provider、外部 MCP、原生 Subagent 和阶段 5 常驻进程不在本批授权内。

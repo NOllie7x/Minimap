@@ -12,7 +12,7 @@ Minimap 是供开发者与编程代理协作的本地任务工作台。它把任
 
 ## Runtime 能力矩阵
 
-v0.3 子阶段 2.1 已建立后端 Runtime 能力矩阵。当前登记 16 项能力，每项分别保存官方文档证据与实际探测证据，并只以 `supported`、`unsupported`、`unknown` 表示结论；缺少文档、只有接口探测、证据冲突或 Runtime 版本变化都不会被当成支持。Agent Profile 不能自行提供探测结果，创建 Run 时会在事务中复核能力指纹并固化不可变快照。Schema 仍为 v11，该功能没有数据库迁移，也不改变旧 API、Worker 和 MCP 调用方式。
+v0.3 子阶段 2.1 已建立后端 Runtime 能力矩阵。当前登记 16 项能力，每项分别保存官方文档证据与实际探测证据，并只以 `supported`、`unsupported`、`unknown` 表示结论；缺少文档、只有接口探测、证据冲突或 Runtime 版本变化都不会被当成支持。Agent Profile 不能自行提供探测结果，创建 Run 时会在事务中复核能力指纹并固化不可变快照。该功能本身没有数据库迁移；阶段 4 的最小 Worktree 持久化将生产 Schema 增至 v12，并保持 v1～v11 与旧 API、Worker 和 MCP 调用兼容。
 
 ```powershell
 npm run runtime:matrix
@@ -67,7 +67,7 @@ Run 覆盖 pending、queued、claimed、starting、running、waiting_input、blo
 
 首次独立复验在 `3a4f99d` 上得到外部定向场景 5/17；首次返修 `4cae1b3` 后外部只读脚本 17/17。第二次独立复验 W01～W15 原为 6/15，`b2443d8` 修复后为 15/15。第三次独立复验 X01～X13 原为 7/13，`b125ac1` 修复后为 13/13。第四次复验新增 Y01～Y09 原为 5/9，`e79ffa2` 修复内置 API 超时反证覆盖后为 9/9，V、W、X 继续保持 17/17、15/15、13/13，完整回归保持 31/31。该结果是实施者定向返修自测，仍等待首席架构师独立复验，不等同于产品验收。
 
-生产 Adapter 注册表继续为空、真实模型调用预算为 0；本阶段不包含自动调度循环、常驻 Run Supervisor、Worktree Manager、SSE 或前端。
+生产 Adapter 注册表继续为空、真实模型调用预算为 0；阶段 3 不包含自动调度循环、常驻 Run Supervisor、Worktree Manager、SSE 或前端。Worktree Manager 已由下一节所述的阶段 4 单独交付。
 
 ```powershell
 npm run run:lifecycle:test
@@ -76,6 +76,30 @@ npm run run:joint:test
 ```
 
 详见 [Agent Run 生命周期与恢复报告](docs/run-lifecycle-recovery-report.md)和 [ADR-0006](docs/adr/0006-run-lifecycle-and-recovery.md)。
+
+## Worktree Manager、结束快照与独立 Integration
+
+v0.3 阶段 4 已交付可调用的 Git Preflight、写 Run 独立 Worktree、结束快照、安全清理和独立 Integration Worktree。生产 Schema 以最小增量 v12 增加 `mission_git_bindings`、`worktree_operations`、`managed_worktrees`、`run_snapshots`、`integration_bindings`、`integration_commits` 和 `integration_checks`；已发布迁移不改写，旧数据库可升级，`schema.sql` 继续保留 v11 历史快照并由迁移安装 v12。
+
+Mission 开始规划和批准转 running 前会校验主仓库顶层、真实目录/common-dir 身份、Git 版本与必要命令、精确 base commit、dirty 分类、受管根可写性与空间、外部对象来源及危险配置。主工作区 dirty 默认拒绝；受管根不得位于主仓库内或覆盖数据库、凭证等保留区。本批阻断 submodule/gitlink、Git LFS、自定义 filter 和 working-tree encoding。
+
+写 Run 的目录、branch 和冻结基线只由服务端从批准 Plan、Task、Run/Attempt、Profile/Workstream 与 Mission Git 绑定派生。客户端不能再选择写路径、branch 或 base。创建、派发、领取、凭据读取、Adapter preflight 前后、发许可前后和回调均复用同一实际目录/Git 管理目录身份；Junction、同路径重建、Git 管理指针错配或仓库外对象库会阻止写入。SQLite 操作意图与 Git 外部效果分开提交，Git 成功后数据库失败可在重开后按完整匹配证据补记；无法证明的半成品保留待人工处理，不删除或覆盖。
+
+确认停止后的 Run 会形成不可变快照，记录 base/HEAD/branch、逐提交改动、diff stat、索引/工作树状态、未跟踪文件、dirty、脱敏事件日志、范围和敏感路径检查及 Plan/Task/Run/Attempt/Profile/repository provenance。快照不执行 add、commit、stash 或 clean；未确认停止只写 observation，不释放 uncertain 名额。提交为空、merge/分叉、越出批准范围、含敏感路径或在快照后继续修改的工作树都不能进入 Synthesis。
+
+依赖 Workstream 的后续 Run 使用冻结的“前驱集成点”基线。服务端从当前批准 Plan 求全部传递前驱，按批准拓扑序在独立目录准备并运行受信步级检查；前驱未齐、快照过期或检查缺失时后继保持 waiting。完整 Integration 消费时重验当前批准 Plan、hash、完整图、validator 证据和三处拓扑顺序，按批准顺序逐提交 cherry-pick 每条 Run 自身基线的线性提交，记录源→集成 commit/tree mapping。冲突、检查失败和数据库提交失败保留现场；回滚会新建受管恢复目录、保留原冲突目录并原子切换活动指针，再从最近成功点继续。
+
+清理默认保留全部 Worktree，只有当前 Mission 已批准的验收或处置 Decision 才可显式清理；活动租约、恢复、Integration 引用、dirty 或 ignored 文件都会阻止清理，且不使用 `--force`。生产 Integration 检查注册当前为空，因此 Git 集成成功也只保持 `pending_verification`，不会推导产品通过，不会合并主分支、Push 或改写 Mission 验收状态。
+
+```powershell
+npm run worktree:preflight:test
+npm run worktree:manager:test
+npm run worktree:snapshot:test
+npm run worktree:integration:test
+npm run worktree:joint:test
+```
+
+详见 [阶段 4 实施报告](docs/worktree-manager-report.md)和 [ADR-0007](docs/adr/0007-worktree-manager.md)。阶段 4 结果仍为实施者自测，等待原生 Codex 独立复验。
 
 ## 环境与启动
 
@@ -90,6 +114,8 @@ node server/index.js
 
 数据默认位于 `var/minimap.db`。首次启动会从 `var/minimap.json` 导入项目、任务与活动。可以用 `MINIMAP_DATA_DIR` 或 `MINIMAP_DB_FILE` 指定数据库位置，用 `PORT` 和 `HOST` 修改监听设置。
 
+Worktree 使用受信绝对 Git 路径 `MINIMAP_GIT_EXECUTABLE`。受管根可用 `MINIMAP_WORKTREE_ROOT` 指定，默认是 `DATA_DIR/worktrees`；若该路径位于目标主仓库内，Preflight 会明确拒绝并提示改到仓库外。未配置 Git 时普通读取仍可用，但 Mission/Integration 写入路径失败关闭。
+
 ## 当前功能
 
 - 项目和任务创建、查询、筛选，以及项目私有可见性和成员角色。
@@ -103,6 +129,8 @@ node server/index.js
 - 默认关闭的原生 Subagent 策略、深度/并发/总数/工具/预算限制、聚合可观测性与单 Agent 兼容。
 - Windows DPAPI 安全凭证引用、路径/Junction 包含检查、命令与高风险操作授权、Mission Run 的 MCP/HTTP 授权及拒绝审计。
 - Mission execution Run 生命周期：有效策略绑定、Lease/Generation、等待输入、显式 Retry、独立验证、保守取消和 uncertain 人工退休。
+- 受信 Git Preflight、每个写 Run 的唯一 Worktree/branch、前驱集成基线与独立 Integration Worktree。
+- Run 不可变结束快照、commit mapping、冲突保留、集成回滚、受信检查、验收后安全清理与 v12 崩溃恢复。
 - Worker/服务重启分类、只读 Git 工作区观察、受管根诊断、随机 ownership token 核验，以及 Windows CLI Job Object 的父/子/孙进程树停止确认。
 - API、MCP 和 Worker 支持 OIDC Bearer JWT、JWKS 缓存、issuer/audience 和过期时间校验。
 - 浏览器支持 OIDC Authorization Code + PKCE 登录、签名 HttpOnly 会话和退出登录。
@@ -204,8 +232,12 @@ API 前缀为 `/api/v1`。常用路由：
 | GET | `/api/v1/projects/{prefix}/missions/{missionId}` | 读取 Mission、Plan、Decision、Task 与依赖 |
 | POST | `/api/v1/projects/{prefix}/missions/{missionId}/commands/{command}` | 经白名单命令启动规划、提交/审查/批准 Plan、阻塞/恢复、取消或处理 Decision；不接受任意目标状态 |
 | POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs` | 为当前批准 Plan 下 ready Task 创建 execution Run；拒绝历史证据、旧 Profile、未解依赖和重复 Attempt |
-| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/commands/{bind-workspace\|enqueue\|claim\|completion-request\|deliver-input\|verify\|retry\|cancel}` | 白名单 Run 命令；按当前操作者角色、Lease 代际、版本、Decision 与幂等回执执行 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/commands/{prepare-workspace\|enqueue\|claim\|completion-request\|deliver-input\|verify\|retry\|cancel}` | 白名单 Run 命令；路径与 branch 由服务端派生，按角色、Lease 代际、版本、Decision 与幂等回执执行 |
 | GET | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/lifecycle-status` | 从持久化状态、退出事件、取消、验证与失败策略重建 Run 视图 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/integration/prepare` | 复核当前批准 Plan 与全部交付证据，准备或复用独立 Integration Worktree |
+| GET | `/api/v1/projects/{prefix}/missions/{missionId}/integration/{integrationId}` | 读取 Integration 状态、commit mapping 与受信检查 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/integration/{integrationId}/rollback` | 从最近成功点创建恢复 Worktree 并切换活动指针，保留原冲突现场 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/worktrees/{workspaceId}/cleanup` | 按已批准验收/处置 Decision 显式清理；拒绝活动引用、dirty 和 ignored 文件 |
 | POST | `/api/v1/projects/{prefix}/missions/{missionId}/recovery/{scan\|inspect\|diagnose\|retire}` | 运行期恢复扫描、观测、诊断与精确决定后的 uncertain 显式退休；不会启动新进程 |
 
 本地开发版用 `x-minimap-actor` 请求头区分主体，`local-dev` 是开发管理员。该身份机制不提供登录或可信身份校验；不要直接暴露到公网或共享网络。正式多人部署前必须接入 OIDC/可信网关身份、CSRF 与速率限制，并完成权限和部署审查。
@@ -214,10 +246,10 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收、Mission 规划治理、Agent Run 生命周期、恢复和联合验收等 31 组测试；Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、19 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行原有 31 组回归，以及 Worktree Preflight、Manager、Snapshot、Integration 和联合验收 5 组阶段 4 专项，共 36 组；前 31 组保持原有覆盖，新增专项只使用隔离临时 SQLite 与真实临时 Git 仓库。Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、19 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 
 `npm run benchmark:hydrate` 使用独立临时数据库运行 `hydrateState()` 性能基线，不纳入默认 `npm test`；报告见 `docs/hydrate-benchmark-report.md`。
 
-`node tools/data-layer-acceptance-test.mjs` 在临时目录演练 v8 备份升级、决策重试、审批回滚和派发恢复，已纳入 `npm test`。`npm run verify:persistence` 另用 v11 样本验证备份、还原、全部 20 张表的摘要和约束。两项均不读写默认业务库。详见 [v0.3 数据层验收报告](docs/mission-data-layer-acceptance.md) 和[已关闭的增量持久化重构](docs/adr/0002-incremental-persistence.md)。
+`node tools/data-layer-acceptance-test.mjs` 在临时目录演练 v8 备份升级、决策重试、审批回滚和派发恢复，已纳入 `npm test`。`npm run verify:persistence` 保留原 v11 样本的备份、还原、20 张表摘要与约束断言，并追加 v11→v12 升级、重复迁移、7 张新表、18 个不可变/状态守卫触发器、27 张持久化表和备份还原演练。两项均不读写默认业务库。详见 [v0.3 数据层验收报告](docs/mission-data-layer-acceptance.md) 和[已关闭的增量持久化重构](docs/adr/0002-incremental-persistence.md)。

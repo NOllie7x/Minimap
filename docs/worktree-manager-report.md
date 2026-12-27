@@ -1,0 +1,215 @@
+# Minimap v0.3 阶段 4 Worktree Manager 与代码隔离实施报告
+
+更新日期：2026-12-27
+
+角色：DeepSeek Flash CLI 实施工程师。产品最终验收由产品负责人决定，本报告只记录实施者自测，不代替原生 Codex 独立复验。
+
+## 1. 基线、范围与执行顺序
+
+- 工作根：`D:\Minimap`；分支 `main`。
+- 实施起点：`d5263078fae6bb669286e3c00bf15681ccb3b966`（阶段 3 本地工程验收提交）。
+- 起点代码提交：`e79ffa20b04d6777aa6682856160b6caeac2889d`。
+- 阶段 4 代码与测试提交：`3d69dbcc0eb89077a4ecc6b128c772ade20c4303`。
+- 起点工作树仅有未跟踪的平台讨论文档和 `docs/开发指令/`；本实施不读取、不暂存、不提交私人平台讨论文档，也保持 `AGENTS.md` 与 `docs/开发指令/` 原样。
+- 范围终点：完整实施清单 §5.1～§5.4 的 P01～P09、W01～W11、S01～S10、I01～I09 共 39 项，以及联合项 J01～J05。停在阶段 4，不进入阶段 5、不启动真实模型、不 Push。
+- 执行顺序：先建立 v12 持久化与可信 Git 边界，再依次完成 P、W、S、I，最后完成 J01～J05、文档和全量回归。
+
+### 基线运行记录
+
+| 记录 | 命令 | 退出码 | 实测 |
+| --- | --- | --- | --- |
+| B01 | `npm.cmd test` | 0 | 起点 31/31 套件通过；阶段 3 既有回归完整保留 |
+
+## 2. 设计决定（实现事实）
+
+### 2.1 Schema 选择
+
+v11 已能记录 `agent_runs` 的单一路径、分支、基线、HEAD 和 `workspace_summary_json`，但无法以一次逻辑操作持久表达以下事实：
+
+- Git 外部操作前的意图、请求摘要、所有权与资源唯一性；
+- 主仓库、Git common-dir、受管根和 linked worktree 管理目录的跨重启文件系统身份；
+- 结束快照的不可变证据、验证状态与交付资格；
+- integration branch、每步集成点、commit mapping、失败现场和检查结果。
+
+因此新增最小增量 Migration 12；不修改 v1～v11 事实。旧数据库仍按 v11 建立或读取，调用方明确请求 `through: 12` 时安装 v12。服务端启动请求 v12。新增表为：
+
+- `mission_git_bindings`
+- `worktree_operations`
+- `managed_worktrees`
+- `run_snapshots`
+- `integration_bindings`
+- `integration_commits`
+- `integration_checks`
+
+### 2.2 安全边界
+
+- Git 只通过服务端配置的绝对可执行路径和固定参数数组运行，`shell:false`，环境白名单，禁交互、禁网络协议、禁 hooks/fsmonitor/签名和仓库本地危险配置。
+- 客户端提交的路径、branch、命令、环境、仓库身份、布尔标志均不能授予权限；写 Run 的目录和 branch 由服务端从 Mission 绑定、受管根、Run/Attempt 和 Profile/Workstream 派生。
+- 主仓库与受管根不得互相包含；受管根不得覆盖数据库、凭证等保留路径。
+- 每个写 Run、integration、rollback 目录均有唯一数据库所有权和真实目录/Git 管理目录身份；缺失身份、链接替换、登记不对称或无法确认时拒绝写入并保留现场。
+- SQLite 与 Git 不在同一事务中。短事务记录意图，锁外执行 Git，再以条件更新记录结果、事件与回执；崩溃后只对完全匹配的意图补记，歧义转人工。
+
+## 3. 进度总览
+
+| 分段 | 范围 | 状态 |
+| --- | --- | --- |
+| P | P01～P09 | 实施者自测通过，等待独立复验 |
+| W | W01～W11 | 实施者自测通过，等待独立复验 |
+| S | S01～S10 | 实施者自测通过，等待独立复验 |
+| I | I01～I09 | 实施者自测通过，等待独立复验 |
+| R4-A01/A02 | 依赖基线与批准顺序补充 | 已并入 W、I03～I05、J02 |
+| J | J01～J05 | 实施者自测通过，等待独立复验 |
+
+39 个清单项均已完成本地实现与实施者自测。另有 R4-A01/A02 补充约束和 J01～J05 联合检查单独计数，不冲抵或增加原清单项。产品验收与原生 Codex 独立复验尚未进行。
+
+## 4. P · Git Preflight
+
+实现入口：`server/git-runtime.js`、`server/worktree-manager.js`、`server/mission-governance-service.js`、`server/repository.js`。
+
+专项：`tools/worktree-preflight-test.mjs`，命令 `npm.cmd run worktree:preflight:test`。
+
+| 编号 | 状态 | 实现与预期 | 实测证据 / 限制 |
+| --- | --- | --- | --- |
+| R4-P01 | 通过 | Mission `start-planning` 与批准前读取并规范化仓库；不存在、普通文件、裸仓库、父仓库内普通子目录均在任何 Mission/Plan/Task 写入前拒绝。 | 正例返回真实顶层；负例 HTTP 类状态 409；拒绝后 Mission/Plan/Task 仍为 `1/0/0`。 |
+| R4-P02 | 通过 | 实际执行 `git --version`、`--list-cmds=main`，探测 `worktree/status/diff/cherry-pick`；缺失、超时、无效/不可执行路径返回稳定错误。 | 实测 Git 2.56.1；缺命令 409、超时 504、缺可执行 503。 |
+| R4-P03 | 通过 | `path.resolve`/`realpath`、目录 inode/birthtime、盘符大小写与跨卷判断；相对路径、Junction、同路径重建拒绝。 | `..` 别名归一到真实顶层；跨盘不存在路径拒绝；Junction 与受管仓库重建由身份差拒绝。 |
+| R4-P04 | 通过 | 记录主仓库/common-dir 身份、可验证 `refs/remotes/origin/HEAD` 默认分支、当前分支、精确 base OID 及来源；默认未知不猜 `main`。 | 实测默认 `main`、当前 `feature`、base 来源 `mission.base_commit`；批准前主分支漂移不改冻结基线。 |
+| R4-P05 | 通过 | `status --porcelain=v2 -z` 分类 clean/staged/unstaged/untracked/conflict，不修改主区 HEAD/文件。 | 五种真实仓库均得到对应分类；冲突仓为 1 个 conflict，HEAD 不变。 |
+| R4-P06 | 通过 | dirty 默认拒绝且无客户端绕过；批准前新变脏在事务外 Preflight 失败，旧审批/Plan/Task/绑定/文件/索引保持。 | 真实 dirty 批准返回 409 `WORKSPACE_NOT_CLEAN`；Decision 仍 pending、Plan 仍 valid，所有相关表计数不变。 |
+| R4-P07 | 通过 | base 解析为精确 commit，再校验对象类型、tree 与祖先/交付链可用性。 | 正例记录完整 base/tree；不存在对象与 blob 均返回 `BASE_COMMIT_UNAVAILABLE`。 |
+| R4-P08 | 通过 | 校验受管根与仓库/保留路径不重叠，独占创建探针并删除；观测卷可用空间，阈值取 `max(256 MiB, 2%)` 或显式服务端配置。 | 正例真实磁盘可写；注入 999B/阈值 1000B 返回 507 `LOW_SPACE`，写探针 false 返回 `WRITE_DENIED`。 |
+| R4-P09 | 通过 | 派生 ID 带稳定摘要，branch/ref 校验覆盖穿越、保留名、尾点/lock、选项样式和大小写；受管根重叠、危险 local config、attributes filter 拒绝。 | 8 组恶意 ID 无大小写碰撞；`--upload-pack`、`../`、`*.lock` 拒绝；本地 fsmonitor 与 filter 在命令执行前拒绝，无标记文件产生。 |
+
+## 5. W · 独立创建、绑定、恢复
+
+实现入口：`server/worktree-manager.js`、`server/mission-run-lifecycle-service.js`、`server/mission-run-launcher.js`、`server/dispatch-repository.js`、`server/mission-run-recovery.js`。
+
+专项：`tools/worktree-manager-test.mjs`，命令 `npm.cmd run worktree:manager:test`。
+
+| 编号 | 状态 | 实现与预期 | 实测证据 / 限制 |
+| --- | --- | --- | --- |
+| R4-W01 | 通过 | 每个写 execution Run 在 DB 中唯一占用 Managed Worktree 与 branch；Retry 生成新 Run/Attempt 与新资源，旧资源保留。 | 真实失败 Attempt 与 Retry 得到两个路径/branch、两个 `managed_worktrees`，旧目录与旧 branch 均存在。 |
+| R4-W02 | 通过 | 按 `<worktree-root>/<encoded-mission>/<encoded-run>` 派生；编码对恶意 ID 稳定且大小写无碰撞。 | 实测派生目录父级为编码 Mission、叶为编码 Run；P09 覆盖 8 组碰撞/穿越输入。 |
+| R4-W03 | 通过 | branch 使用 `minimap/<mission-short>/<agent>/<workstream>-<run-unique>`；同 Agent/Workstream 的 Retry 不复用 ref。 | 两个 Attempt 的 branch 不同且均不存在于既有 branch；实际成功绑定由 `git worktree list` 确认。 |
+| R4-W04 | 通过 | Adapter 只接收服务端绑定路径；启动前、Adapter preflight 后、许可前、许可后均复核同一目录/Git 身份。 | 真实 Node 子进程读取 `cwd`、`git top-level`、HEAD、branch，全部与绑定一致；J04 覆盖回调中替换拒绝。 |
+| R4-W05 | 通过 | 路径/branch/资源唯一索引与 Operation 活跃租约共同仲裁；失败方不发许可、不删除胜者。 | 两个独立 SQLite 连接竞争同一 Run，恰一成功、一 `WORKTREE_RECOVERY_REQUIRED`；形成一个物理 Worktree/绑定。 |
+| R4-W06 | 通过 | 只读 Run 持久记录根、工具、读写范围、网络模式，且不能通过准备接口升级写入。 | 记录 root、`tools=[read_file]`、`writeScope=[]`；升级请求返回 `READ_ONLY_REQUIRED`，Run 仍 `read_only`。 |
+| R4-W07 | 通过 | Operation 先记意图并占资源，Git 后条件提交；Git 成功、DB 失败保留 `git_applied` 并允许原键对账；清理重放不重复删除。 | 注入 `run.worktree_ready` 事件失败后 Git 目录存在、Run 未绑定、Operation `git_applied`；去故障后原键变 `committed`，仅一个物理目录。 |
+| R4-W08 | 通过 | 处理路径/branch 已存在、Git ref 锁、登记残缺；拒绝时保留外来对象并给出错误。 | 路径冲突/ branch 冲突分别返回 `PATH/BRANCH_CONFLICT`；ref lock 返回 `GIT_LOCKED`；异分支同名登记保留并转人工恢复。 |
+| R4-W09 | 通过 | 支持合法空格、中文与特殊路径；在宿主安全长度阈值前拒绝过长派生路径。 | 实测 `路径 空间 #1` 成功创建；另一真实根派生长度 258 大于限制 240，在 Git 前拒绝。OS ACL 拒绝由写探针注入覆盖，未修改系统 ACL。 |
+| R4-W10 | 通过 | 每层防链接/Junction；保存并比较实际 Worktree 目录与 Git admin 目录身份；拒绝 same-path rebuild、管理指针错配、外部对象库。 | 真实 Junction、目录移走重建、`.git` 指针改到外部均拒绝；`objects/info/alternates` 外部来源在 W10 反例拒绝。 |
+| R4-W11 | 通过 | P 阶段统一阻断 submodule/gitlink、`.gitmodules`、LFS 指针/配置、自定义 filter 与 working-tree encoding。 | 真实 gitlink 仓库与 LFS pointer 仓库均返回 `WORKSPACE_UNSUPPORTED_CONTENT`，Worktree 表为 0。 |
+
+依赖规则另实现在 `server/integration-manager.js#preparePredecessorBaseline` 和生命周期验证事务：只有快照交付且验证通过的前驱才会置 Task `done`、解析依赖；缺少前驱时后继 Task 为 waiting，且不能创建/准备写 Run。
+
+## 6. S · 结束快照与交付资格
+
+实现入口：`server/worktree-manager.js`、`server/mission-run-launcher.js`、`server/mission-run-lifecycle-service.js`、`server/mission-run-recovery.js`、`server/dispatch-repository.js`。
+
+专项：`tools/worktree-snapshot-test.mjs`，命令 `npm.cmd run worktree:snapshot:test`。
+
+| 编号 | 状态 | 实现与预期 | 实测证据 / 限制 |
+| --- | --- | --- | --- |
+| R4-S01 | 通过 | 最终快照记录 base→HEAD 每提交、changed files、三份 diff stat、untracked、dirty、状态摘要、脱敏事件日志与 logRef。 | 两次真实提交快照含 2 commits、2 changed files、11 条日志；无 untracked、dirty=false，证据摘要写入不可变表。 |
+| R4-S02 | 通过 | 冻结 base/head/branch；detached、branch 漂移、非祖先或不相关历史不可交付。 | detached 复核拒绝；重写无关闭提交后生成快照为 `BASE_NOT_ANCESTOR`、`not_deliverable`。 |
+| R4-S03 | 通过 | 写交付只消费已验证 linear commit chain 或受控最终快照；无提交保留诊断，绝不自动 add/commit。 | 双提交链可交付；取消后零提交快照为 `NO_COMMITTED_DELIVERY`，HEAD 不变。 |
+| R4-S04 | 通过 | Integration 消费前重新核对绑定目录、HEAD、branch、clean 与状态摘要，快照后变化使证据过期。 | 快照后新增文件时 `assertDeliverableRun` 返回 `WORKTREE_NOT_CLEAN`，未创建 Integration。 |
+| R4-S05 | 通过 | staged、unstaged、untracked、真实冲突均标记不可合成，保留文件，不 stash/clean/delete。 | 三种 dirty Run 均 `DIRTY_WORKTREE` 且文件仍在；真实 merge conflict 保留 1 个冲突，交付状态 `not_deliverable`。 |
+| R4-S06 | 通过 | 逐提交检查授权范围，不仅检查最终树；覆盖越界后再还原。 | Run 先提交 `outside.txt` 再删除，最终树干净但快照仍为 `SCOPE_VIOLATION`。 |
+| R4-S07 | 通过 | 禁止路径优先并扫描敏感文件/凭证路径；不把文件内容写入事件或 SQLite。 | `.env` 提交得到 `SENSITIVE_PATH`；数据库文件与 WAL 中检索假密钥内容为 0 命中。 |
+| R4-S08 | 通过 | 快照冻结 Plan/version/hash、Task、Workstream、Run/Attempt/generation、Profile 版本/快照摘要、repository/workspace 与 base。 | 实测全部字段与当前批准记录一致；Integration 再校验并拒绝漂移。 |
+| R4-S09 | 通过 | 任何自动路径都不删除未验收目录；Integration 成功也不删除源 Run Worktree。 | 完成 Run 被完整集成后源目录仍存在，Managed 状态保持 `snapshot_ready`/`preserved`。 |
+| R4-S10 | 通过 | 默认无限保留；`retention_until` 仅提示。显式清理需已批准 Decision、无活动租约/恢复/Integration、身份与 clean（含 ignored），不使用 `--force`；branch 默认保留，显式时 CAS 删除。 | ignored 文件与活动 Lease 均拒绝；clean 后目录移除、branch 按策略保留或条件删除；同键/异键重放不重复删除。 |
+
+## 7. I · 独立 Integration Worktree
+
+实现入口：`server/integration-manager.js`、`server/worktree-manager.js`、`server/index.js`。
+
+专项：`tools/worktree-integration-test.mjs`，命令 `npm.cmd run worktree:integration:test`。
+
+| 编号 | 状态 | 实现与预期 | 实测证据 / 限制 |
+| --- | --- | --- | --- |
+| R4-I01 | 通过 | Integration 使用独立目录、branch、generation、Operation 和管理目录身份，不复用主区或 Run 区。 | `git worktree list` 与真实 cwd 确认 Integration 目录独立于 main、A、B；branch 与 Run 不同。 |
+| R4-I02 | 通过 | branch 只从冻结 Mission base 创建；主分支前进不改变起点，base 对象丢失/不可用拒绝。 | 主区新增提交后 Integration 首父仍为 Mission base；P 阶段对象/提交反例与 Identity 检查阻断失效基线。 |
+| R4-I03 | 通过 | 消费时重验当前批准 Plan、hash、完整图、validator 证据和三处 topology；同层取批准拓扑位置，不重排。 | `B,A → C` 得到 `B,B,A,C`，`B,A → C` 双前驱得到 `B,B,A,C`；伪造 `runOrder` 在 Git 前 400。 |
+| R4-I04 | 通过 | 固定逐提交 cherry-pick；拒绝 merge/分叉/空提交/不明分叉，重复证据复用同一效果。 | 4 个真实源提交逐一生成为线性 Integration 提交；每步父提交、tree、source/patch 与顺序均核对。 |
+| R4-I05 | 通过 | mapping 记录 source、before、integration commit、tree、sequence、Run/Workstream；Git 成功/DB 失败可凭 trailer+mapping 对账。 | 4/4 mapping 完整；J03 注入 mapping COMMIT 失败后关闭/重开 SQLite，从 Git HEAD trailer 恢复 1 条 mapping 并完成。 |
+| R4-I06 | 通过 | 真实 Git 冲突停止后续步骤，保留冲突树、冲突路径、失败源提交和最后成功点；不标成功。 | Integration 层真实 Git 冲突夹具保留 `src/b/output.txt`、冲突 mapping 与目录；主区/源 Run 不变。 |
+| R4-I07 | 通过 | 从最后成功 OID 新建恢复目录/branch，核验树后原子切换；原现场保留，重复回滚复用，重试跳过已包含 mapping。 | 首步检查失败从 Mission base 恢复；A 后冲突从 A 恢复；旧目录始终存在，同请求只一个 rollback 目录，重试完成。 |
+| R4-I08 | 通过 | 不写回主区，仅产生受管 refs、必要公共 Git 对象与 worktree 登记。 | 比较主区 HEAD、当前 branch ref、index、文件内容树摘要、status：集成前后完全一致。 |
+| R4-I09 | 通过 | 服务不接受调用方目标分支、接受标记、OID/子集；不合并 main、不 Push、不改 Mission 状态。 | 伪造 `runOrder` 等字段 400；主分支 ref 未变，Mission 仍 running/未验收。 |
+
+### R4-A01/A02 追加证据
+
+- A01 验证入口在 `validateApprovedPlan`：当前批准 Plan、version/hash、validator v2.2 证据、完整图、Task/Profile 归属，以及 `validationResult.topology.order === plan.integration_order` 全部一致后才创建资源。
+- A02 传递前驱按批准拓扑相对顺序筛选，不按 Task ID 重排；`B,A → C` 的前驱 mapping 为 `B,B,A`，C 自身 Run base 是该 completed predecessor integration commit。
+- C Run 的增量只包含 C 自身 base→HEAD；最终完整 Integration 仍应用 `B,B,A,C`，最终树与 C 工作树 HEAD tree 相同。
+- 前驱未齐时 C Task 保持 waiting；A、B 交付后依赖边解析且 C 转 ready；重放前驱基线只返回同一 Integration；前驱快照变脏时新基线请求被 `WORKTREE_NOT_CLEAN` 拒绝且旧 mapping/成功点不变。
+
+## 8. J · 联合验收
+
+实现：`tools/worktree-joint-test.mjs`，命令 `npm.cmd run worktree:joint:test`。
+
+| 编号 | 状态 | 实测 |
+| --- | --- | --- |
+| R4-J01 | 通过 | 3 个写 Run 经受信服务同时启动并在 Adapter 屏障汇合；真实 child process 读取各 `cwd/top/HEAD/branch`；三个目录互不可见，各自提交/验证后按 `A,B,C` 集成，最终 Integration 树含全部输出。 |
+| R4-J02 | 通过 | 覆盖单/双前驱、前驱未齐、前驱齐备、重放、前驱失效、多提交、批准顺序 `B,A,C`、真实 Integration 层冲突、回滚到 A 点和重试完成；逐例核对 Task/依赖、基线、树、mapping、许可与主区摘要。 |
+| R4-J03 | 通过 | 同键/异键并发 Integration、并发清理、独立连接仲裁、Git 成功后 mapping DB COMMIT 故障与关闭/重开 SQLite 对账；同资源只有一个 binding、Worktree 或清理效果。 |
+| R4-J04 | 通过 | Adapter preflight 内替换在发许可前拒绝；verifier 回调末尾替换在写验证结果前拒绝；Integration 应用边界替换在 mapping 前拒绝；清理前替换在删除前拒绝；相关文件摘要和外置目标未变。绑定后替换和同路径重建见 W10。 |
+| R4-J05 | 通过 | 自审第 1 轮从 HTTP/受信上下文追至 Git/SQLite，验证伪造路径、Worker 角色与成功后 dirty 重放；第 2 轮保留跨模块组合回归：Windows 长路径 range 参数、rollback 后重复同源提交、ignored 状态解析、跨操作幂等键与操作状态转换等发现均已形成回归。 |
+
+## 9. 关键失败复现、修复与回归
+
+| 发现 | 复现与影响 | 修复与保留回归 |
+| --- | --- | --- |
+| Windows 长 Worktree 路径下 `base..head` range 被 Git 当路径并报 `Filename too long` | J04 长目录中快照 `rev-list base..head` 退出 128，真实退出事实被保留但快照失败。 | 改用独立 `HEAD ^BASE` 参数；S03 零提交跳过 rev-list，P/I/J 长/普通路径回归均通过。 |
+| rollback 后重试把已集成提交当空提交 | J02 冲突回滚后，新 binding 从 last-success 目录继续，但未保留此前 mapping，重试 A 得到 `EMPTY_OR_UNPROVEN_COMMIT`。 | rollback 新 binding 保留 Mission base，并复制成功点之前的 applied mapping；重试只应用剩余源提交，J02 恢复完成。 |
+| `git status --ignored=all` 不受支持 | S10 ignored 文件探测得到 Git 退出 128，可能错误放宽/阻断清理。 | 改为 `--ignored=traditional`；ignored 文件被识别并拒绝清理，移除后才成功，回归保留在 S10。 |
+| observation 快照尝试写 `deliverable` | 未确认停止 Run 的 observation 触发 v12 insert guard，快照失败。 | observation 强制 `STOP_NOT_CONFIRMED`/`not_deliverable`，只记观测且不释放 uncertain 名额。 |
+| 清理活动/失败 Worktree 状态转换被旧 guard 拒绝 | S10 取消后清理触发 `invalid managed worktree transition`，删除已发生但 DB 不能记结果。 | 仅允许经清理事务验证后的 `active/failed → cleaned`，仍保留不可逆身份字段和 no-delete 守卫。 |
+| prepare 成功后 dirty 状态重放失败 | `execution_commands` 存的是 `body` 摘要，Manager 重放按 `parameters` 摘要比较，合法重放误报冲突。 | 两处统一为同一 `requestHash`；J05 在 main dirty 时原键重放返回原回执且不再访问 Git。 |
+| 跨操作复用幂等键仍可产生第二类效果 | 原唯一键含 operation kind，create 键可用于 cleanup。 | v12 对 `(project,mission,created_by,idempotency_key)` 全局唯一，`getOperationByKey` 比较 kind；J05 清理被 `IDEMPOTENCY_KEY_CONFLICT` 拒绝并保留目录。 |
+| 不同 key 并发 Integration 误进入同一 prepared 资源 | J03 失败方作为 recover 操作重复 `worktree add` 并报 Git branch 已存在。 | 只允许原操作租约或 rollback 后 `integrating` 安全恢复；transient `prepared` 的异键并发稳定返回 `INTEGRATION_ALREADY_ACTIVE`。 |
+
+## 10. 命令与退出码
+
+| 记录 | 命令 | 退出码 | 实测 |
+| --- | --- | --- | --- |
+| B01 | `npm.cmd test`（实施起点） | 0 | 31/31 套件，阶段 3 基线通过 |
+| C01 | `npm.cmd run worktree:preflight:test` | 0 | P01～P09 + W11，9 个主题全部通过 |
+| C02 | `npm.cmd run worktree:manager:test` | 0 | W01～W11 通过，含 2 独立连接竞争和 DB 故障恢复 |
+| C03 | `npm.cmd run worktree:snapshot:test` | 0 | S01～S10 通过，含真实 merge conflict 与安全清理 |
+| C04 | `npm.cmd run worktree:integration:test` | 0 | I01～I09 + R4-A01/A02 通过 |
+| C05 | `npm.cmd run worktree:joint:test` | 0 | 最终代码上 J01～J05 全部通过；含 J04 清理前替换和 J05 两轮自审回归 |
+| C06 | `npm.cmd run verify:persistence` | 0 | 原 v11 演练继续通过；v11→v12、27 表、18 个 v12 触发器、备份恢复全通过 |
+| C07 | `npm.cmd run mission:governance:test` | 0 | Mission 规划治理 HTTP/服务/独立连接全部通过 |
+| C08 | `npm.cmd run run:lifecycle:test`、`run:recovery:test`、`run:joint:test` | 0 / 0 / 0 | 生命周期 8 行、恢复 7 行、联合 19 行继续通过；HTTP Artifact 用例使用 v12 受管工作区 |
+| C09 | `npm.cmd test` | 0 | 最终 36/36 套件完成；原 31 组完整保留，新增 5 组 Worktree 专项全部通过 |
+| C10 | `npm.cmd run runtime:matrix -- --json` | 0 | 原 3 行 × 16 项保持不扩大；仅既有 Codex `mcp_config` 为 supported |
+| C11 | 四份外部阶段 3 只读脚本 | 0 / 0 / 0 / 0 | SHA-256 全部匹配；V 17/17、W 15/15、X 13/13、Y 9/9，共 54/54 |
+| C12 | `npm.cmd run runtime:adapter:test`、`runtime:security:test` | 0 / 0 | Adapter 5 行、安全 6 行通过；生产 Adapter 为空、真实凭证未使用 |
+
+## 11. 未验证项、残余风险与边界
+
+- 39/39、R4-A01/A02 和 J01～J05 是本地实施者自测；原生 Codex 独立复验和产品最终验收仍需另行完成。
+- 文件系统检查到 Adapter 真正创建进程之间仍是 SQLite 事务之外的最终竞态窗口；当前只把窗口压缩到许可前最后一次身份复核并在发现替换时进入 uncertain，不能声称宿主机 TOCTOU 被完全消除。
+- Windows 真实 Junction、同路径目录重建和长/Unicode 路径已实测；普通文件符号链接仍受本机策略限制，沿用阶段 3 的“Junction 真实 + 符号链接替身”证据边界。
+- Git 外部效果与 SQLite 仍非单事务；已覆盖 Git 成功后事件/mapping 失败、重开原键对账和文件系统无效果/歧义分类，进程在外部 Git 内部任意指令处被强杀的每种中间状态仍需独立故障注入复核。
+- 生产 Integration 检查注册为空，生产结果只能 `pending_verification`；阶段 8 才可注入项目受信 test/build/lint 命令并执行完整验证。
+- 生产 Adapter 注册表保持空、独立 verifier 保持 null；真实 Provider、远端停止、外部 MCP、原生 Subagent 未启动、未验证。
+- 未实现阶段 5 调度器/常驻 Supervisor、完整 API/UI、语义冲突处理、自动发布或主分支合并；本批停在阶段 4。
+
+## 12. 最终回归补记
+
+2026-12-27 在最终代码上完成以下复跑：
+
+- `npm.cmd test` 退出码 0：注册 36、完成 36。原阶段 3 的 31 组全部执行未删减；新增 `worktree:preflight:test`、`worktree:manager:test`、`worktree:snapshot:test`、`worktree:integration:test`、`worktree:joint:test` 5 组全部完成。
+- `worktree:joint:test` 单独以 npm 命令重跑退出码 0：J01～J05 全通过，J03 异键竞争稳定为 `INTEGRATION_ALREADY_ACTIVE`，J04 额外覆盖清理前路径替换，J05 两轮自审回归保留。
+- `mission:governance:test` 退出码 0；`run:lifecycle:test`、`run:recovery:test`、`run:joint:test` 分别退出 0；`runtime:adapter:test`、`runtime:security:test` 分别退出 0。
+- `verify:persistence` 退出码 0：保留 v11→v11 20 表演练；v11→v12、重复迁移、7 张新表、18 个 v12 守卫触发器、27 张表的备份与恢复摘要一致，完整性 ok，外键违规 0。
+- `runtime:matrix -- --json` 退出码 0：仍为 3 行 × 16 项，未新增 supported 声明。
+- 四份外部只读脚本 SHA-256 与上批记录全部一致，原样执行均退出 0：`R35-independent-v1.mjs` 17/17、v2 15/15、v3 13/13、v4 9/9，共 54/54；没有修改、复制或暂存外部脚本。
+- `git diff --check` 在待提交代码与测试、暂存区、实际起点到最终 HEAD 均通过；工作区只保留用户原有平台讨论文档和受保护的开发指令目录未跟踪。
+- 代码与测试提交为 `3d69dbcc0eb89077a4ecc6b128c772ade20c4303`；本报告、ADR、README 与清单在独立文档提交中交付。最终文档提交哈希由聊天交付信息给出，不回写文档以免产生自引用。
+
+最终结果仍是阶段 4 实施者自测，等待原生 Codex 独立复验与产品负责人最终验收。
