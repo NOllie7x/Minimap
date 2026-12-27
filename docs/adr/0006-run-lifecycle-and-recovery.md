@@ -4,7 +4,7 @@
 >
 > 日期：2026-12-27
 >
-> 起点：`e2bfca1`；首次独立复验基线 `3a4f99d`；首次返修代码 `4cae1b3`；第二次复验基线 `9798681`；第二轮返修代码 `b2443d8`；Schema v11
+> 起点：`e2bfca1`；首次独立复验基线 `3a4f99d`；首次返修代码 `4cae1b3`；第二次复验基线 `9798681`；第二轮返修代码 `b2443d8`；第三次复验基线 `d19b071`；第三轮返修代码 `b125ac1`；Schema v11
 >
 > 关联：[Run 生命周期与恢复报告](../run-lifecycle-recovery-report.md)、[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §4.4–§4.5、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)
 
@@ -151,6 +151,17 @@ helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时
 7. 最终 `recordRunVerification` 写事务接收服务端生成的 `verificationBaseline`，在更新 Artifact 前重新比对 Run 版本/状态、Attempt、generation、Dispatch、退出事件和持久 Artifact 集合摘要。回调期间 Artifact 集合或验证状态漂移、或者已有非 pending Artifact，拒绝整个事务；状态、Artifact 验证、事件和回执继续原子提交/回滚。
 8. 文件系统到数据库提交之间的跨系统 TOCTOU 无法由 SQLite 消除；本阶段不宣称跨系统原子或 OS 沙箱，阶段 4 Worktree Manager 才负责更强的工作区身份创建与隔离绑定。
 
+### 14. 第三次独立复验后的结算一致性与启动前工作区根
+
+1. `stopConfirmed` 只按显式输入解释，不再在统一错误中默认合成 false。`timed_out/crashed/exited` 携带显式 `stopConfirmed:false` 或非 true 值时保持 uncertain；字段缺省的 X04/W05 已确认终止正例保持失败关闭。`exited` 必须有服务端启动确认，没有 `onStarted` 的 X03 进入 uncertain 并保留恢复决定，不调用需要 running 的终态命令，不伪造 `started:true`。
+2. Adapter 正常返回与抛出异常共用同一结果分类。错误优先保留显式停止反证、身份、用量、日志与首因；不确认启动时只走 `recordRunLaunchFailure`/uncertain，不伪造退出事件。
+3. 用量事件始终按原幂等键完整入账一次并按 Run/Mission 预算计算。预算超限作为 `budgetExceeded` 结构化详情附加；仅当不存在更强首因时才生成 `BUDGET_EXHAUSTED` 失败结论。超时、取消、已有错误或确认取消不能被迟到用量覆盖，未来启动仍受累计用量门禁约束。
+4. `recordRunExit` 的非零退出由同一数据库事务结算为 `failed/closed/EXECUTOR_EXIT`；Launcher 响应依据实际结算结果返回相同 `runState`、`dispatchStatus`、退出码、`failureCode`、失败策略和稳定错误。`EXECUTOR_EXIT` 进入 Runtime 错误 taxonomy。重放仍复用许可回执，不创建新执行。
+5. 终态/uncertain 数据库写入失败时不得描述为已持久化。能转 uncertain 则转；若 uncertain 也失败，响应返回 `stateRecorded:false` 并读取真实当前 Run/Dispatch 状态，保留原始写入失败作为响应错误。
+6. `inspectRunWorkspaceRoot()` 成为绑定、Launcher preflight 和独立验证共用的根规则：Mission 根/工作区必须真实存在、为目录、绑定词法路径等于真实路径；可写 Run 不能使用 Mission 根；任何根 Junction/链接重定向在调用 Adapter 前拒绝。只读 Run 继续允许 Mission 根。
+7. 绑定阶段对可写 execution Run 使用共享根规则并映射为 `PATH_OUTSIDE_WORKSPACE`。Launcher 在访问凭证和调用 Adapter preflight 前执行首次检查；异步 preflight 结束后、发放 `launchGranted` 前再次检查并比较根目录 `dev/ino/mode/birthtimeNs`，因此 X11 在 preflight 前零调用拒绝，preflight 内同路径换目录允许 preflight 调用一次但许可/启动/execute 均为 0。
+8. preflight 后复核到 `beginRunLaunch`/物理启动仍有最后 TOCTOU 窗口，跨重启的同路径目录持久身份留给阶段 4/5；本轮不以提示词、时间等待或关闭 Adapter 代替结构性检查。
+
 ## 被拒绝的方案
 
 - **把任务写入权限直接传给 Run**：Profile 的全部权限可能远大于单个 Workstream；拒绝。执行策略必须取交集。
@@ -166,6 +177,9 @@ helper 由系统内置 .NET `csc.exe` 从仓库常量源码编译到独立临时
 - **把 `started/running/unknown` 或 Adapter 函数返回当作进程结束**：拒绝。没有停止证据就进入 uncertain，保留名额与恢复路径。
 - **相信 verifier 自报通过即可越过当前目录和文件身份**：拒绝。拟通过结果必须重新证明根、父目录、文件和摘要未变。
 - **在 SQLite 写事务里读取大文件或等待外部 verifier**：拒绝。文件基线消费在事务外，事务内只复核可序列化的数据库身份与摘要基线。
+- **将显式 `stopConfirmed:false` 当作最终停止，或把缺省字段默认成 false**：拒绝。显式反证保持 uncertain，缺省按既定终态契约单独判断。
+- **用迟到用量或预算超限覆盖已锁定的超时、取消或错误首因**：拒绝。用量完整入账并另列超限，不制造第二次结算或绕过累计预算。
+- **仅在验收阶段拒绝 Mission 根或重绑定工作区**：拒绝。绑定、凭证/Adapter preflight 前和发许可前共享同一根规则与目录身份检查。
 
 ## 后果
 

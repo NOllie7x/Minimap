@@ -1,6 +1,6 @@
 # Minimap v0.3 阶段 3.4–3.5 Agent Run 生命周期与重启恢复报告
 
-**当前结论（第二次独立复验定向返修开发自测，等待独立复验）：** 阶段起点为 `979868134630af2ffb040fb0d01c95907b2675ff`。首席架构师在 V01～V17 已通过的基础上，新增 W01～W15 后从 `6/15` 定位到 F“Adapter 非终态/失败状态被误写为正常待验收退出”和 G“验证前后工作区及产物归属证据失效”两个 P1 问题。返修代码提交为 `b2443d8b6837a69fb50a43150b7f9bfe008de7fa`，修后原样外部脚本 V01～V17 为 `17/17`、W01～W15 为 `15/15`，`npm.cmd test` 保持 31/31。首次返修 `4cae1b3b24cc5d6d0db823bd92a2d1d9172fe09c` 与 A～E 历史保留在第十一节；本结论仍只是实施者自测，不等同于架构师独立复验或产品验收。真实模型、真实外部 MCP、原生 Subagent、生产 Adapter/verifier 和远端 Runtime 停止均未验证。
+**当前结论（第三次独立复验定向返修开发自测，等待独立复验）：** 第三轮起点为 `d19b07115de0a3154e4c91803b7125f2311c23a8`。架构师确认 V 17/17、W 15/15、全量 31/31 后，新增 X01～X13 得到 `7/13`，将剩余问题归为 H“Adapter 最终证据、持久化与响应不一致”和 I“启动前工作区根规则与验收不一致”。返修代码提交为 `b125ac1d9bf1985a6097363248c9310766abffa0`，修后三份外部脚本分别 V 17/17、W 15/15、X 13/13，完整回归保持 31/31。第一、二轮 `4cae1b3`、`b2443d8` 历史仍保留在第十一、十二节；本结论只是实施者自测，不等同于架构师独立复验或产品验收。真实模型、真实外部 MCP、原生 Subagent、生产 Adapter/verifier 和远端 Runtime 停止均未验证。
 
 Schema 保持 v11，没有新迁移。生产 Adapter 注册表仍为空，生产独立 verifier 仍为 `null`，本轮真实模型、真实外部 MCP、原生 Subagent 和真实人工审批调用次数为 0。所有测试只使用临时数据库、临时工作区、回环 HTTP、可控 Node 子进程、测试矩阵或确定性替身。
 
@@ -403,3 +403,98 @@ git diff --check e2bfca1..b6811ce
 - 生产 Adapter 继续为空、生产 verifier 继续不可用，真实 Provider 认证/限流/超时/预算、真实外部 MCP、真实原生 Subagent、真实远端取消/停止、真实 Session 重连均未执行。
 - 文件系统校验与数据库提交之间仍有剩余 TOCTOU 窗口；后续如需跨系统强一致，必须由阶段 4/5 的工作区身份和 Supervisor 设计明确持久绑定、锁和恢复语义。
 - Windows 文件 symlink 仍受宿主策略限制；Junction、根改名、目录替换和回调竞态均已实际覆盖。Stage 4 Worktree Manager、Stage 5 Scheduler/Run Supervisor、Stage 8 真实 Worker 接线不因本轮自测自动启用。
+
+## 十三、第三次独立复验与 H、I 定向返修
+
+### 13.1 基线与外部脚本
+
+- 第三次复验基线：`d19b07115de0a3154e4c91803b7125f2311c23a8`；代码提交：`b125ac1d9bf1985a6097363248c9310766abffa0`；文档提交为本报告提交后的最终 HEAD。
+- 环境：Windows / Node.js `v24.18.0` / npm `11.16.0` / Git `2.56.1.windows.1`；Schema 保持 v11，无新迁移。
+- `R35-independent-v1.mjs` SHA-256 `74E178E230F16151EAFEA10B9D21EE28AEC0ADB5BED219C9825060568B368FB5`：修后 `17/17`，退出码 0。
+- `R35-independent-v2.mjs` SHA-256 `D97392CD20CE703A0DF2F116AB29CBFFC39F815717D8C1D3DFE6328976E68738`：修后 `15/15`，退出码 0。
+- `R35-independent-v3.mjs` SHA-256 `B72A20050AC980CDEF4C653A83ABD3C0C39D579B4FAF22064D8EC07AF7AE48F6`：修前 `7/13`（6 项失败，退出码 1），修后 `13/13`（失败 0，退出码 0）。
+- H、I 仅是返修分组名，不改变原 L01～L12/H01～H08/J01～J10 清单计数；生产 Adapter 仍为空、生产 verifier 仍为 `null`，未启动阶段 4。
+
+### 13.2 H：统一执行证据、持久化与响应
+
+实现入口：
+
+- `server/run-lifecycle-policy.js: classifyAdapterOutcome`：显式 `stopConfirmed:false` 现在优先于 `timed_out/crashed/exited` 的表面终态；缺省 `stopConfirmed` 不再被合成为 false，W05 的无反证失败保持可用，X04 的已确认停止和 X05 的未确认停止分别结算。`exited` 还必须有服务端启动确认，否则保持 uncertain。
+- `server/mission-run-launcher.js`：Adapter 返回对象与抛出异常两条路径共用同一结果分类；错误详情不再覆盖显式停止反证。未启动、启动确认缺失、确认写失败、已启动后自报 `failed_to_start` 均按真实启动证据处理，响应 `started` 不再把 X03 写成已确认启动。
+- 用量事件继续按原幂等键写入一次并按 Run/Mission 预算计算；超限改为附加 `budgetExceeded` 结构化详情，不覆盖已锁定的 `RUN_TIMEOUT`/`RUN_CANCELLED` 等首因。仅超限仍进入 `BUDGET_EXHAUSTED` 失败，X06 的持久化与响应首因均保持 `RUN_TIMEOUT`。
+- 非零退出由 `recordRunExit` 按实际事务结果返回 `failed/closed`；新增稳定 `EXECUTOR_EXIT` taxonomy，响应同时返回退出码、`failureCode`、失败策略与一致状态，不再固定写 `blocked`。
+- 终态数据库写入失败时转保守 uncertain；若 uncertain 写入也失败，`stateRecorded:false` 并读取当前已持久化 Run/Dispatch 作为响应状态，不把未提交结果描述为已持久化。重放继续复用原许可回执，不重复执行或新增事件。
+
+### 13.3 I：启动前共享工作区根规则
+
+实现入口：
+
+- `server/run-verification-evidence.js: inspectRunWorkspaceRoot/sameRunWorkspaceRoot` 从验证专用检查抽取为纯根规则：Mission 根和 Run 工作区必须存在、为目录、词法路径等于当前真实路径；可写 Run 不得等于 Mission 根；Worktree 及其父路径不得经 Junction/链接指向其他目录。
+- `server/mission-run-lifecycle-service.js: bindWorkspace` 在绑定前读取当前 Run 和 Mission，对可写 execution Run 拒绝共享 Mission 根，映射为稳定 `PATH_OUTSIDE_WORKSPACE`（详情含 `RUN_ROOT_SHARED`），不产生派发、许可或 Adapter 调用。
+- `server/mission-run-launcher.js: preflight/launch` 在访问凭证和调用 Adapter `preflight` 前执行第一次根检查；异步 preflight 返回后、`beginRunLaunch` 写启动许可前再次检查，并比较目录 `dev/ino/mode/birthtimeNs` 身份。X11 的领取后 Junction 重绑定在 Adapter preflight 前拒绝；preflight 回调内同路径换新目录时允许 preflight 已调用 1 次，但许可、启动事件和 execute 均为 0。
+- `run-verification-evidence` 的验证和 Artifact 归属继续复用同一根规则；只读验证 Run 允许 Mission 根正例。未把文件 I/O 放入 SQLite 事务，也未宣称消除 preflight 后到物理启动之间的最后竞态。
+
+### 13.4 X01～X13 修前 / 修后逐项结果
+
+| 编号 | `d19b071` 修前 | `b125ac1` 修后 | 入口与仓内回归 | 数据库 / 外部动作 / 残余 |
+| --- | --- | --- | --- | --- |
+| X01 | 通过：正常 API 无退出码，`blocked/exited` | 保持；API `exitCode:null` 仍待验收 | `classifyAdapterOutcome`；H-X01 | Adapter 调用 1、退出事件 1、恢复决定 0 |
+| X02 | 失败：DB 已 `failed/closed/EXECUTOR_EXIT`，launch 返回 `blocked` | 响应和状态均 `failed/closed`，保留退出码 13、`EXECUTOR_EXIT` 和失败策略 | `recordRunExit` 结算结果 + `clientResult`；H-X02 | 1 Adapter、1 失败退出事件、0 恢复决定、0 验证 |
+| X03 | 失败：漏 `onStarted` 后抛 `RUN_LEASE_NOT_HELD`，DB 留 `starting` | `blocked/uncertain`，响应 `started:false`，`EXECUTION_UNCERTAIN`，恢复决定 1，退出事件 0 | `classifyAdapterOutcome` 启动确认要求 + `markUncertain`；H-X03 | 不伪造启动或退出码，租约/名额保留 |
+| X04 | 通过：超时且 `stopConfirmed:true`，`failed/closed RUN_TIMEOUT` | 保持 | 统一结果分类 + H-X04 | 退出事件 1、恢复决定 0 |
+| X05 | 失败：`stopConfirmed:false` 仍被写成失败关闭 | `blocked/uncertain RUN_TIMEOUT`，详情保留 `stopConfirmed:false`，退出事件 0，恢复决定 1 | 显式停止反证优先；H-X05 | 保留名额；重放/重启不重复调用 |
+| X06 | 失败：超时首因被后报预算覆盖成 `BUDGET_EXHAUSTED` | uncertain，持久化与响应首因均 `RUN_TIMEOUT`，usage 事件 1，`budgetExceeded` 另列 tokens 超限 | 使用量先入账、首因不覆盖；H-X06 内置 `createApiAdapter` | 1 次调用、1 用量事件、1 恢复决定，未绕过预算 |
+| X07 | 通过：单独超限 `failed/closed BUDGET_EXHAUSTED` | 保持；usage 事件 1、退出事件 1 | 预算结论仅在无更强首因时生成；H-X07 | Adapter 调用 1，不重复用量或结算 |
+| X08 | 通过：CLI 无退出码 `blocked/uncertain` | 保持 `EXECUTION_UNCERTAIN`、恢复决定 1 | CLI 退出契约；H-X08 | 退出事件 0，名额保留 |
+| X09 | 通过：独立目录完整启动并验证完成 | 保持：preflight 1、许可 1、调用 1、验证 1、`completed/closed` | 共享根检查 + Launcher + verifier；I-normal | Artifact 1、`run.verified` 1 |
+| X10 | 失败：可写 Run 绑定 Mission 根并执行，actual `.` | 绑定即 `PATH_OUTSIDE_WORKSPACE`；preflight、许可、启动事件和调用均 0 | `bindWorkspace` + 历史绑定 preflight 双检；I-shared 两组 | Run pending、无 Dispatch、无恢复决定 |
+| X11 | 失败：领取后用 Junction 指向同 Mission 兄弟目录，仍 preflight/许可/调用 1 | preflight 前拒绝 `PATH_OUTSIDE_WORKSPACE`，preflight、许可、启动事件、调用均 0 | 共享根检查；I-rebound + I-preflight-swap | 继续 `dispatching/claimed`，不释放或伪造恢复；Junction 仅删链接自身 |
+| X12 | 通过：登记 `sizeBytes` 不符，verify 报 `RUN_VERIFICATION_ARTIFACT_MISMATCH` | 保持，无成功验证 | 既有 G 产物规则 + verifier | 0 `run.verified`、0 verify 回执 |
+| X13 | 通过：回调期间等字节替换，verify 拒绝 | 保持 `RUN_VERIFICATION_ARTIFACT_MISMATCH` | 回调后文件身份/摘要复核 | Artifact 保持 pending，无部分成功 |
+
+### 13.5 新增仓内回归与额外组合
+
+1. `tools/run-lifecycle-joint-test.mjs: adapterSettlementAndUsageConsistencyCase` 输出 H 专项。除 X01～X08 主路径外，矩阵覆盖启动确认有/无、`exited/timed_out/cancelled`、`stopConfirmed:true/false/缺省`、是否超限、正常返回与抛出异常；另覆盖确认取消叠加超限、确认/未确认超时叠加超限、内置 API 超时后迟到普通成功与超限。
+2. H 数据库故障回归分别阻断 `executor.exited`、同时阻断 `run.recovery_required` 和阻断 `recordFailedRun`：验证 transaction 回滚、uncertain 转结算、`stateRecorded:false` 时响应返回真实当前库态，不把未提交状态写成已持久化。
+3. `tools/run-lifecycle-joint-test.mjs: launchWorkspaceRootBoundaryCase` 输出 I 专项：可写 Run 绑定共享 Mission 根、历史绕过绑定进入 Launcher、领取后 Junction 重绑定、preflight 内同路径换新目录、正常独立目录完整验证、只读验证 Run 使用 Mission 根正例。每个拒绝均核对 preflight/调用/许可/启动事件/恢复决定计数和数据库状态。
+
+### 13.6 第三次返修命令记录
+
+| 运行记录 ID | 实际命令 | 代码 / 环境 | 退出码与真实输出摘要 |
+| --- | --- | --- | --- |
+| `R35-R3-AUDIT-V3-BEFORE` | `node R35-independent-v3.mjs` | `d19b071` / Windows / Node 24.18.0 | `1`；`{cases:13, failed:6}` |
+| `R35-R3-AUDIT-V1` | `node R35-independent-v1.mjs` | `b125ac1` / Windows | `0`；`{cases:17, failed:0}` |
+| `R35-R3-AUDIT-V2` | `node R35-independent-v2.mjs` | `b125ac1` / Windows | `0`；`{cases:15, failed:0}` |
+| `R35-R3-AUDIT-V3` | `node R35-independent-v3.mjs` | `b125ac1` / Windows | `0`；`{cases:13, failed:0}` |
+| `R35-R3-LIFE` | `npm.cmd run run:lifecycle:test` | `b125ac1` | `0`；8 行 `ok` |
+| `R35-R3-ADAPTER` | `npm.cmd run runtime:adapter:test` | `b125ac1` | `0`；5 行 `ok` |
+| `R35-R3-REC` | `npm.cmd run run:recovery:test` | `b125ac1` / Windows | `0`；7 行 `ok` |
+| `R35-R3-JOINT` | `npm.cmd run run:joint:test` | `b125ac1` | `0`；18 行 `ok`（新增 H、I 两行） |
+| `R35-R3-SEC` | `npm.cmd run runtime:security:test` | `b125ac1` | `0`；6 行 `ok`；宿主策略拒绝文件 symlink，Junction 已覆盖 |
+| `R35-R3-GOV` | `npm.cmd run mission:governance:test` | `b125ac1` | `0`；22 行 `ok` |
+| `R35-R3-TEST` | `npm.cmd test` | `b125ac1` / 代码冻结后 | `0`；注册 31 组，31/31 实际完成 |
+| `R35-R3-PERSIST` | `npm.cmd run verify:persistence` | `b125ac1` | `0`；v11→v11、20 表摘要一致、`integrity=ok`、外键违规 0 |
+| `R35-R3-MATRIX` | `npm.cmd run runtime:matrix -- --json` | `b125ac1` | `0`；3 条目录行 × 16 能力，未扩大真实能力结论 |
+| `R35-R3-GIT-CODE` | `git diff --check d19b071..b125ac1` | 交付代码区间 | `0`；6 文件，`943 insertions, 108 deletions`，无空白错误 |
+| `R35-R3-GIT-DIFF` | `git diff --check` | 文档提交前工作区 | `0`；仅 Git LF/CRLF 提示，无空白错误 |
+| `R35-R3-GIT-CACHED` | `git diff --cached --check` | 文档暂存区 | `0`；仅 Git LF/CRLF 提示，无空白错误 |
+
+### 13.7 实施者自审
+
+| 严重度 | 发现 | 结论 / 修复 |
+| --- | --- | --- |
+| P0 | 未发现可绕过的执行或成功提交路径 | 实施者自审，不替代独立复验 |
+| P1 | 非零退出数据库已失败，响应仍 `blocked`；未确认启动却调用只允许 running 的终态命令 | 响应按实际 `recordRunExit` 结算；`exited` 必须已有服务器启动确认，否则 uncertain |
+| P1 | 显式 `stopConfirmed:false` 被终态名称覆盖，缺省值与 false 混淆 | 仅尊重显式字段；false/非 true 优先 uncertain，缺省不合成，W05 正例保留 |
+| P1 | 迟到用量超限覆盖更早的 `RUN_TIMEOUT`；取消/超时与超限并发可能错误改判 | 用量只计一次，预算超限作为独立结构化依据；已有 error/超时/确认取消保持首因 |
+| P1 | 绑定和 Launcher 只校验“Mission 内”，可运行在 Mission 根或被 Junction 指向兄弟目录 | 绑定、preflight 前、preflight 后、最终验证共用根规则和目录身份比较；证书访问和 Adapter preflight 位于首次检查之后 |
+| P2 | 数据库终态/uncertain 写失败时，响应容易把未提交结果说成已持久化 | 返回 `stateRecorded:false` 并读取真实当前库态；若已由其他路径落库则如实反映，否则保留 running/starting |
+| P2 | 新增 `EXECUTOR_EXIT` 缺少生命周期错误 taxonomy | 增加稳定类别/可重试性/HTTP 状态并在回归中校验 |
+
+### 13.8 保留限制与收敛
+
+- H、I 已完成本地工程自测，停在 3.5 等待首席架构师复验；不宣称独立验收或产品验收通过。
+- 生产 Adapter 仍为空、生产 verifier 仍为 `null`；真实 Provider、真实外部 MCP、原生 Subagent、真实凭证、真实远端停止和 Session 重连均未执行。
+- preflight 后目录身份复核与 `beginRunLaunch`/物理启动之间仍有最后 TOCTOU 窗口；跨重启的同路径新目录持久身份、完整工作区创建与隔离仍属阶段 4/5，不在本轮伪造为已解决。
+- Windows 文件 symlink 仍受宿主策略限制；真实 Windows Junction、领取后重绑定、preflight 内同路径替换均已覆盖。测试只清理创建的链接自身，未沿链接删除目标。
+- 本轮不启动阶段 4，不修改已发布迁移，不接入真实执行器或 Push。

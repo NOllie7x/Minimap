@@ -59,13 +59,13 @@ npm run mission:governance:test
 
 v0.3 子阶段 3.4–3.5 已把批准 Plan 生成的 Mission Task 接入可调用的 execution Run 服务。新 Attempt 从 Plan、Task、Workstream 与不可变 Profile 快照派生“只收窄”的有效执行策略，以服务端事件固化策略摘要；同键重放不重复许可，异键并发由 SQLite 写锁和条件更新仲裁。
 
-Run 覆盖 pending、queued、claimed、starting、running、waiting_input、blocked/exited、blocked/uncertain 和终态。所有 Adapter 返回值统一经过服务端结果判定：`started/running/unknown` 不是停止证据，缺少可信退出码或终止证据时进入 uncertain；API 可保留无 OS 退出码，CLI 成功必须有整数退出码，明确失败终止或非零退出按既有策略关闭。完成请求不等于验收；只有受信退出事实、当前 Attempt 的必需产物/摘要、工作区证据和独立 verifier 全部通过，才进入 `completed/closed`。生产独立 verifier 尚未接线，因此生产验证返回 `RUN_VERIFIER_UNAVAILABLE`。显式 Retry 创建新 Run ID 并递增 Attempt；取消请求、信号发送和停止确认分开记录，无法确认时保留名额与工作区。
+Run 覆盖 pending、queued、claimed、starting、running、waiting_input、blocked/exited、blocked/uncertain 和终态。所有 Adapter 返回值与抛出异常统一经过服务端结果判定：`started/running/unknown` 不是停止证据，缺少服务端启动确认、退出码或终止证据时进入 uncertain；显式 `stopConfirmed:false` 优先于 `timed_out/crashed/exited` 的表面终态，字段缺省则按既定终态契约判断。API 可保留无 OS 退出码，CLI 成功必须有整数退出码，明确失败终止或非零退出按既有策略关闭，响应、状态查询与数据库结算一致。迟到用量完整入账一次并另列 `budgetExceeded`，不覆盖已锁定的超时、取消或其他首因。完成请求不等于验收；只有受信退出事实、当前 Attempt 的必需产物/摘要、工作区证据和独立 verifier 全部通过，才进入 `completed/closed`。生产独立 verifier 尚未接线，因此生产验证返回 `RUN_VERIFIER_UNAVAILABLE`。显式 Retry 创建新 Run ID 并递增 Attempt；取消请求、信号发送和停止确认分开记录，无法确认时保留名额与工作区。
 
-独立验证前会按 Workstream 收窄后的策略重建工作区和产物归属，拒绝 Mission/Worktree 根链接或换名、父目录 Junction、越界目标、目录替代和规范路径重定向；拟通过结果在 verifier 回调返回后再次核对根、父目录、文件身份与流式 SHA-256 基线。最终验证事务还会复核 Run 版本、Attempt、generation、退出事件和 Artifact 集合摘要，部分更新、回调期间漂移或失败都不会写成成功。文件系统与 SQLite 提交之间的跨系统窗口仍不属于原子事务，真实工作区隔离由后续 Worktree Manager 补强。
+绑定、启动与验证共用同一工作区根规则：可写 Run 必须使用 Mission 根下的独立目录，不得共享根或经 Junction/链接指向其他目录；绑定与 Launcher 在凭证访问和 Adapter preflight 前检查，异步 preflight 后再比较目录身份，发许可前拒绝替换。独立验证前还会按 Workstream 收窄后的策略重建工作区和产物归属，拒绝根换名、父目录 Junction、越界目标、目录替代和规范路径重定向；拟通过结果在 verifier 回调返回后再次核对根、父目录、文件身份与流式 SHA-256 基线。最终验证事务还会复核 Run 版本、Attempt、generation、退出事件和 Artifact 集合摘要，部分更新、回调期间漂移或失败都不会写成成功。preflight 后到物理启动、以及文件系统与 SQLite 提交之间的剩余窗口仍不属于原子事务，真实工作区隔离由后续 Worktree Manager 补强。
 
 服务启动以及显式 `scan`/`inspect`/`diagnose` 会分类未完成 Run、Lease、取消、待验证和 uncertain 记录。恢复候选必须具备同一 host、Run、Attempt、generation、Session、新鲜探测、可恢复协议和 `supports_resume=supported`，且仍只是候选，不会自动重连、自动重试或创建新 Attempt。精确 `run_recovery` Decision 批准后，只有显式 retire 才释放 uncertain 名额。Windows 进程树测试同时保留随机 ownership token 核验和真实 CLI Job Object 端到端边界；Git 观察器仅在显式受信路径下执行只读命令并保留 dirty/untracked 文件。
 
-首次独立复验在 `3a4f99d` 上得到外部定向场景 5/17；首次返修 `4cae1b3` 后外部只读脚本 17/17。第二次独立复验新增 W01～W15 原为 6/15，`b2443d8` 修复 F/G 后 V01～V17 为 17/17、W01～W15 为 15/15，完整回归保持 31/31。该结果是实施者定向返修自测，仍等待首席架构师独立复验，不等同于产品验收。
+首次独立复验在 `3a4f99d` 上得到外部定向场景 5/17；首次返修 `4cae1b3` 后外部只读脚本 17/17。第二次独立复验 W01～W15 原为 6/15，`b2443d8` 修复后为 15/15。第三次独立复验新增 X01～X13 原为 7/13，`b125ac1` 修复 H/I 后 V、W、X 分别为 17/17、15/15、13/13，完整回归保持 31/31。该结果是实施者定向返修自测，仍等待首席架构师独立复验，不等同于产品验收。
 
 生产 Adapter 注册表继续为空、真实模型调用预算为 0；本阶段不包含自动调度循环、常驻 Run Supervisor、Worktree Manager、SSE 或前端。
 
@@ -214,7 +214,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收、Mission 规划治理、Agent Run 生命周期、恢复和联合验收等 31 组测试；Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、16 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵、Profile/Adapter、Subagent、安全凭证、联合验收、Mission 规划治理、Agent Run 生命周期、恢复和联合验收等 31 组测试；Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、18 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 
