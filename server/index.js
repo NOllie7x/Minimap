@@ -19,6 +19,9 @@ import {
 import { createCredentialStore } from './credential-store.js';
 import { runtimeMatrix } from './runtime-catalog.js';
 import { productionAdapters } from './runtime-adapter-registry.js';
+import {
+  createMissionGovernanceService, createTrustedMissionContext
+} from './mission-governance-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.resolve(process.env.MINIMAP_DATA_DIR || path.join(ROOT, 'var'));
@@ -127,6 +130,7 @@ let state;
 let database;
 let repository;
 let missionRunLauncher;
+let missionGovernanceService;
 let stateRecoveryHealthy = true;
 
 function now() { return new Date().toISOString(); }
@@ -486,6 +490,10 @@ async function loadState() {
   try { database.exec('ALTER TABLE tasks ADD COLUMN blocked_by TEXT'); } catch { /* already present */ }
   runMigrations(database);
   repository = createRepository({ database });
+  missionGovernanceService = createMissionGovernanceService({
+    repository,
+    runtimeMatrix
+  });
   missionRunLauncher = createMissionRunLauncher({
     repository,
     runtimeMatrix,
@@ -1448,6 +1456,90 @@ async function route(req, res) {
         artifact,
         request_id: res.requestId
       });
+    }
+    const missionMatch = /^\/api\/v1\/projects\/([^/]+)\/missions(?:\/([^/]+)(?:\/commands\/([^/]+))?)?$/.exec(pathname);
+    if (missionMatch) {
+      const project = projectByPrefix(decodeURIComponent(missionMatch[1]).toUpperCase());
+      if (!checkRead(res, project, subject)) return;
+      const missionId = missionMatch[2] ? decodeURIComponent(missionMatch[2]) : null;
+      const commandName = missionMatch[3] ? decodeURIComponent(missionMatch[3]) : null;
+      const member = membership(project.id, subject);
+      const trustedRole = project.owner === subject ? 'owner'
+        : (['manager', 'admin'].includes(member?.role) ? 'manager' : 'member');
+      const missionContext = createTrustedMissionContext({
+        actor: subject,
+        projectId: project.id,
+        role: trustedRole
+      });
+      if (!missionId && req.method === 'GET') {
+        return send(res, 200, {
+          items: repository.listMissions(project.id),
+          request_id: res.requestId
+        });
+      }
+      if (!missionId && req.method === 'POST') {
+        if (!checkWrite(res, project, subject)) return;
+        const input = await body(req);
+        if (input === null || typeof input !== 'object' || Array.isArray(input)
+            || Object.getPrototypeOf(input) !== Object.prototype) {
+          return error(res, 400, 'INVALID_MISSION', '请求体必须是 JSON 对象');
+        }
+        const mission = missionGovernanceService.createMission(missionContext, input);
+        hydrateStateOrThrow();
+        return send(res, 201, { mission, request_id: res.requestId });
+      }
+      if (missionId && !commandName && req.method === 'GET') {
+        return send(res, 200, {
+          ...missionGovernanceService.readMission(missionContext, { missionId }),
+          request_id: res.requestId
+        });
+      }
+      if (missionId && commandName && req.method === 'POST') {
+        if (!checkWrite(res, project, subject)) return;
+        const commandMap = {
+          'start-planning': (service, context, input) => service.startPlanning(context, input),
+          'reopen-planning': (service, context, input) => service.reopenPlanning(context, input),
+          'submit-plan': (service, context, input) => service.submitPlanDraft(context, input),
+          'propose-plan': (service, context, input) => service.proposePlan(context, input),
+          'review-plan': (service, context, input) => service.reviewPlan(context, input),
+          'request-approval': (service, context, input) => service.requestPlanApproval(context, input),
+          'resolve-approval': (service, context, input) => service.resolvePlanApproval(context, input),
+          'block': (service, context, input) => service.blockMission(context, input),
+          'resume': (service, context, input) => service.resumeMission(context, input),
+          'cancel': (service, context, input) => service.cancelMission(context, input),
+          'enter-synthesis': (service, context, input) => service.enterSynthesis(context, input),
+          'reject-final': (service, context, input) => service.rejectFinalMission(context, input),
+          'expire-decisions': (service, context, input) => service.expireDecisions(context, input),
+          'create-decision': (service, context, input) => service.createHumanDecision(context, input),
+          'resolve-decision': (service, context, input) => service.resolveHumanDecision(context, input)
+        };
+        if (!Object.hasOwn(commandMap, commandName)) {
+          return error(res, 404, 'UNKNOWN_MISSION_COMMAND', '不允许的 Mission 服务命令');
+        }
+        const input = await body(req);
+        if (input === null || typeof input !== 'object' || Array.isArray(input)
+            || Object.getPrototypeOf(input) !== Object.prototype) {
+          return error(res, 400, 'INVALID_MISSION_COMMAND', '命令请求体必须是 JSON 对象');
+        }
+        const idempotencyKey = input.idempotencyKey
+          ?? (req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined);
+        if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+            || idempotencyKey.length > 256) {
+          return error(res, 400, 'INVALID_MISSION_COMMAND', 'Mission 命令需要 idempotencyKey 或 Idempotency-Key');
+        }
+        const commandInput = {
+          ...input,
+          missionId,
+          idempotencyKey,
+          requestId: input.requestId ?? res.requestId
+        };
+        const result = commandMap[commandName](
+          missionGovernanceService, missionContext, commandInput
+        );
+        hydrateStateOrThrow();
+        return send(res, 200, { result, request_id: res.requestId });
+      }
+      return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission 路径不支持该方法');
     }
     if (pathname === '/api/v1/projects' && req.method === 'GET') return send(res, 200, { items: visibleProjects(subject, url.searchParams.get('include_archived') === '1'), request_id: res.requestId });
     if (pathname === '/api/v1/projects' && req.method === 'POST') {

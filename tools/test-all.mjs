@@ -27,7 +27,8 @@ const tests = [
   ['Runtime Profile and Adapter', 'tools/runtime-adapter-test.mjs'],
   ['Runtime Subagent boundary', 'tools/runtime-subagent-test.mjs'],
   ['Runtime security and credentials', 'tools/runtime-security-test.mjs'],
-  ['Runtime joint acceptance', 'tools/runtime-joint-acceptance-test.mjs']
+  ['Runtime joint acceptance', 'tools/runtime-joint-acceptance-test.mjs'],
+  ['Mission planning governance', 'tools/mission-governance-test.mjs']
 ];
 
 for (const [name, script] of tests) {

@@ -15,6 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createExecutionRepository } from './execution-repository.js';
 import { runtimeMatrix, snapshotForRun } from './runtime-catalog.js';
 import {
+  buildAgentProfileSnapshot as buildProfileSnapshot,
   canonicalJson,
   hashMissionPlan,
   hashProjectCharter,
@@ -23,6 +24,10 @@ import {
   normalizeProfileConfig,
   validateProfileConfig
 } from './mission-domain.js';
+import {
+  ACTIVE_MISSION_STATES, PLAN_SCHEMA_VERSION, PLAN_VALIDATOR_VERSION,
+  validatePlannerProfile
+} from './mission-plan-validator.js';
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -213,6 +218,10 @@ const ALL_DECISION_TYPES = new Set(['plan_approval', ...GENERIC_DECISION_TYPES])
 const DECISION_STATUSES = new Set(['pending', 'approved', 'rejected', 'expired', 'cancelled']);
 const RESOLUTION_OUTCOMES = new Set(['approved', 'rejected', 'cancelled', 'expired']);
 const RISK_LEVELS = new Set(['low', 'medium', 'high', 'critical']);
+function identifierValue(value, max = 128) {
+  return typeof value === 'string' && value.length > 0 && value.length <= max
+    && value.isWellFormed() && /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/.test(value);
+}
 
 function repositoryError(status, code, message, details = {}) {
   return Object.assign(new Error(message), { status, code, details });
@@ -416,6 +425,38 @@ function mapMissionRow(row) {
     updatedAt: row.updated_at,
     startedAt: row.started_at ?? null,
     endedAt: row.ended_at ?? null
+  };
+}
+
+function mapMissionTaskRow(row) {
+  return {
+    id: row.id,
+    ticket: `${row.project_prefix}-${row.project_number}`,
+    projectId: row.project_id,
+    projectPrefix: row.project_prefix,
+    projectNumber: Number(row.project_number),
+    recordKind: row.record_kind,
+    title: row.title,
+    brief: row.brief,
+    dri: row.dri,
+    priority: row.priority,
+    dueAt: row.due_at ?? null,
+    currentStep: row.current_step,
+    state: row.state,
+    version: Number(row.version),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    blockedBy: row.blocked_by ?? null,
+    leaseOwner: row.lease_owner ?? null,
+    leaseExpiresAt: row.lease_expires_at ?? null,
+    leaseHeartbeatAt: row.lease_heartbeat_at ?? null,
+    leaseGeneration: Number(row.lease_generation),
+    workspace: row.workspace ?? null,
+    branch: row.branch ?? null,
+    archivedAt: row.archived_at ?? null,
+    missionId: row.mission_id ?? null,
+    workstreamKey: row.workstream_key ?? null,
+    sourcePlanId: row.source_plan_id ?? null
   };
 }
 
@@ -1652,6 +1693,263 @@ export function createRepository({
     });
   }
 
+  function addMissionEvent(uow, {
+    projectId, missionId, type, summary, payload = {}, createdAt = currentTime(),
+    requestId = null, runId = null, source = 'server'
+  }) {
+    const eventId = generatedId('event');
+    const safeType = requireNonEmptyString(type, 'event.type', 'INVALID_MISSION_EVENT');
+    const safeSummary = requireNonEmptyString(summary, 'event.summary', 'INVALID_MISSION_EVENT');
+    const payloadJson = canonicalJson(normalizeJsonObjectInput(payload, 'event.payload', 'INVALID_MISSION_EVENT'));
+    uow.add(
+      `INSERT INTO run_events
+         (id, project_id, mission_id, run_id, type, sequence, source, summary, payload_json, created_at, request_id)
+       SELECT ?, ?, ?, ?, ?, last_sequence + 1, ?, ?, ?, ?, ?
+       FROM (SELECT COALESCE(MAX(sequence), 0) AS last_sequence FROM run_events WHERE mission_id = ?)
+       WHERE last_sequence < 9007199254740991`,
+      [eventId, projectId, missionId, runId, safeType, source, safeSummary, payloadJson,
+        createdAt, requestId, missionId],
+      { assertChanges: 1, assertError: () => repositoryError(409, 'EVENT_SEQUENCE_EXHAUSTED', '无法分配 Mission 事件序号') }
+    );
+    return { id: eventId, type: safeType, summary: safeSummary, createdAt };
+  }
+
+  function missionCommandTransaction(operation, input, actor, work) {
+    requireInputObject(input);
+    const projectId = requireNonEmptyString(input.projectId, 'projectId', 'INVALID_MISSION_COMMAND');
+    const missionId = requireNonEmptyString(input.missionId, 'missionId', 'INVALID_MISSION_COMMAND');
+    const actorName = requireNonEmptyString(actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const idempotencyKey = requireNonEmptyString(input.idempotencyKey, 'idempotencyKey', 'INVALID_MISSION_COMMAND');
+    if (idempotencyKey.length > 256) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', 'idempotencyKey 超过 256 字符');
+    }
+    const requestId = input.requestId ?? null;
+    if (requestId !== null) requireNonEmptyString(requestId, 'requestId', 'INVALID_MISSION_COMMAND');
+    const { actor: _actor, idempotencyKey: _key, requestId: _requestId, ...body } = input;
+    const digest = value => createHash('sha256').update(canonicalJson(value)).digest('hex');
+    const key = 'mission-v1-' + digest([projectId, missionId, idempotencyKey]);
+    let hash;
+    try { hash = digest({ operation, body }); }
+    catch { throw invalidArgument('INVALID_MISSION_COMMAND', 'Mission 命令参数必须是合法 JSON'); }
+    return runTransaction((uow) => {
+      requireProject(projectId);
+      requireMission(projectId, missionId);
+      const prior = database.prepare(
+        'SELECT request_hash, body_json FROM idempotency_keys WHERE key = ? AND actor = ?'
+      ).get(key, actorName);
+      if (prior) {
+        if (prior.request_hash !== hash) {
+          throw repositoryError(409, 'IDEMPOTENCY_KEY_CONFLICT', '相同 Mission 请求键已用于其他操作或内容');
+        }
+        return { ...JSON.parse(prior.body_json), replayed: true };
+      }
+      const result = work(uow, {
+        projectId, missionId, actor: actorName, requestId, now: currentTime()
+      });
+      if (!isJsonObject(result)) throw repositoryError(500, 'INVALID_MISSION_COMMAND', 'Mission 命令必须返回对象');
+      if (typeof result.then === 'function') {
+        throw repositoryError(400, 'ASYNC_MISSION_TRANSACTION_FORBIDDEN', 'Mission 写事务不允许异步回调');
+      }
+      const receipt = { ...result, replayed: false };
+      uow.add(
+        `INSERT INTO idempotency_keys
+          (key, actor, status, body_json, created_at, request_hash, request_id)
+         VALUES (?, ?, 200, ?, ?, ?, ?)`,
+        [key, actorName, canonicalJson(receipt), currentTime(), hash, requestId],
+        { assertChanges: 1 }
+      );
+      return receipt;
+    });
+  }
+
+  function planningState(projectId, missionId) {
+    const projectRaw = database.prepare(
+      'SELECT id, prefix, title, owner, archived_at FROM projects WHERE id = ?'
+    ).get(projectId);
+    if (!projectRaw) throw repositoryError(404, 'PROJECT_NOT_FOUND', '项目不存在', { projectId });
+    const missionRaw = database.prepare(
+      'SELECT * FROM missions WHERE project_id = ? AND id = ?'
+    ).get(projectId, missionId);
+    if (!missionRaw) {
+      throw repositoryError(404, 'MISSION_NOT_FOUND', 'Mission 不存在', { projectId, missionId });
+    }
+    const charterRaw = charterRow(projectId, missionRaw.charter_version);
+    const latestCharterRaw = database.prepare(`
+      SELECT * FROM project_charters WHERE project_id = ? ORDER BY version DESC LIMIT 1
+    `).get(projectId);
+    const profileRows = database.prepare(`
+      SELECT * FROM agent_profiles WHERE project_id = ? ORDER BY id ASC
+    `).all(projectId);
+    return {
+      projectRaw,
+      project: {
+        id: projectRaw.id,
+        prefix: projectRaw.prefix,
+        title: projectRaw.title,
+        owner: projectRaw.owner,
+        archivedAt: projectRaw.archived_at ?? null
+      },
+      missionRaw,
+      mission: mapMissionRow(missionRaw),
+      charter: charterRaw ? mapProjectCharterRow(charterRaw) : null,
+      latestCharter: latestCharterRaw ? mapProjectCharterRow(latestCharterRaw) : null,
+      profiles: profileRows.map(mapAgentProfileRow)
+    };
+  }
+
+  function normalizeServiceValidation(planId, schemaVersion, planHash, validatedAt, validation) {
+    if (!isJsonObject(validation) || !['valid', 'invalid'].includes(validation.outcome)
+        || !Array.isArray(validation.errors) || !Array.isArray(validation.warnings)
+        || !isJsonObject(validation.evidence)
+        || !/^[a-f0-9]{64}$/.test(validation.evidence.fingerprint || '')) {
+      throw repositoryError(500, 'INVALID_PLAN_VALIDATOR_RESULT', '服务端 Plan 校验器返回了无效结果');
+    }
+    if (validation.outcome === 'valid' && validation.errors.length !== 0) {
+      throw repositoryError(500, 'INVALID_PLAN_VALIDATOR_RESULT', 'valid 校验结果包含错误');
+    }
+    if (validation.outcome === 'invalid' && validation.errors.length === 0) {
+      throw repositoryError(500, 'INVALID_PLAN_VALIDATOR_RESULT', 'invalid 校验结果缺少错误');
+    }
+    return {
+      plan_id: planId,
+      plan_hash: planHash,
+      schema_version: schemaVersion,
+      validator_version: validation.evidence.validatorVersion || PLAN_VALIDATOR_VERSION,
+      outcome: validation.outcome,
+      errors: validation.errors,
+      warnings: validation.warnings,
+      validated_at: validatedAt,
+      evidence: validation.evidence,
+      topology: validation.topology || { order: [], batches: [] },
+      review_triggers: validation.reviewTriggers || [],
+      budget_totals: validation.budgetTotals || {},
+      ...(validation.reviewResolution ? { review_resolution: validation.reviewResolution } : {})
+    };
+  }
+
+  function planValidationContext(projectId, missionId) {
+    return planningState(projectId, missionId);
+  }
+
+  function requireSyncValidation(value) {
+    if (!isJsonObject(value)) throw repositoryError(500, 'INVALID_PLAN_VALIDATOR_RESULT', 'Plan 校验器必须返回对象');
+    if (typeof value.then === 'function') {
+      throw repositoryError(400, 'ASYNC_PLAN_VALIDATION_FORBIDDEN', 'Plan 校验回调必须在写事务内同步完成');
+    }
+    return value;
+  }
+
+  function validatePlanWith(validate, context, plan) {
+    if (typeof validate !== 'function') {
+      throw invalidArgument('PLAN_VALIDATOR_REQUIRED', '缺少服务端 Plan 校验器');
+    }
+    return requireSyncValidation(validate({ ...context, plan }));
+  }
+
+  function requireNoActiveExecution(projectId, missionId, code = 'MISSION_ACTIVE_WORK_REQUIRES_RECOVERY') {
+    const run = database.prepare(`
+      SELECT r.id, r.state, d.status AS dispatch_status
+      FROM agent_runs r LEFT JOIN run_dispatches d ON d.run_id = r.id
+      WHERE r.project_id = ? AND r.mission_id = ?
+        AND (r.state NOT IN ('completed', 'failed', 'cancelled')
+          OR (d.run_id IS NOT NULL AND d.status <> 'closed'))
+      LIMIT 1
+    `).get(projectId, missionId);
+    if (run) {
+      throw repositoryError(409, code, 'Mission 仍有未关闭或待核实的 Run，不能只修改状态声称已停止', {
+        projectId, missionId, runId: run.id, runState: run.state, dispatchStatus: run.dispatch_status ?? null
+      });
+    }
+    const task = database.prepare(`
+      SELECT id, state, lease_owner FROM tasks
+      WHERE project_id = ? AND mission_id = ? AND (state = 'in_progress' OR lease_owner IS NOT NULL)
+      LIMIT 1
+    `).get(projectId, missionId);
+    if (task) {
+      throw repositoryError(409, code, 'Mission 仍有活动 Task Lease，不能释放或忽略', {
+        projectId, missionId, taskId: task.id, taskState: task.state
+      });
+    }
+  }
+
+  function pendingPlanApprovals(projectId, missionId) {
+    return database.prepare(`
+      SELECT * FROM human_decisions
+      WHERE project_id = ? AND mission_id = ? AND type = 'plan_approval' AND status = 'pending'
+      ORDER BY requested_at ASC, id ASC
+    `).all(projectId, missionId);
+  }
+
+  function cancelPendingDecisionRows(uow, rows, actor, at, requestId) {
+    const cancelled = [];
+    for (const row of rows) {
+      uow.add(
+        `UPDATE human_decisions SET status = 'cancelled', resolved_by = ?, resolved_at = ?,
+          resolution_json = NULL
+         WHERE id = ? AND project_id = ? AND mission_id = ? AND status = 'pending'`,
+        [actor, at, row.id, row.project_id, row.mission_id],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'DECISION_ALREADY_RESOLVED',
+          'Decision 已被其他命令处理', { decisionId: row.id }) }
+      );
+      const mapped = mapHumanDecisionRow({
+        ...row, status: 'cancelled', resolved_by: actor, resolved_at: at, resolution_json: null
+      });
+      addDecisionEvent(uow, mapped, requestId);
+      cancelled.push(mapped);
+    }
+    return cancelled;
+  }
+
+  function requirePlanReviewResolved(plan) {
+    const triggers = plan.validationResult?.review_triggers || [];
+    if (triggers.length === 0) return { required: false, status: 'not_required' };
+    if (plan.validationResult?.review_resolution?.status === 'addressed') {
+      return { required: true, status: 'addressed', ...plan.validationResult.review_resolution };
+    }
+    const decisions = database.prepare(`
+      SELECT * FROM human_decisions
+      WHERE project_id = ? AND mission_id = ? AND plan_id = ?
+        AND type IN ('scope_conflict', 'clarification')
+      ORDER BY requested_at DESC, id DESC
+    `).all(plan.projectId, plan.missionId, plan.id);
+    const pending = decisions.find(item => item.status === 'pending');
+    if (pending) {
+      throw repositoryError(409, 'PLAN_REVIEW_PENDING', 'Plan 审查人工决策尚未解决', {
+        decisionId: pending.id
+      });
+    }
+    const rejected = decisions.find(item => item.status === 'rejected');
+    if (rejected) {
+      throw repositoryError(409, 'PLAN_REVIEW_REJECTED', '人工已拒绝当前 Plan 的审查结果', {
+        decisionId: rejected.id
+      });
+    }
+    const approved = decisions.find(item => item.status === 'approved');
+    if (approved) return { required: true, status: 'human_approved', decisionId: approved.id };
+    const rows = database.prepare(`
+      SELECT payload_json FROM run_events
+      WHERE project_id = ? AND mission_id = ? AND type = 'plan.review.completed'
+      ORDER BY sequence ASC
+    `).all(plan.projectId, plan.missionId);
+    const reviews = rows.map(row => JSON.parse(row.payload_json))
+      .filter(payload => payload.planId === plan.id && payload.planVersion === plan.version);
+    if (reviews.some(review => review.verdict === 'reject')) {
+      throw repositoryError(409, 'PLAN_REVIEW_REJECTED', 'Reviewer 已拒绝当前 Plan');
+    }
+    if (reviews.some(review => review.verdict === 'changes_required')) {
+      throw repositoryError(409, 'PLAN_REVIEW_CHANGES_REQUIRED', 'Reviewer 要求修订后才能申请批准');
+    }
+    if (reviews.length > 0 && reviews.every(review => review.verdict === 'approve')) {
+      return {
+        required: true, status: 'reviewer_approved',
+        reviewerIds: reviews.map(review => review.reviewerId)
+      };
+    }
+    throw repositoryError(409, 'PLAN_REVIEW_REQUIRED', 'Plan 存在明确审查触发点，但尚未完成有界审查', {
+      triggers: triggers.map(trigger => trigger.code)
+    });
+  }
+
   function createHumanDecision(input) {
     requireInputObject(input);
     const id = generatedId('decision', input.id);
@@ -2179,6 +2477,1718 @@ export function createRepository({
     });
   }
 
+  function startMissionPlanning(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('startPlanning', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (state.project.archivedAt) {
+        throw repositoryError(409, 'PROJECT_ARCHIVED', '项目已归档，不能开始规划');
+      }
+      if (state.mission.state !== 'draft') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 draft Mission 可以开始规划', {
+          state: state.mission.state
+        });
+      }
+      if (!state.latestCharter || state.latestCharter.version !== state.mission.charterVersion) {
+        throw repositoryError(409, 'MISSION_CHARTER_STALE', 'Mission 绑定章程不是项目当前版本', {
+          charterVersion: state.mission.charterVersion,
+          currentCharterVersion: state.latestCharter?.version ?? null
+        });
+      }
+      if (!state.mission.leadAgentId) {
+        throw repositoryError(409, 'MISSION_PLANNER_REQUIRED', '开始规划前必须指定 Lead Planner Profile');
+      }
+      const plannerRaw = profileRow(command.projectId, state.mission.leadAgentId);
+      const planner = plannerRaw ? mapAgentProfileRow(plannerRaw) : null;
+      validatePlannerProfile(planner);
+      const plannerSnapshot = buildProfileSnapshot(planner);
+      const binding = capabilityMatrix.inspectSnapshot(plannerSnapshot);
+      if (binding.reason !== 'matched') {
+        throw repositoryError(409, 'PLANNER_PROFILE_REQUIRED', 'Lead Planner Profile 缺少兼容的 Runtime 绑定', {
+          profileId: planner.id,
+          reason: binding.reason
+        });
+      }
+      const active = database.prepare(`
+        SELECT id, state FROM missions
+        WHERE project_id = ? AND id <> ? AND state IN (${ACTIVE_MISSION_STATES.map(() => '?').join(',')})
+        ORDER BY created_at ASC, id ASC LIMIT 1
+      `).get(command.projectId, command.missionId, ...ACTIVE_MISSION_STATES);
+      if (active) {
+        throw repositoryError(409, 'MISSION_ACTIVE_CONFLICT', '当前 Project 已有活动 Mission', {
+          projectId: command.projectId, activeMissionId: active.id, activeState: active.state
+        });
+      }
+      const reason = input.reason === undefined
+        ? '开始规划 Mission'
+        : requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+      uow.add(
+        `UPDATE missions SET state = 'planning', started_at = COALESCE(started_at, ?), updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = 'draft'`,
+        [command.now, command.now, command.projectId, command.missionId],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化', { projectId: command.projectId, missionId: command.missionId }) }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.planning_started', summary: '开始规划 Mission',
+        payload: {
+          from: 'draft', to: 'planning', actor, reason,
+          plannerProfileId: planner.id, plannerProfileVersion: planner.version,
+          runtimeCapabilityRevision: binding.row.revision
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({
+          ...state.missionRaw, state: 'planning',
+          started_at: state.missionRaw.started_at ?? command.now, updated_at: command.now
+        }),
+        planner: {
+          profileId: planner.id, profileVersion: planner.version,
+          runtimeCapabilityRevision: binding.row.revision
+        },
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function reopenMissionPlanning(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('reopenPlanning', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (!['awaiting_plan_approval', 'running'].includes(state.mission.state)) {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '当前 Mission 状态不能重新进入规划', {
+          state: state.mission.state
+        });
+      }
+      if (state.mission.state === 'running') requireNoActiveExecution(command.projectId, command.missionId);
+      const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+      const cancelled = cancelPendingDecisionRows(
+        uow, pendingPlanApprovals(command.projectId, command.missionId),
+        actor, command.now, command.requestId
+      );
+      uow.add(
+        `UPDATE missions SET state = 'planning', updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = ?`,
+        [command.now, command.projectId, command.missionId, state.mission.state],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.planning_reopened', summary: '重新进入规划，旧批准请求失效',
+        payload: {
+          from: state.mission.state, to: 'planning', actor, reason,
+          cancelledDecisionIds: cancelled.map(item => item.id)
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({ ...state.missionRaw, state: 'planning', updated_at: command.now }),
+        cancelledDecisions: cancelled,
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function submitMissionPlanDraft(input, validate) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const expectedLatestVersion = requireExplicitVersionExpectation(
+      input, 'expectedLatestVersion', 'INVALID_PLAN_EXPECTATION'
+    );
+    const schemaVersion = requireSafePositiveInteger(input.schemaVersion, 'schemaVersion', 'INVALID_PLAN');
+    if (schemaVersion !== PLAN_SCHEMA_VERSION) {
+      throw invalidArgument('UNSUPPORTED_PLAN_SCHEMA_VERSION',
+        `业务入口只支持 schema_version=${PLAN_SCHEMA_VERSION}`);
+    }
+    const planJson = validatePlanDraftEnvelope(input.plan);
+    const submittedPlan = JSON.parse(planJson);
+    if (submittedPlan.planning?.revision !== 0) {
+      throw invalidArgument('INVALID_PLAN_REVISION', '直接提交的 Plan 必须是 revision=0；自动修订由审查事务创建');
+    }
+    const planHash = hashMissionPlan({ schema_version: schemaVersion, plan: submittedPlan });
+    return missionCommandTransaction('submitPlanDraft', input, actor, (uow, command) => {
+      const state = planValidationContext(command.projectId, command.missionId);
+      if (state.mission.state !== 'planning') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 planning Mission 可以提交 Plan 草案', {
+          state: state.mission.state
+        });
+      }
+      const latest = latestPlanRow(command.projectId, command.missionId);
+      const currentVersion = latest ? Number(latest.version) : null;
+      if (currentVersion !== expectedLatestVersion) {
+        throw repositoryError(409, 'PLAN_VERSION_CONFLICT', 'Mission Plan 最新版本与预期不一致', {
+          expectedLatestVersion, currentVersion
+        });
+      }
+      if (currentVersion === Number.MAX_SAFE_INTEGER) {
+        throw repositoryError(409, 'PLAN_VERSION_LIMIT', 'Mission Plan 版本号已达上限');
+      }
+      if (database.prepare(`
+        SELECT 1 AS found FROM mission_plans
+        WHERE project_id = ? AND mission_id = ?
+          AND json_extract(plan_json, '$.planning.proposal_id') = ?
+        LIMIT 1
+      `).get(command.projectId, command.missionId, submittedPlan.planning.proposal_id)) {
+        throw repositoryError(409, 'PLAN_PROPOSAL_REUSED', '同一 Mission 不能重复使用 proposal_id');
+      }
+      const validation = validatePlanWith(validate, state, submittedPlan);
+      const planId = generatedId('plan');
+      const version = currentVersion === null ? 1 : currentVersion + 1;
+      const validationRecord = normalizeServiceValidation(
+        planId, schemaVersion, planHash, command.now, validation
+      );
+      const validationJson = canonicalJson(validationRecord);
+      const createdBy = state.mission.leadAgentId;
+      uow.add(
+        `INSERT INTO mission_plans (
+          id, project_id, mission_id, version, schema_version, plan_json, plan_hash,
+          status, validation_result_json, validated_at, approval_decision_id,
+          approved_by, approved_at, created_by, created_at, superseded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
+        [planId, command.projectId, command.missionId, version, schemaVersion,
+          planJson, planHash, createdBy, command.now]
+      );
+      uow.add(
+        `UPDATE mission_plans SET status = ?, validation_result_json = ?, validated_at = ?
+         WHERE id = ? AND project_id = ? AND mission_id = ? AND status = 'draft' AND plan_hash = ?`,
+        [validation.outcome, validationJson, command.now, planId,
+          command.projectId, command.missionId, planHash],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'PLAN_VALIDATION_CONFLICT',
+          'Plan 校验结果写入时状态发生变化') }
+      );
+      const submittedEvent = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.plan_submitted', summary: 'Planner 提交结构化 Plan 草案',
+        payload: {
+          planId, version, schemaVersion, planHash,
+          plannerProfileId: createdBy, submittedBy: actor
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const validatedEvent = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.plan_validated', summary:
+          validation.outcome === 'valid' ? 'Plan 服务端校验通过' : 'Plan 服务端校验未通过',
+        payload: {
+          planId, version, planHash, outcome: validation.outcome,
+          validatorVersion: validationRecord.validator_version,
+          errorCodes: validation.errors.map(error => error.code),
+          reviewTriggers: (validation.reviewTriggers || []).map(trigger => trigger.code),
+          evidenceFingerprint: validation.evidence.fingerprint
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const planRow = {
+        id: planId, project_id: command.projectId, mission_id: command.missionId,
+        version, schema_version: schemaVersion, plan_json: planJson, plan_hash: planHash,
+        status: validation.outcome, validation_result_json: validationJson,
+        validated_at: command.now, approval_decision_id: null,
+        approved_by: null, approved_at: null, created_by: createdBy,
+        created_at: command.now, superseded_at: null
+      };
+      return {
+        plan: mapMissionPlanRow(planRow),
+        validation: validationRecord,
+        nextAction: validation.outcome === 'invalid'
+          ? 'revise_plan'
+          : (validationRecord.review_triggers.length ? 'review_plan' : 'request_approval'),
+        eventIds: [submittedEvent.id, validatedEvent.id]
+      };
+    });
+  }
+
+  function runPlanReview(input, { invokeReviewers, revisePlan, validate }) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const planId = requireNonEmptyString(input.planId, 'planId', 'INVALID_MISSION_COMMAND');
+    const expectedPlanVersion = requireSafePositiveInteger(
+      input.expectedPlanVersion, 'expectedPlanVersion', 'INVALID_MISSION_COMMAND'
+    );
+    const expectedPlanHash = requirePlanHash(input.expectedPlanHash, 'expectedPlanHash', 'INVALID_MISSION_COMMAND');
+    if (typeof invokeReviewers !== 'function') {
+      throw invalidArgument('PLAN_REVIEWER_REQUIRED', '缺少受信 Reviewer 适配入口');
+    }
+    return missionCommandTransaction('reviewPlan', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      const planRow = missionPlanRow(command.projectId, command.missionId, planId);
+      if (!planRow) throw repositoryError(404, 'PLAN_NOT_FOUND', 'Plan 不存在或不属于当前 Mission', { planId });
+      const plan = mapMissionPlanRow(planRow);
+      if (plan.version !== expectedPlanVersion || plan.planHash !== expectedPlanHash) {
+        throw repositoryError(409, 'PLAN_BINDING_CONFLICT', 'Plan 版本或 Hash 与审查请求不一致');
+      }
+      const latest = latestPlanRow(command.projectId, command.missionId);
+      if (!latest || latest.id !== plan.id) {
+        throw repositoryError(409, 'PLAN_NOT_LATEST', '只能审查 Mission 的最新 Plan 版本');
+      }
+      if (plan.status !== 'valid') {
+        throw repositoryError(409, 'PLAN_NOT_VALID', '只有服务端校验有效的 Plan 可以审查', {
+          status: plan.status
+        });
+      }
+      const triggers = plan.validationResult.review_triggers || [];
+      if (plan.validationResult.review_resolution?.status === 'addressed') {
+        return {
+          status: 'not_required',
+          plan,
+          mission: state.mission,
+          review: {
+            required: false,
+            reviewerCount: plan.validationResult.review_resolution.reviewerIds?.length ?? 0,
+            reviewerIds: plan.validationResult.review_resolution.reviewerIds ?? [],
+            revisionAttempted: true,
+            resolution: plan.validationResult.review_resolution
+          },
+          eventIds: []
+        };
+      }
+      if (triggers.length === 0) {
+        return {
+          status: 'not_required', plan, mission: state.mission,
+          review: { required: false, reviewerCount: 0, revisionAttempted: false },
+          eventIds: []
+        };
+      }
+      const pending = database.prepare(`
+        SELECT * FROM human_decisions
+        WHERE project_id = ? AND mission_id = ? AND plan_id = ?
+          AND type IN ('scope_conflict', 'clarification') AND status = 'pending'
+        ORDER BY requested_at DESC, id DESC LIMIT 1
+      `).get(command.projectId, command.missionId, plan.id);
+      if (pending) {
+        return {
+          status: 'awaiting_human', plan, mission: state.mission,
+          decision: mapHumanDecisionRow(pending),
+          review: { required: true, reviewerCount: 0, revisionAttempted: false },
+          eventIds: []
+        };
+      }
+      if (state.mission.state !== 'planning') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 planning Mission 可以执行 Plan 审查', {
+          state: state.mission.state
+        });
+      }
+      const eventRows = database.prepare(`
+        SELECT payload_json FROM run_events
+        WHERE project_id = ? AND mission_id = ? AND type = 'plan.review.completed'
+        ORDER BY sequence ASC
+      `).all(command.projectId, command.missionId);
+      const priorReviews = eventRows.map(row => JSON.parse(row.payload_json))
+        .filter(payload => payload.planId === plan.id && payload.planVersion === plan.version);
+      const remainingReviewers = Math.max(0, 2 - priorReviews.length);
+      const eventIds = [];
+      let opinions = [];
+      if (remainingReviewers > 0) {
+        const rawOpinions = invokeReviewers({
+          ...state,
+          plan,
+          triggers,
+          evidence: plan.validationResult.evidence,
+          allowedReviewerCount: remainingReviewers,
+          priorReviewerIds: priorReviews.map(review => review.reviewerId)
+        });
+        if (typeof rawOpinions?.then === 'function') {
+          throw repositoryError(400, 'ASYNC_PLAN_REVIEW_FORBIDDEN', '本阶段 Reviewer 入口必须同步返回结构化意见');
+        }
+        if (!Array.isArray(rawOpinions) || rawOpinions.length > remainingReviewers) {
+          throw invalidArgument('PLAN_REVIEW_LIMIT', 'Reviewer 调用超过每次 Plan 最多 2 名的上限');
+        }
+        const seenReviewers = new Set(priorReviews.map(review => review.reviewerId));
+        const seenFindingIds = new Set();
+        for (const opinion of rawOpinions) {
+          if (!isJsonObject(opinion)
+              || Object.keys(opinion).some(key => !['reviewerId', 'verdict', 'findings', 'evidence'].includes(key))
+              || typeof opinion.reviewerId !== 'string' || !opinion.reviewerId.trim()
+              || seenReviewers.has(opinion.reviewerId)
+              || !['approve', 'changes_required', 'reject'].includes(opinion.verdict)
+              || !Array.isArray(opinion.findings) || opinion.findings.length > 20
+              || (opinion.verdict !== 'approve' && opinion.findings.length === 0)) {
+            throw invalidArgument('INVALID_PLAN_REVIEW', 'Reviewer 意见结构无效、重复或超出上限');
+          }
+          let evidenceJson;
+          try { evidenceJson = canonicalJson(opinion.evidence); }
+          catch { throw invalidArgument('INVALID_PLAN_REVIEW', 'Reviewer 证据必须是合法 JSON'); }
+          if (!['string', 'object'].includes(typeof opinion.evidence)
+              || Buffer.byteLength(evidenceJson, 'utf8') > 16384 || !evidenceJson.trim()) {
+            throw invalidArgument('INVALID_PLAN_REVIEW', 'Reviewer 证据为空或超过 16 KiB');
+          }
+          for (const finding of opinion.findings) {
+            if (!isJsonObject(finding)
+                || typeof finding.id !== 'string' || !identifierValue(finding.id, 128)
+                || seenFindingIds.has(finding.id)
+                || typeof finding.code !== 'string' || !identifierValue(finding.code, 128)
+                || !['info', 'low', 'medium', 'high', 'critical'].includes(finding.severity)
+                || typeof finding.evidence !== 'string' || !finding.evidence.trim()
+                || typeof finding.recommendation !== 'string' || !finding.recommendation.trim()) {
+              throw invalidArgument('INVALID_PLAN_REVIEW', 'Reviewer finding 缺少稳定 ID、代码、证据或建议');
+            }
+            seenFindingIds.add(finding.id);
+          }
+          seenReviewers.add(opinion.reviewerId);
+          const requested = addMissionEvent(uow, {
+            projectId: command.projectId, missionId: command.missionId,
+            type: 'plan.review_requested', summary: '调用有界 Planner 审查',
+            payload: {
+              planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+              reviewerId: opinion.reviewerId, triggers: triggers.map(trigger => trigger.code)
+            },
+            createdAt: command.now, requestId: command.requestId
+          });
+          const completed = addMissionEvent(uow, {
+            projectId: command.projectId, missionId: command.missionId,
+            type: 'plan.review.completed', summary: '记录结构化 Reviewer 意见',
+            payload: {
+              planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+              reviewerId: opinion.reviewerId, verdict: opinion.verdict,
+              findingCodes: opinion.findings.map(finding => finding.code),
+              findingIds: opinion.findings.map(finding => finding.id),
+              evidenceDigest: createHash('sha256').update(evidenceJson).digest('hex')
+            },
+            createdAt: command.now, requestId: command.requestId
+          });
+          eventIds.push(requested.id, completed.id);
+          opinions.push(opinion);
+        }
+      }
+
+      const allReviews = [...priorReviews, ...opinions.map(opinion => ({
+        reviewerId: opinion.reviewerId, verdict: opinion.verdict,
+        findingIds: opinion.findings.map(finding => finding.id)
+      }))];
+
+      function escalate(reason, detail = {}) {
+        const conflictCodes = new Set([
+          'interface_conflict', 'shared_file_conflict', 'sequential_write_overlap',
+          'sequential_read_write_overlap'
+        ]);
+        const decisionType = triggers.some(trigger => conflictCodes.has(trigger.code))
+          ? 'scope_conflict' : 'clarification';
+        const decisionId = generatedId('decision');
+        const planBinding = {
+          projectId: command.projectId,
+          missionId: command.missionId,
+          planId: plan.id,
+          planVersion: plan.version,
+          planHash: plan.planHash
+        };
+        const decisionContext = {
+          planBinding,
+          reviewTriggers: triggers,
+          evidenceFingerprint: plan.validationResult.evidence?.fingerprint ?? null,
+          reason,
+          attemptedReviewers: allReviews.map(review => review.reviewerId),
+          revisionAttempted: detail.revisionAttempted === true,
+          unresolvedFindingIds: detail.unresolvedFindingIds || []
+        };
+        const options = [
+          { id: 'accept_findings', label: '接受审查结论并重新规划' },
+          { id: 'reject_plan', label: '拒绝当前计划' }
+        ];
+        uow.add(
+          `INSERT INTO human_decisions (
+            id, project_id, mission_id, plan_id, task_id, related_peer_ask_id, run_id,
+            type, status, title, question, context_json, options_json, risk_level,
+            requested_by, requested_at, expires_at, resolution_json, resolved_by, resolved_at
+          ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, 'pending', ?, ?, ?, ?, 'high', ?, ?, NULL, NULL, NULL, NULL)`,
+          [decisionId, command.projectId, command.missionId, plan.id, decisionType,
+            'Plan 审查需要人工决定', '请决定接受审查发现并修订，还是拒绝当前计划。',
+            canonicalJson(decisionContext), canonicalJson(options), actor, command.now]
+        );
+        const decisionRow = {
+          id: decisionId, project_id: command.projectId, mission_id: command.missionId,
+          plan_id: plan.id, task_id: null, related_peer_ask_id: null,
+          type: decisionType, status: 'pending', title: 'Plan 审查需要人工决定',
+          question: '请决定接受审查发现并修订，还是拒绝当前计划。',
+          context_json: canonicalJson(decisionContext), options_json: canonicalJson(options),
+          risk_level: 'high', requested_by: actor, requested_at: command.now,
+          expires_at: null, resolution_json: null, resolved_by: null, resolved_at: null, run_id: null
+        };
+        const decision = mapHumanDecisionRow(decisionRow);
+        addDecisionEvent(uow, decision, command.requestId);
+        uow.add(
+          `UPDATE missions SET state = 'blocked', updated_at = ?
+           WHERE project_id = ? AND id = ? AND state = 'planning'`,
+          [command.now, command.projectId, command.missionId],
+          { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+            'Mission 状态已发生变化') }
+        );
+        const blocked = addMissionEvent(uow, {
+          projectId: command.projectId, missionId: command.missionId,
+          type: 'mission.blocked', summary: 'Plan 审查升级人工决策',
+          payload: {
+            from: 'planning', to: 'blocked', blockedFrom: 'planning',
+            blockerType: 'human_decision', decisionId, reason: 'plan_review_required',
+            reviewTriggers: triggers.map(trigger => trigger.code)
+          },
+          createdAt: command.now, requestId: command.requestId
+        });
+        return {
+          status: 'awaiting_human',
+          plan,
+          mission: mapMissionRow({ ...state.missionRaw, state: 'blocked', updated_at: command.now }),
+          decision,
+          review: {
+            required: true, reviewerCount: allReviews.length,
+            reviewerIds: allReviews.map(review => review.reviewerId),
+            revisionAttempted: detail.revisionAttempted === true,
+            reason
+          },
+          eventIds: [...eventIds, blocked.id]
+        };
+      }
+
+      if (opinions.length === 0) return escalate('no_reviewer_available');
+      if (allReviews.some(review => review.verdict === 'reject')) return escalate('review_rejected');
+      const changes = opinions.filter(opinion => opinion.verdict === 'changes_required');
+      if (changes.length === 0) {
+        return {
+          status: 'review_passed', plan, mission: state.mission,
+          review: {
+            required: true, reviewerCount: allReviews.length,
+            reviewerIds: allReviews.map(review => review.reviewerId),
+            revisionAttempted: false
+          },
+          eventIds
+        };
+      }
+      const findingIds = [...new Set(changes.flatMap(opinion =>
+        opinion.findings.filter(finding => finding.severity !== 'info').map(finding => finding.id)))];
+      if (findingIds.length === 0) {
+        return {
+          status: 'review_passed', plan, mission: state.mission,
+          review: {
+            required: true, reviewerCount: allReviews.length,
+            reviewerIds: allReviews.map(review => review.reviewerId),
+            revisionAttempted: false
+          },
+          eventIds
+        };
+      }
+      const priorRevision = database.prepare(`
+        SELECT 1 AS found FROM run_events
+        WHERE project_id = ? AND mission_id = ? AND type = 'mission.plan_revised'
+          AND json_extract(payload_json, '$.sourcePlanId') = ?
+        LIMIT 1
+      `).get(command.projectId, command.missionId, plan.id);
+      if (priorRevision || plan.plan.planning?.revision === 1) {
+        return escalate('revision_limit_reached', { revisionAttempted: true, unresolvedFindingIds: findingIds });
+      }
+      if (typeof revisePlan !== 'function') {
+        return escalate('planner_revision_unavailable', { unresolvedFindingIds: findingIds });
+      }
+      let revised;
+      try {
+        revised = revisePlan({
+          ...state, plan, changes, findingIds,
+          evidence: plan.validationResult.evidence
+        });
+        if (typeof revised?.then === 'function') {
+          throw repositoryError(400, 'ASYNC_PLAN_REVISION_FORBIDDEN', '本阶段 Planner 修订必须同步返回');
+        }
+      } catch (error) {
+        if (error?.code === 'ASYNC_PLAN_REVISION_FORBIDDEN') throw error;
+        return escalate('planner_revision_failed', { unresolvedFindingIds: findingIds });
+      }
+      if (!isJsonObject(revised) || !isJsonObject(revised.plan)
+          || !Array.isArray(revised.addressedFindingIds)) {
+        return escalate('planner_revision_invalid', {
+          revisionAttempted: true, unresolvedFindingIds: findingIds
+        });
+      }
+      const addressed = new Set(revised.addressedFindingIds.filter(value => typeof value === 'string'));
+      const missing = findingIds.filter(id => !addressed.has(id));
+      let revisedJson;
+      try { revisedJson = validatePlanDraftEnvelope(revised.plan); }
+      catch {
+        return escalate('planner_revision_envelope_invalid', {
+          revisionAttempted: true, unresolvedFindingIds: findingIds
+        });
+      }
+      const revisedPlan = JSON.parse(revisedJson);
+      if (revisedPlan.planning?.revision !== 1
+          || revisedPlan.planning?.proposal_id === plan.plan.planning?.proposal_id) {
+        return escalate('planner_revision_metadata_invalid', {
+          revisionAttempted: true, unresolvedFindingIds: findingIds
+        });
+      }
+      if (database.prepare(`
+        SELECT 1 AS found FROM mission_plans
+        WHERE project_id = ? AND mission_id = ?
+          AND json_extract(plan_json, '$.planning.proposal_id') = ?
+        LIMIT 1
+      `).get(command.projectId, command.missionId, revisedPlan.planning.proposal_id)) {
+        return escalate('planner_revision_proposal_reused', {
+          revisionAttempted: true, unresolvedFindingIds: findingIds
+        });
+      }
+      let revisedValidation = validatePlanWith(validate, state, revisedPlan);
+      if (missing.length) {
+        revisedValidation = {
+          ...revisedValidation,
+          outcome: 'invalid',
+          errors: [...revisedValidation.errors, {
+            code: 'PLAN_REVIEW_FINDINGS_UNRESOLVED',
+            path: '$.planning',
+            message: `Planner 未处理审查发现：${missing.join(', ')}`
+          }]
+        };
+      }
+      const latestBeforeRevision = latestPlanRow(command.projectId, command.missionId);
+      const revisedVersion = Number(latestBeforeRevision.version) + 1;
+      if (revisedVersion > Number.MAX_SAFE_INTEGER) {
+        return escalate('plan_version_limit', {
+          revisionAttempted: true, unresolvedFindingIds: missing
+        });
+      }
+      const revisedId = generatedId('plan');
+      const revisedHash = hashMissionPlan({ schema_version: PLAN_SCHEMA_VERSION, plan: revisedPlan });
+      const reviewResolution = missing.length === 0 && revisedValidation.outcome === 'valid'
+        ? {
+          status: 'addressed', sourcePlanId: plan.id, sourcePlanVersion: plan.version,
+          sourcePlanHash: plan.planHash, reviewerIds: allReviews.map(review => review.reviewerId),
+          findingIds: [...findingIds]
+        }
+        : null;
+      const revisedRecord = normalizeServiceValidation(
+        revisedId, PLAN_SCHEMA_VERSION, revisedHash, command.now,
+        reviewResolution ? { ...revisedValidation, reviewResolution } : revisedValidation
+      );
+      const revisedRecordJson = canonicalJson(revisedRecord);
+      uow.add(
+        `INSERT INTO mission_plans (
+          id, project_id, mission_id, version, schema_version, plan_json, plan_hash,
+          status, validation_result_json, validated_at, approval_decision_id,
+          approved_by, approved_at, created_by, created_at, superseded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
+        [revisedId, command.projectId, command.missionId, revisedVersion, PLAN_SCHEMA_VERSION,
+          revisedJson, revisedHash, state.mission.leadAgentId, command.now]
+      );
+      uow.add(
+        `UPDATE mission_plans SET status = ?, validation_result_json = ?, validated_at = ?
+         WHERE id = ? AND project_id = ? AND mission_id = ? AND status = 'draft' AND plan_hash = ?`,
+        [revisedValidation.outcome, revisedRecordJson, command.now, revisedId,
+          command.projectId, command.missionId, revisedHash],
+        { assertChanges: 1 }
+      );
+      const revisedEvent = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.plan_revised', summary: 'Planner 完成一次有界自动修订',
+        payload: {
+          sourcePlanId: plan.id, sourcePlanVersion: plan.version,
+          planId: revisedId, version: revisedVersion, planHash: revisedHash,
+          outcome: revisedValidation.outcome, unresolvedFindingIds: missing,
+          addressedFindingIds: findingIds.filter(id => !missing.includes(id)),
+          reviewerIds: allReviews.map(review => review.reviewerId)
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const revisedSubmitted = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.plan_submitted', summary: '提交 Planner 自动修订版本',
+        payload: {
+          planId: revisedId, version: revisedVersion, schemaVersion: PLAN_SCHEMA_VERSION,
+          planHash: revisedHash, plannerProfileId: state.mission.leadAgentId,
+          submittedBy: actor, revisionOfPlanId: plan.id
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const revisedValidated = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.plan_validated', summary:
+          revisedValidation.outcome === 'valid' ? '修订 Plan 服务端校验通过' : '修订 Plan 服务端校验未通过',
+        payload: {
+          planId: revisedId, version: revisedVersion, planHash: revisedHash,
+          outcome: revisedValidation.outcome,
+          validatorVersion: revisedRecord.validator_version,
+          errorCodes: revisedValidation.errors.map(error => error.code),
+          evidenceFingerprint: revisedValidation.evidence.fingerprint
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const revisedRow = {
+        id: revisedId, project_id: command.projectId, mission_id: command.missionId,
+        version: revisedVersion, schema_version: PLAN_SCHEMA_VERSION,
+        plan_json: revisedJson, plan_hash: revisedHash, status: revisedValidation.outcome,
+        validation_result_json: revisedRecordJson, validated_at: command.now,
+        approval_decision_id: null, approved_by: null, approved_at: null,
+        created_by: state.mission.leadAgentId, created_at: command.now, superseded_at: null
+      };
+      const mappedRevised = mapMissionPlanRow(revisedRow);
+      eventIds.push(revisedEvent.id, revisedSubmitted.id, revisedValidated.id);
+      if (missing.length || revisedValidation.outcome !== 'valid') {
+        const escalation = escalate('revision_still_unresolved', {
+          revisionAttempted: true, unresolvedFindingIds: missing
+        });
+        return {
+          ...escalation,
+          plan: mappedRevised,
+          review: {
+            ...escalation.review, revisedPlanId: revisedId, revisedPlanVersion: revisedVersion
+          },
+          eventIds: [...eventIds, escalation.eventIds.at(-1)].filter(Boolean)
+        };
+      }
+      return {
+        status: 'review_passed_after_revision',
+        plan: mappedRevised,
+        mission: state.mission,
+        review: {
+          required: true, reviewerCount: allReviews.length,
+          reviewerIds: allReviews.map(review => review.reviewerId),
+          revisionAttempted: true, addressedFindingIds: [...findingIds]
+        },
+        eventIds
+      };
+    });
+  }
+
+  function requestPlanApproval(input, validate) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const planId = requireNonEmptyString(input.planId, 'planId', 'INVALID_MISSION_COMMAND');
+    const expectedPlanVersion = requireSafePositiveInteger(
+      input.expectedPlanVersion, 'expectedPlanVersion', 'INVALID_MISSION_COMMAND'
+    );
+    const expectedPlanHash = requirePlanHash(input.expectedPlanHash, 'expectedPlanHash', 'INVALID_MISSION_COMMAND');
+    const title = requireNonEmptyString(input.title, 'title', 'INVALID_MISSION_COMMAND');
+    const question = requireNonEmptyString(input.question, 'question', 'INVALID_MISSION_COMMAND');
+    if (!isJsonObject(input.context) && input.context !== undefined) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', '审批上下文字段必须是对象');
+    }
+    const extraContext = normalizeJsonObjectInput(input.context ?? {}, 'context', 'INVALID_MISSION_COMMAND');
+    if (!Array.isArray(input.options) || input.options.length === 0 || input.options.length > 8) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', 'Plan 审批必须提供 1 到 8 个显式选项');
+    }
+    const options = normalizeJsonArrayInput(input.options, 'options', 'INVALID_MISSION_COMMAND');
+    if (Buffer.byteLength(canonicalJson(options), 'utf8') > 16384) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', '审批选项超过 16 KiB');
+    }
+    const riskLevel = input.riskLevel;
+    if (!RISK_LEVELS.has(riskLevel)) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', '审批请求必须声明风险等级');
+    }
+    const expiresAt = normalizeOptionalTimestamp(input.expiresAt, 'expiresAt', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('requestPlanApproval', input, actor, (uow, command) => {
+      if (['high', 'critical'].includes(riskLevel)) {
+        if (!expiresAt || Date.parse(expiresAt) <= Date.parse(command.now)) {
+          throw invalidArgument('DECISION_DEADLINE_REQUIRED', '高风险 Plan 审批必须提供未来截止时间');
+        }
+      }
+      const state = planningState(command.projectId, command.missionId);
+      if (state.mission.state !== 'planning') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 planning Mission 可以申请 Plan 批准', {
+          state: state.mission.state
+        });
+      }
+      const planRow = missionPlanRow(command.projectId, command.missionId, planId);
+      if (!planRow) throw repositoryError(404, 'PLAN_NOT_FOUND', 'Plan 不存在或不属于当前 Mission', { planId });
+      const plan = mapMissionPlanRow(planRow);
+      if (plan.version !== expectedPlanVersion || plan.planHash !== expectedPlanHash) {
+        throw repositoryError(409, 'PLAN_BINDING_CONFLICT', 'Plan 版本或 Hash 与审批请求不一致');
+      }
+      const latest = latestPlanRow(command.projectId, command.missionId);
+      if (!latest || latest.id !== plan.id) {
+        throw repositoryError(409, 'PLAN_NOT_LATEST', '只能为 Mission 最新 Plan 版本申请批准');
+      }
+      if (plan.status !== 'valid') {
+        throw repositoryError(409, 'PLAN_NOT_VALID', 'Plan 当前不是 valid 状态', { status: plan.status });
+      }
+      const currentValidation = validatePlanWith(validate, state, plan.plan);
+      if (currentValidation.outcome !== 'valid'
+          || currentValidation.evidence.fingerprint !== plan.validationResult?.evidence?.fingerprint) {
+        throw repositoryError(409, 'PLAN_VALIDATION_STALE',
+          'Profile、章程、目录或计划上下文已变化，必须重新校验 Plan', {
+            storedEvidenceFingerprint: plan.validationResult?.evidence?.fingerprint ?? null,
+            currentEvidenceFingerprint: currentValidation.evidence.fingerprint,
+            currentOutcome: currentValidation.outcome
+          });
+      }
+      const reviewResolution = requirePlanReviewResolved(plan);
+      if (pendingPlanApprovals(command.projectId, command.missionId).length) {
+        throw repositoryError(409, 'PLAN_APPROVAL_ALREADY_REQUESTED', '当前 Mission 已有待处理的 Plan 审批');
+      }
+      const decisionId = generatedId('decision');
+      const decisionContext = {
+        context: {
+          ...extraContext,
+          validationEvidence: currentValidation.evidence,
+          reviewResolution
+        },
+        planBinding: {
+          projectId: command.projectId,
+          missionId: command.missionId,
+          planId: plan.id,
+          planVersion: plan.version,
+          planHash: plan.planHash
+        }
+      };
+      const contextJson = canonicalJson(decisionContext);
+      if (Buffer.byteLength(contextJson, 'utf8') > 65536) {
+        throw invalidArgument('INVALID_MISSION_COMMAND', 'Plan 审批上下文超过 64 KiB');
+      }
+      const optionsJson = canonicalJson(options);
+      uow.add(
+        `INSERT INTO human_decisions (
+          id, project_id, mission_id, plan_id, task_id, related_peer_ask_id, run_id,
+          type, status, title, question, context_json, options_json, risk_level,
+          requested_by, requested_at, expires_at, resolution_json, resolved_by, resolved_at
+        ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 'plan_approval', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+        [decisionId, command.projectId, command.missionId, plan.id, title, question,
+          contextJson, optionsJson, riskLevel, actor, command.now, expiresAt]
+      );
+      const decisionRow = {
+        id: decisionId, project_id: command.projectId, mission_id: command.missionId,
+        plan_id: plan.id, task_id: null, related_peer_ask_id: null, run_id: null,
+        type: 'plan_approval', status: 'pending', title, question,
+        context_json: contextJson, options_json: optionsJson, risk_level: riskLevel,
+        requested_by: actor, requested_at: command.now, expires_at: expiresAt,
+        resolution_json: null, resolved_by: null, resolved_at: null
+      };
+      const decision = mapHumanDecisionRow(decisionRow);
+      addDecisionEvent(uow, decision, command.requestId);
+      uow.add(
+        `UPDATE missions SET state = 'awaiting_plan_approval', updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = 'planning'`,
+        [command.now, command.projectId, command.missionId],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.awaiting_plan_approval', summary: 'Plan 进入人工审批',
+        payload: {
+          from: 'planning', to: 'awaiting_plan_approval', actor,
+          planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+          decisionId, riskLevel, expiresAt,
+          evidenceFingerprint: currentValidation.evidence.fingerprint,
+          reviewResolution
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        decision,
+        plan,
+        mission: mapMissionRow({
+          ...state.missionRaw, state: 'awaiting_plan_approval', updated_at: command.now
+        }),
+        validationEvidence: currentValidation.evidence,
+        reviewResolution,
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function resolvePlanApprovalAndMaterialize(input, validate) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const decisionId = requireNonEmptyString(input.decisionId, 'decisionId', 'INVALID_MISSION_COMMAND');
+    const expectedPlanId = requireNonEmptyString(input.expectedPlanId, 'expectedPlanId', 'INVALID_MISSION_COMMAND');
+    const expectedPlanVersion = requireSafePositiveInteger(
+      input.expectedPlanVersion, 'expectedPlanVersion', 'INVALID_MISSION_COMMAND'
+    );
+    const expectedPlanHash = requirePlanHash(input.expectedPlanHash, 'expectedPlanHash', 'INVALID_MISSION_COMMAND');
+    const expectedCurrentApprovedPlanId = requireExplicitNullableId(
+      input, 'expectedCurrentApprovedPlanId', 'INVALID_MISSION_COMMAND'
+    );
+    const outcome = requireNonEmptyString(input.outcome, 'outcome', 'INVALID_MISSION_COMMAND');
+    if (!RESOLUTION_OUTCOMES.has(outcome)) {
+      throw invalidArgument('INVALID_DECISION_OUTCOME', '不支持的审批处理结果');
+    }
+    let resolution = null;
+    if (['approved', 'rejected', 'cancelled'].includes(outcome)) {
+      if (!isJsonObject(input.resolution)) {
+        throw invalidArgument('INVALID_MISSION_COMMAND', '审批处理必须提供 resolution 理由对象');
+      }
+      resolution = normalizeJsonObjectInput(input.resolution, 'resolution', 'INVALID_MISSION_COMMAND');
+      if (!requireNonEmptyString(resolution.reason, 'resolution.reason', 'INVALID_MISSION_COMMAND')) {
+        throw invalidArgument('INVALID_MISSION_COMMAND', '审批处理必须记录理由');
+      }
+      if (Buffer.byteLength(canonicalJson(resolution), 'utf8') > 16384) {
+        throw invalidArgument('INVALID_MISSION_COMMAND', '审批处理依据超过 16 KiB');
+      }
+    }
+    return missionCommandTransaction('resolvePlanApproval', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      const decisionRowValue = decisionRow(command.projectId, command.missionId, decisionId);
+      if (!decisionRowValue) {
+        throw repositoryError(404, 'DECISION_NOT_FOUND', 'Plan Approval Decision 不存在或不属于当前 Mission', {
+          decisionId
+        });
+      }
+      const decision = mapHumanDecisionRow(decisionRowValue);
+      if (decision.type !== 'plan_approval') {
+        throw repositoryError(409, 'DECISION_NOT_PLAN_APPROVAL', '目标 Decision 不是 Plan Approval');
+      }
+      if (decision.status !== 'pending') {
+        throw repositoryError(409, 'DECISION_ALREADY_RESOLVED', 'Plan Approval Decision 已被处理', {
+          status: decision.status
+        });
+      }
+      if (state.mission.state !== 'awaiting_plan_approval') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', 'Mission 不在等待 Plan 审批阶段', {
+          state: state.mission.state
+        });
+      }
+      if (decision.planId !== expectedPlanId
+          || decision.planBinding?.projectId !== command.projectId
+          || decision.planBinding?.missionId !== command.missionId
+          || decision.planBinding?.planVersion !== expectedPlanVersion
+          || decision.planBinding?.planHash !== expectedPlanHash) {
+        throw repositoryError(409, 'PLAN_BINDING_CONFLICT', 'Decision 绑定的 Plan 身份与审批请求不一致');
+      }
+      const planRowValue = missionPlanRow(command.projectId, command.missionId, expectedPlanId);
+      if (!planRowValue) throw repositoryError(404, 'PLAN_NOT_FOUND', 'Plan 不存在或不属于当前 Mission');
+      const plan = mapMissionPlanRow(planRowValue);
+      if (plan.version !== expectedPlanVersion || plan.planHash !== expectedPlanHash) {
+        throw repositoryError(409, 'PLAN_BINDING_CONFLICT', '目标 Plan 当前版本或 Hash 已变化');
+      }
+      const latest = latestPlanRow(command.projectId, command.missionId);
+      if (!latest || latest.id !== plan.id) {
+        throw repositoryError(409, 'PLAN_NOT_LATEST', '目标 Plan 不是最新版本，旧审批已失效');
+      }
+      if (plan.status !== 'valid') {
+        throw repositoryError(409, 'PLAN_NOT_VALID', '目标 Plan 当前不是 valid 状态', { status: plan.status });
+      }
+      const currentApprovedRow = approvedPlanRow(command.projectId, command.missionId);
+      const currentApproved = currentApprovedRow ? mapMissionPlanRow(currentApprovedRow) : null;
+      if ((currentApproved?.id ?? null) !== expectedCurrentApprovedPlanId) {
+        throw repositoryError(409, 'EXPECTED_APPROVED_PLAN_CONFLICT', 'Mission 当前批准 Plan 与预期不一致');
+      }
+      if (['approved', 'rejected'].includes(outcome)
+          && decision.expiresAt !== null
+          && Date.parse(decision.expiresAt) <= Date.parse(command.now)) {
+        throw repositoryError(409, 'DECISION_EXPIRED', '审批请求已过期，不能批准或拒绝', {
+          expiresAt: decision.expiresAt, resolvedAt: command.now
+        });
+      }
+      let currentValidation = null;
+      if (outcome === 'approved') {
+        currentValidation = validatePlanWith(validate, state, plan.plan);
+        const approvedFingerprint = decision.context?.validationEvidence?.fingerprint ?? null;
+        if (currentValidation.outcome !== 'valid'
+            || !approvedFingerprint
+            || currentValidation.evidence.fingerprint !== approvedFingerprint) {
+          throw repositoryError(409, 'PLAN_EVIDENCE_STALE',
+            '审批后 Profile、章程、目录或计划上下文已变化，必须重新校验并重新申请批准', {
+              approvedEvidenceFingerprint: approvedFingerprint,
+              currentEvidenceFingerprint: currentValidation.evidence.fingerprint,
+              currentOutcome: currentValidation.outcome
+            });
+        }
+        requirePlanReviewResolved(plan);
+      }
+
+      const resolutionJson = resolution === null ? null : canonicalJson(resolution);
+      uow.add(
+        `UPDATE human_decisions SET
+          status = ?, resolution_json = ?, resolved_by = ?, resolved_at = ?
+         WHERE id = ? AND project_id = ? AND mission_id = ? AND plan_id = ?
+           AND type = 'plan_approval' AND status = 'pending'`,
+        [outcome, resolutionJson, actor, command.now, decisionId,
+          command.projectId, command.missionId, plan.id],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'DECISION_ALREADY_RESOLVED',
+          'Plan Approval Decision 已被其他命令处理') }
+      );
+      const updatedDecision = mapHumanDecisionRow({
+        ...decisionRowValue, status: outcome, resolution_json: resolutionJson,
+        resolved_by: actor, resolved_at: command.now
+      });
+      addDecisionEvent(uow, updatedDecision, command.requestId);
+      const otherPending = pendingPlanApprovals(command.projectId, command.missionId)
+        .filter(row => row.id !== decisionId);
+      const cancelledDecisions = cancelPendingDecisionRows(
+        uow, otherPending, actor, command.now, command.requestId
+      );
+
+      if (outcome === 'approved') {
+        if (currentApproved) {
+          const oldTasks = database.prepare(`
+            SELECT * FROM tasks
+            WHERE project_id = ? AND mission_id = ? AND source_plan_id = ?
+            ORDER BY project_number ASC, id ASC
+          `).all(command.projectId, command.missionId, currentApproved.id);
+          if (oldTasks.some(task => task.state === 'in_progress' || task.lease_owner !== null)) {
+            throw repositoryError(409, 'PLAN_SUPERSEDE_ACTIVE_WORK',
+              '旧批准版本仍有活动 Task Lease，不能替换为未经验证的新计划');
+          }
+          const oldActive = database.prepare(`
+            SELECT r.id, r.state, d.status AS dispatch_status
+            FROM agent_runs r LEFT JOIN run_dispatches d ON d.run_id = r.id
+            WHERE r.project_id = ? AND r.mission_id = ? AND r.plan_id = ?
+              AND (r.state NOT IN ('completed', 'failed', 'cancelled')
+                OR (d.run_id IS NOT NULL AND d.status <> 'closed'))
+            LIMIT 1
+          `).get(command.projectId, command.missionId, currentApproved.id);
+          if (oldActive) {
+            throw repositoryError(409, 'PLAN_SUPERSEDE_ACTIVE_WORK',
+              '旧批准版本仍有 Run 或派发记录，不能静默替换', {
+                runId: oldActive.id, runState: oldActive.state,
+                dispatchStatus: oldActive.dispatch_status ?? null
+              });
+          }
+          const existingNewTasks = database.prepare(`
+            SELECT count(*) AS count FROM tasks WHERE source_plan_id = ?
+          `).get(plan.id).count;
+          if (existingNewTasks !== 0) {
+            throw repositoryError(409, 'PLAN_ALREADY_MATERIALIZED', '目标 Plan 已有生成的 Task，拒绝重复生成');
+          }
+          uow.add(
+            `UPDATE mission_plans SET status = 'superseded', superseded_at = ?
+             WHERE id = ? AND project_id = ? AND mission_id = ? AND status = 'approved'`,
+            [command.now, currentApproved.id, command.projectId, command.missionId],
+            { assertChanges: 1, assertError: () => repositoryError(409, 'EXPECTED_APPROVED_PLAN_CONFLICT',
+              '当前批准 Plan 已发生变化') }
+          );
+        }
+        uow.add(
+          `UPDATE mission_plans SET
+            status = 'approved', approval_decision_id = ?, approved_by = ?, approved_at = ?
+           WHERE id = ? AND project_id = ? AND mission_id = ? AND version = ?
+             AND plan_hash = ? AND status = 'valid'`,
+          [decisionId, actor, command.now, plan.id, command.projectId, command.missionId,
+            plan.version, plan.planHash],
+          { assertChanges: 1, assertError: () => repositoryError(409, 'PLAN_APPROVAL_CONFLICT',
+            '目标 Plan 状态已发生变化') }
+        );
+        const updatedPlanRow = {
+          ...planRowValue, status: 'approved', approval_decision_id: decisionId,
+          approved_by: actor, approved_at: command.now
+        };
+        const updatedPlan = mapMissionPlanRow(updatedPlanRow);
+        const supersededPlan = currentApproved
+          ? mapMissionPlanRow({
+            ...currentApprovedRow, status: 'superseded', superseded_at: command.now
+          })
+          : null;
+
+        const workstreams = plan.plan.workstreams;
+        const byKey = new Map(workstreams.map(workstream => [workstream.key, workstream]));
+        const order = plan.validationResult?.topology?.order;
+        if (!Array.isArray(order) || order.length !== workstreams.length
+            || order.some(key => !byKey.has(key))) {
+          throw repositoryError(409, 'PLAN_VALIDATION_STALE', 'Plan 缺少可用的确定性拓扑顺序');
+        }
+        const prefix = state.project.prefix;
+        let nextNumber = Number(database.prepare(`
+          SELECT COALESCE(MAX(project_number), 0) AS last FROM tasks WHERE project_prefix = ?
+        `).get(prefix).last);
+        const taskByKey = new Map();
+        const tasks = [];
+        for (const key of order) {
+          const workstream = byKey.get(key);
+          if (nextNumber >= Number.MAX_SAFE_INTEGER) {
+            throw repositoryError(409, 'TASK_NUMBER_EXHAUSTED', 'Project 票号已达到安全整数上限');
+          }
+          nextNumber += 1;
+          const taskId = generatedId('task');
+          const waiting = Array.isArray(workstream.depends_on) && workstream.depends_on.length > 0;
+          const task = {
+            id: taskId,
+            projectId: command.projectId,
+            projectPrefix: prefix,
+            projectNumber: nextNumber,
+            ticket: `${prefix}-${nextNumber}`,
+            title: workstream.title,
+            brief: `Plan ${plan.id} v${plan.version}; workstream ${key}; authoritative contract in source plan.`,
+            dri: workstream.agent_profile_id,
+            currentStep: waiting ? '等待依赖 Workstream 完成' : '等待调度器生成执行资格',
+            state: waiting ? 'waiting' : 'ready',
+            version: 1,
+            createdAt: command.now,
+            updatedAt: command.now,
+            missionId: command.missionId,
+            workstreamKey: key,
+            sourcePlanId: plan.id,
+            required: workstream.required,
+            dependsOn: [...workstream.depends_on],
+            leaseGeneration: 0
+          };
+          taskByKey.set(key, task);
+          tasks.push(task);
+          uow.add(
+            `INSERT INTO tasks (
+              id, project_id, project_prefix, project_number, title, brief, dri,
+              current_step, state, version, created_at, updated_at,
+              mission_id, workstream_key, source_plan_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+            [task.id, task.projectId, task.projectPrefix, task.projectNumber,
+              task.title, task.brief, task.dri, task.currentStep, task.state,
+              command.now, command.now, command.missionId, task.workstreamKey, task.sourcePlanId]
+          );
+        }
+        const dependencies = [];
+        for (const task of tasks) {
+          for (const dependencyKey of task.dependsOn) {
+            const blockedBy = taskByKey.get(dependencyKey);
+            if (!blockedBy) {
+              throw repositoryError(409, 'PLAN_DEPENDENCY_MISMATCH',
+                'Task 依赖的 Workstream 未生成', { taskKey: task.workstreamKey, dependencyKey });
+            }
+            const dependency = {
+              id: generatedId('dependency'), taskId: task.id,
+              blockedByTaskId: blockedBy.id, condition: 'done', createdAt: command.now
+            };
+            dependencies.push(dependency);
+            uow.add(
+              `INSERT INTO task_dependencies
+                (id, task_id, blocked_by_task_id, condition, created_at, resolved_at)
+               VALUES (?, ?, ?, 'done', ?, NULL)`,
+              [dependency.id, dependency.taskId, dependency.blockedByTaskId, command.now]
+            );
+          }
+        }
+        let invalidatedTaskIds = [];
+        if (currentApproved) {
+          const oldTasks = database.prepare(`
+            SELECT * FROM tasks WHERE project_id = ? AND mission_id = ? AND source_plan_id = ?
+              AND state NOT IN ('done', 'closed') ORDER BY id ASC
+          `).all(command.projectId, command.missionId, currentApproved.id);
+          invalidatedTaskIds = oldTasks.map(task => task.id);
+          for (const task of oldTasks) {
+            uow.add(
+              `UPDATE tasks SET state = 'closed', version = version + 1, updated_at = ?
+               WHERE id = ? AND project_id = ? AND mission_id = ? AND state = ?`,
+              [command.now, task.id, command.projectId, command.missionId, task.state],
+              { assertChanges: 1, assertError: () => repositoryError(409, 'PLAN_SUPERSEDE_ACTIVE_WORK',
+                '旧 Workstream Task 状态发生变化') }
+            );
+          }
+        }
+        const remainingPending = database.prepare(`
+          SELECT * FROM human_decisions
+          WHERE project_id = ? AND mission_id = ? AND status = 'pending'
+          ORDER BY requested_at ASC, id ASC
+        `).all(command.projectId, command.missionId)
+          .filter(row => row.id !== decisionId && !otherPending.some(item => item.id === row.id));
+        const cancelledByReplacement = cancelPendingDecisionRows(
+          uow, remainingPending, actor, command.now, command.requestId
+        );
+        uow.add(
+          `UPDATE missions SET state = 'running', updated_at = ?
+           WHERE project_id = ? AND id = ? AND state = 'awaiting_plan_approval'`,
+          [command.now, command.projectId, command.missionId],
+          { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+            'Mission 状态已发生变化') }
+        );
+        const approvalEvent = addMissionEvent(uow, {
+          projectId: command.projectId, missionId: command.missionId,
+          type: 'mission.plan_approved', summary: '批准确定版本的 Plan',
+          payload: {
+            planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+            decisionId, approvedBy: actor, supersededPlanId: currentApproved?.id ?? null
+          },
+          createdAt: command.now, requestId: command.requestId
+        });
+        const invalidatedEvent = invalidatedTaskIds.length
+          ? addMissionEvent(uow, {
+            projectId: command.projectId, missionId: command.missionId,
+            type: 'mission.plan_tasks_invalidated', summary: '旧批准版本的未启动 Task 已失效保留',
+            payload: { oldPlanId: currentApproved.id, taskIds: invalidatedTaskIds },
+            createdAt: command.now, requestId: command.requestId
+          })
+          : null;
+        const materializedEvent = addMissionEvent(uow, {
+          projectId: command.projectId, missionId: command.missionId,
+          type: 'mission.workstreams_materialized', summary: '由批准 Plan 生成 Mission Task 与依赖',
+          payload: {
+            planId: plan.id, planVersion: plan.version, taskCount: tasks.length,
+            dependencyCount: dependencies.length,
+            taskIds: tasks.map(task => task.id),
+            readyTaskIds: tasks.filter(task => task.state === 'ready').map(task => task.id),
+            waitingTaskIds: tasks.filter(task => task.state === 'waiting').map(task => task.id)
+          },
+          createdAt: command.now, requestId: command.requestId
+        });
+        const runningEvent = addMissionEvent(uow, {
+          projectId: command.projectId, missionId: command.missionId,
+          type: 'mission.running', summary: 'Mission 工作已生成，尚未派发执行 Run',
+          payload: {
+            from: 'awaiting_plan_approval', to: 'running', planId: plan.id,
+            planVersion: plan.version, physicalExecutionStarted: false, launchGranted: false
+          },
+          createdAt: command.now, requestId: command.requestId
+        });
+        const mappedTasks = tasks.map(task => ({
+          ...task,
+          brief: task.brief, dueAt: null, priority: 'normal', recordKind: 'work',
+          blockedBy: null, leaseOwner: null, leaseExpiresAt: null, leaseHeartbeatAt: null,
+          workspace: null, branch: null, archivedAt: null
+        }));
+        return {
+          decision: updatedDecision,
+          plan: updatedPlan,
+          supersededPlan,
+          mission: mapMissionRow({ ...state.missionRaw, state: 'running', updated_at: command.now }),
+          tasks: mappedTasks,
+          dependencies,
+          invalidatedTaskIds,
+          cancelledDecisions: [...cancelledDecisions, ...cancelledByReplacement],
+          validationEvidence: currentValidation.evidence,
+          executionEligibility: {
+            status: 'not_dispatched',
+            physicalExecutionStarted: false,
+            launchGranted: false,
+            readyTaskIds: mappedTasks.filter(task => task.state === 'ready').map(task => task.id),
+            waitingTaskIds: mappedTasks.filter(task => task.state === 'waiting').map(task => task.id),
+            reason: '本命令只生成 Mission Task 与依赖，不创建 Run、Dispatch、Lease 或启动许可'
+          },
+          eventIds: [
+            approvalEvent.id, invalidatedEvent?.id, materializedEvent.id, runningEvent.id
+          ].filter(Boolean)
+        };
+      }
+
+      let updatedPlan = plan;
+      if (outcome === 'rejected') {
+        uow.add(
+          `UPDATE mission_plans SET status = 'rejected'
+           WHERE id = ? AND project_id = ? AND mission_id = ? AND version = ?
+             AND plan_hash = ? AND status = 'valid'`,
+          [plan.id, command.projectId, command.missionId, plan.version, plan.planHash],
+          { assertChanges: 1, assertError: () => repositoryError(409, 'PLAN_APPROVAL_CONFLICT',
+            'Plan 状态已发生变化') }
+        );
+        updatedPlan = mapMissionPlanRow({ ...planRowValue, status: 'rejected' });
+      }
+      uow.add(
+        `UPDATE missions SET state = 'planning', updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = 'awaiting_plan_approval'`,
+        [command.now, command.projectId, command.missionId],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const outcomeEvent = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: outcome === 'rejected'
+          ? 'mission.plan_rejected' : 'mission.plan_approval_closed',
+        summary: outcome === 'rejected' ? '人工拒绝当前 Plan 版本' : 'Plan 审批关闭，返回规划',
+        payload: {
+          planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+          decisionId, outcome, actor
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const reopenEvent = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.planning_reopened', summary: '返回规划以生成新的 Plan 版本',
+        payload: {
+          from: 'awaiting_plan_approval', to: 'planning',
+          reason: outcome === 'rejected' ? 'plan_rejected' : `plan_approval_${outcome}`
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      const remaining = database.prepare(`
+        SELECT * FROM human_decisions
+        WHERE project_id = ? AND mission_id = ? AND status = 'pending'
+        ORDER BY requested_at ASC, id ASC
+      `).all(command.projectId, command.missionId)
+        .filter(row => row.id !== decisionId && !otherPending.some(item => item.id === row.id));
+      const cancelledRemaining = cancelPendingDecisionRows(
+        uow, remaining, actor, command.now, command.requestId
+      );
+      return {
+        decision: updatedDecision,
+        plan: updatedPlan,
+        mission: mapMissionRow({ ...state.missionRaw, state: 'planning', updated_at: command.now }),
+        tasks: [],
+        dependencies: [],
+        cancelledDecisions: [...cancelledDecisions, ...cancelledRemaining],
+        executionEligibility: {
+          status: 'not_eligible',
+          physicalExecutionStarted: false,
+          launchGranted: false,
+          readyTaskIds: [],
+          waitingTaskIds: [],
+          reason: 'Plan 尚未批准，没有可执行工作'
+        },
+        eventIds: [outcomeEvent.id, reopenEvent.id]
+      };
+    });
+  }
+
+  function blockMission(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+    const blockerType = requireNonEmptyString(input.blockerType, 'blockerType', 'INVALID_MISSION_COMMAND');
+    if (!['human_decision', 'external_dependency', 'resource', 'run_recovery', 'other'].includes(blockerType)) {
+      throw invalidArgument('INVALID_MISSION_COMMAND', 'blockerType 无效');
+    }
+    const decisionId = input.decisionId == null ? null
+      : requireNonEmptyString(input.decisionId, 'decisionId', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('blockMission', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      const blockedFrom = state.mission.state;
+      if (!['planning', 'awaiting_plan_approval', 'running', 'synthesizing', 'awaiting_review']
+        .includes(blockedFrom)) {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '当前 Mission 状态不能进入 blocked', {
+          state: blockedFrom
+        });
+      }
+      if (['human_decision', 'run_recovery'].includes(blockerType)) {
+        if (!decisionId) {
+          throw invalidArgument('INVALID_MISSION_COMMAND', `${blockerType} 阻塞必须关联 Decision`);
+        }
+        const row = decisionRow(command.projectId, command.missionId, decisionId);
+        if (!row || row.status !== 'pending') {
+          throw repositoryError(409, 'MISSION_BLOCKER_DECISION_REQUIRED',
+            '阻塞必须关联当前 Mission 的 pending Decision', { decisionId });
+        }
+        if (blockerType === 'run_recovery' && row.type !== 'run_recovery') {
+          throw repositoryError(409, 'MISSION_BLOCKER_DECISION_REQUIRED',
+            'run_recovery 阻塞必须关联 run_recovery Decision', { decisionId });
+        }
+      } else if (decisionId) {
+        throw invalidArgument('INVALID_MISSION_COMMAND', '非人工 Decision 阻塞不能携带 decisionId');
+      }
+      uow.add(
+        `UPDATE missions SET state = 'blocked', updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = ?`,
+        [command.now, command.projectId, command.missionId, blockedFrom],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.blocked', summary: 'Mission 进入可恢复阻塞',
+        payload: {
+          from: blockedFrom, to: 'blocked', blockedFrom, blockerType,
+          reason, decisionId, actor
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({ ...state.missionRaw, state: 'blocked', updated_at: command.now }),
+        blocker: { type: blockerType, reason, decisionId, from: blockedFrom },
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function resumeMission(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('resumeMission', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (state.mission.state !== 'blocked') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 blocked Mission 可以恢复', {
+          state: state.mission.state
+        });
+      }
+      const blockedRow = database.prepare(`
+        SELECT payload_json FROM run_events
+        WHERE project_id = ? AND mission_id = ? AND type = 'mission.blocked'
+        ORDER BY sequence DESC LIMIT 1
+      `).get(command.projectId, command.missionId);
+      if (!blockedRow) {
+        throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED', '缺少 Mission 进入 blocked 的可信记录');
+      }
+      const blocker = JSON.parse(blockedRow.payload_json);
+      const target = blocker.blockedFrom;
+      if (!['planning', 'awaiting_plan_approval', 'running', 'synthesizing', 'awaiting_review'].includes(target)) {
+        throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED', '阻塞前状态记录无效');
+      }
+      let decision = null;
+      if (['human_decision', 'run_recovery'].includes(blocker.blockerType)) {
+        if (!blocker.decisionId) {
+          throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED', '缺少关联 Decision');
+        }
+        const row = decisionRow(command.projectId, command.missionId, blocker.decisionId);
+        if (!row) throw repositoryError(404, 'DECISION_NOT_FOUND', '阻塞关联的 Decision 不存在');
+        if (row.status === 'pending') {
+          throw repositoryError(409, 'MISSION_BLOCKER_PENDING', '人工 Decision 尚未解决');
+        }
+        if (blocker.blockerType === 'run_recovery') {
+          const resolved = row.resolution_json ? JSON.parse(row.resolution_json) : null;
+          if (row.status !== 'approved' || resolved?.stopped !== true
+              || resolved?.workspacePreserved !== true || !resolved?.evidence) {
+            throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED',
+              'Run 恢复需要已批准且包含停止与工作区证据的 Decision');
+          }
+        }
+        decision = mapHumanDecisionRow(row);
+      } else {
+        const evidence = input.evidence;
+        if (!((typeof evidence === 'string' && evidence.trim())
+            || (isJsonObject(evidence) && Buffer.byteLength(canonicalJson(evidence), 'utf8') <= 16384))) {
+          throw invalidArgument('MISSION_RESUME_EVIDENCE_REQUIRED', '解除外部阻塞必须提供可复核证据');
+        }
+      }
+      const stillPending = database.prepare(`
+        SELECT id FROM human_decisions
+        WHERE project_id = ? AND mission_id = ? AND status = 'pending'
+        ORDER BY requested_at ASC, id ASC
+      `).all(command.projectId, command.missionId);
+      if (stillPending.length) {
+        throw repositoryError(409, 'MISSION_BLOCKER_PENDING', '仍有未解决的人工 Decision，不能恢复 Mission', {
+          pendingDecisionIds: stillPending.map(item => item.id)
+        });
+      }
+      uow.add(
+        `UPDATE missions SET state = ?, updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = 'blocked'`,
+        [target, command.now, command.projectId, command.missionId],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const evidenceDigest = input.evidence === undefined
+        ? null
+        : createHash('sha256').update(canonicalJson(input.evidence), 'utf8').digest('hex');
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.resumed', summary: '阻塞条件已解决，恢复 Mission 状态',
+        payload: {
+          from: 'blocked', to: target, blockerType: blocker.blockerType,
+          decisionId: blocker.decisionId ?? null, decisionStatus: decision?.status ?? null,
+          reason, evidenceDigest, actor, executionRestarted: false
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({ ...state.missionRaw, state: target, updated_at: command.now }),
+        resumedFrom: 'blocked',
+        decision,
+        executionRestarted: false,
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function cancelMission(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('cancelMission', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (['completed', 'failed', 'cancelled', 'rejected'].includes(state.mission.state)) {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', 'Mission 已处于终态', {
+          state: state.mission.state
+        });
+      }
+      requireNoActiveExecution(command.projectId, command.missionId);
+      const pendingRows = database.prepare(`
+        SELECT * FROM human_decisions
+        WHERE project_id = ? AND mission_id = ? AND status = 'pending'
+        ORDER BY requested_at ASC, id ASC
+      `).all(command.projectId, command.missionId);
+      const cancelled = cancelPendingDecisionRows(
+        uow, pendingRows, actor, command.now, command.requestId
+      );
+      uow.add(
+        `UPDATE missions SET state = 'cancelled', ended_at = ?, updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = ?`,
+        [command.now, command.now, command.projectId, command.missionId, state.mission.state],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.cancelled', summary: '取消 Mission 并保留既有工作记录',
+        payload: {
+          from: state.mission.state, to: 'cancelled', actor, reason,
+          cancelledDecisionIds: cancelled.map(item => item.id),
+          physicalExecutionStopped: false,
+          note: '本命令仅在确认没有活动或失联执行时进入 cancelled'
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({
+          ...state.missionRaw, state: 'cancelled', ended_at: command.now, updated_at: command.now
+        }),
+        cancelledDecisions: cancelled,
+        preservedTaskIds: database.prepare(`
+          SELECT id FROM tasks WHERE project_id = ? AND mission_id = ? ORDER BY id ASC
+        `).all(command.projectId, command.missionId).map(row => row.id),
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function failMission(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+    const failureCode = requireNonEmptyString(input.failureCode, 'failureCode', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('failMission', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (['completed', 'failed', 'cancelled', 'rejected'].includes(state.mission.state)) {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', 'Mission 已处于终态', {
+          state: state.mission.state
+        });
+      }
+      requireNoActiveExecution(command.projectId, command.missionId);
+      const pendingRows = database.prepare(`
+        SELECT * FROM human_decisions
+        WHERE project_id = ? AND mission_id = ? AND status = 'pending'
+        ORDER BY requested_at ASC, id ASC
+      `).all(command.projectId, command.missionId);
+      const cancelled = cancelPendingDecisionRows(
+        uow, pendingRows, actor, command.now, command.requestId
+      );
+      uow.add(
+        `UPDATE missions SET state = 'failed', ended_at = ?, updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = ?`,
+        [command.now, command.now, command.projectId, command.missionId, state.mission.state],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.failed', summary: '系统判定 Mission 不能按当前策略继续',
+        payload: {
+          from: state.mission.state, to: 'failed', actor, failureCode, reason,
+          cancelledDecisionIds: cancelled.map(item => item.id),
+          physicalExecutionStopped: false
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({
+          ...state.missionRaw, state: 'failed', ended_at: command.now, updated_at: command.now
+        }),
+        failureCode,
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function enterMissionSynthesis(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const reason = input.reason == null ? '开始确定性汇总'
+      : requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('enterSynthesis', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (state.mission.state !== 'running') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 running Mission 可以进入 synthesizing', {
+          state: state.mission.state
+        });
+      }
+      const approvedRow = approvedPlanRow(command.projectId, command.missionId);
+      if (!approvedRow) {
+        throw repositoryError(409, 'MISSION_PLAN_NOT_APPROVED', 'Mission 没有当前批准 Plan');
+      }
+      const tasks = database.prepare(`
+        SELECT * FROM tasks WHERE project_id = ? AND mission_id = ? AND source_plan_id = ?
+      `).all(command.projectId, command.missionId, approvedRow.id);
+      if (tasks.length === 0) {
+        throw repositoryError(409, 'MISSION_WORK_INCOMPLETE', 'Mission 尚未生成 Workstream Task');
+      }
+      if (tasks.some(task => !['done', 'closed'].includes(task.state))) {
+        throw repositoryError(409, 'MISSION_WORK_INCOMPLETE', '批准 Plan 的 Task 尚未全部完成', {
+          incompleteTaskIds: tasks.filter(task => !['done', 'closed'].includes(task.state)).map(task => task.id)
+        });
+      }
+      const unresolved = database.prepare(`
+        SELECT d.id FROM task_dependencies d
+        JOIN tasks t ON t.id = d.task_id
+        WHERE t.project_id = ? AND t.mission_id = ? AND t.source_plan_id = ? AND d.resolved_at IS NULL
+        LIMIT 1
+      `).get(command.projectId, command.missionId, approvedRow.id);
+      if (unresolved) {
+        throw repositoryError(409, 'MISSION_WORK_INCOMPLETE', 'Task 依赖尚未全部解除', {
+          dependencyId: unresolved.id
+        });
+      }
+      requireNoActiveExecution(command.projectId, command.missionId);
+      const pending = database.prepare(`
+        SELECT id FROM human_decisions WHERE project_id = ? AND mission_id = ? AND status = 'pending' LIMIT 1
+      `).get(command.projectId, command.missionId);
+      if (pending) {
+        throw repositoryError(409, 'MISSION_DECISION_PENDING', '仍有未解决 Human Decision', {
+          decisionId: pending.id
+        });
+      }
+      uow.add(
+        `UPDATE missions SET state = 'synthesizing', updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = 'running'`,
+        [command.now, command.projectId, command.missionId],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.synthesizing', summary: 'Mission 工作完成，进入确定性汇总阶段',
+        payload: {
+          from: 'running', to: 'synthesizing', actor, reason,
+          approvedPlanId: approvedRow.id, taskIds: tasks.map(task => task.id),
+          synthesisStarted: false
+        },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({ ...state.missionRaw, state: 'synthesizing', updated_at: command.now }),
+        synthesisStarted: false,
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function rejectFinalMission(input) {
+    requireInputObject(input);
+    const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
+    const decisionId = requireNonEmptyString(input.decisionId, 'decisionId', 'INVALID_MISSION_COMMAND');
+    const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
+    return missionCommandTransaction('rejectMission', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      if (state.mission.state !== 'awaiting_review') {
+        throw repositoryError(409, 'MISSION_TRANSITION_INVALID', '只有 awaiting_review Mission 可以拒绝交付', {
+          state: state.mission.state
+        });
+      }
+      requireNoActiveExecution(command.projectId, command.missionId);
+      const row = decisionRow(command.projectId, command.missionId, decisionId);
+      if (!row || row.type !== 'final_acceptance' || row.status !== 'rejected') {
+        throw repositoryError(409, 'FINAL_REJECTION_DECISION_REQUIRED',
+          '拒绝交付需要已解决的 final_acceptance rejected Decision');
+      }
+      uow.add(
+        `UPDATE missions SET state = 'rejected', ended_at = ?, updated_at = ?
+         WHERE project_id = ? AND id = ? AND state = 'awaiting_review'`,
+        [command.now, command.now, command.projectId, command.missionId],
+        { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+          'Mission 状态已发生变化') }
+      );
+      const event = addMissionEvent(uow, {
+        projectId: command.projectId, missionId: command.missionId,
+        type: 'mission.rejected', summary: '人工拒绝最终交付并终止 Mission',
+        payload: { from: 'awaiting_review', to: 'rejected', actor, reason, decisionId },
+        createdAt: command.now, requestId: command.requestId
+      });
+      return {
+        mission: mapMissionRow({
+          ...state.missionRaw, state: 'rejected', ended_at: command.now, updated_at: command.now
+        }),
+        decision: mapHumanDecisionRow(row),
+        eventIds: [event.id]
+      };
+    });
+  }
+
+  function expireDueHumanDecisions(input) {
+    requireInputObject(input);
+    const actor = input.actor || 'system:clock';
+    return missionCommandTransaction('expireDecisions', input, actor, (uow, command) => {
+      const state = planningState(command.projectId, command.missionId);
+      const due = database.prepare(`
+        SELECT * FROM human_decisions
+        WHERE project_id = ? AND mission_id = ? AND status = 'pending'
+          AND expires_at IS NOT NULL AND expires_at <= ?
+        ORDER BY expires_at ASC, id ASC
+      `).all(command.projectId, command.missionId, command.now);
+      const expired = [];
+      for (const row of due) {
+        uow.add(
+          `UPDATE human_decisions SET status = 'expired', resolved_at = ?, resolved_by = NULL,
+            resolution_json = NULL
+           WHERE id = ? AND project_id = ? AND mission_id = ? AND status = 'pending'
+             AND expires_at IS NOT NULL AND expires_at <= ?`,
+          [command.now, row.id, command.projectId, command.missionId, command.now],
+          { assertChanges: 1, assertError: () => repositoryError(409, 'DECISION_ALREADY_RESOLVED',
+            'Decision 已由其他命令处理', { decisionId: row.id }) }
+        );
+        const updated = mapHumanDecisionRow({
+          ...row, status: 'expired', resolved_by: null, resolved_at: command.now, resolution_json: null
+        });
+        addDecisionEvent(uow, updated, command.requestId);
+        expired.push(updated);
+      }
+      let mission = state.mission;
+      let cancelledDecisions = [];
+      let eventIds = [];
+      if (expired.some(decision => decision.type === 'plan_approval')
+          && state.mission.state === 'awaiting_plan_approval') {
+        const expiredIds = new Set(due.map(row => row.id));
+        const remaining = pendingPlanApprovals(command.projectId, command.missionId)
+          .filter(row => !expiredIds.has(row.id));
+        cancelledDecisions = cancelPendingDecisionRows(
+          uow, remaining, actor, command.now, command.requestId
+        );
+        uow.add(
+          `UPDATE missions SET state = 'planning', updated_at = ?
+           WHERE project_id = ? AND id = ? AND state = 'awaiting_plan_approval'`,
+          [command.now, command.projectId, command.missionId],
+          { assertChanges: 1, assertError: () => repositoryError(409, 'MISSION_TRANSITION_INVALID',
+            'Mission 状态已发生变化') }
+        );
+        const reopened = addMissionEvent(uow, {
+          projectId: command.projectId, missionId: command.missionId,
+          type: 'mission.planning_reopened', summary: 'Plan 审批到期，未批准并返回规划',
+          payload: {
+            from: 'awaiting_plan_approval', to: 'planning',
+            expiredDecisionIds: expired.map(decision => decision.id),
+            cancelledDecisionIds: cancelledDecisions.map(decision => decision.id),
+            reason: 'plan_approval_expired'
+          },
+          createdAt: command.now, requestId: command.requestId
+        });
+        eventIds = [reopened.id];
+        mission = mapMissionRow({ ...state.missionRaw, state: 'planning', updated_at: command.now });
+      }
+      return {
+        expiredDecisions: expired,
+        cancelledDecisions,
+        mission,
+        eventIds
+      };
+    });
+  }
+
+  function listMissionTasks(projectIdInput, missionIdInput, sourcePlanIdInput = null) {
+    const projectId = requireNonEmptyString(projectIdInput, 'projectId', 'INVALID_MISSION');
+    const missionId = requireNonEmptyString(missionIdInput, 'missionId', 'INVALID_MISSION');
+    requireProject(projectId);
+    requireMission(projectId, missionId);
+    const planId = sourcePlanIdInput == null ? null
+      : requireNonEmptyString(sourcePlanIdInput, 'sourcePlanId', 'INVALID_MISSION');
+    const rows = planId === null
+      ? database.prepare(`
+        SELECT * FROM tasks WHERE project_id = ? AND mission_id = ?
+        ORDER BY project_number ASC, id ASC
+      `).all(projectId, missionId)
+      : database.prepare(`
+        SELECT * FROM tasks WHERE project_id = ? AND mission_id = ? AND source_plan_id = ?
+        ORDER BY project_number ASC, id ASC
+      `).all(projectId, missionId, planId);
+    return rows.map(mapMissionTaskRow);
+  }
+
+  function listMissionTaskDependencies(projectIdInput, missionIdInput, sourcePlanIdInput = null) {
+    const projectId = requireNonEmptyString(projectIdInput, 'projectId', 'INVALID_MISSION');
+    const missionId = requireNonEmptyString(missionIdInput, 'missionId', 'INVALID_MISSION');
+    requireProject(projectId);
+    requireMission(projectId, missionId);
+    const planId = sourcePlanIdInput == null ? null
+      : requireNonEmptyString(sourcePlanIdInput, 'sourcePlanId', 'INVALID_MISSION');
+    const rows = planId === null
+      ? database.prepare(`
+        SELECT d.* FROM task_dependencies d
+        JOIN tasks t ON t.id = d.task_id
+        WHERE t.project_id = ? AND t.mission_id = ?
+        ORDER BY d.created_at ASC, d.id ASC
+      `).all(projectId, missionId)
+      : database.prepare(`
+        SELECT d.* FROM task_dependencies d
+        JOIN tasks t ON t.id = d.task_id
+        WHERE t.project_id = ? AND t.mission_id = ? AND t.source_plan_id = ?
+        ORDER BY d.created_at ASC, d.id ASC
+      `).all(projectId, missionId, planId);
+    return rows.map(row => ({
+      id: row.id,
+      taskId: row.task_id,
+      blockedByTaskId: row.blocked_by_task_id,
+      condition: row.condition,
+      createdAt: row.created_at,
+      resolvedAt: row.resolved_at ?? null
+    }));
+  }
+
   // Entity write methods added incrementally. Each method receives a
   // UnitOfWork so a single request can group all of its writes into one
   // transaction. SQL is hardcoded per entity; identifiers never come from
@@ -2203,6 +4213,17 @@ export function createRepository({
     getMission,
     listMissions,
     updateMissionDraft,
+    startMissionPlanning,
+    reopenMissionPlanning,
+    blockMission,
+    resumeMission,
+    cancelMission,
+    failMission,
+    enterMissionSynthesis,
+    rejectFinalMission,
+    expireDueHumanDecisions,
+    listMissionTasks,
+    listMissionTaskDependencies,
 
     createMissionPlan,
     getMissionPlan,
@@ -2219,6 +4240,10 @@ export function createRepository({
 
     createPlanApprovalDecision,
     resolvePlanApprovalDecision,
+    submitMissionPlanDraft,
+    runPlanReview,
+    requestPlanApproval,
+    resolvePlanApprovalAndMaterialize,
 
     ...createExecutionRepository({
       database, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId,

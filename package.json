@@ -17,6 +17,7 @@
     "runtime:subagent:test": "node tools/runtime-subagent-test.mjs",
     "runtime:security:test": "node tools/runtime-security-test.mjs",
     "runtime:joint:test": "node tools/runtime-joint-acceptance-test.mjs",
+    "mission:governance:test": "node tools/mission-governance-test.mjs",
     "test": "node tools/test-all.mjs",
     "tasks": "node tools/tasks.mjs",
     "integration": "node tools/integration.mjs",
