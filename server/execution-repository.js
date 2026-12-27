@@ -120,6 +120,9 @@ export function createExecutionRepository({
     if (Buffer.byteLength(summary) > 4096) invalid('summary 超过 4096 字节');
     const type = text(input.type, 'type', 128);
     if (workerReplay && (RESERVED_WORKER_EVENT_TYPES.has(type)
+        || type.startsWith('mission.')
+        || type.startsWith('plan.')
+        || type.startsWith('human_decision.')
         || !/^[a-z][a-z0-9_.-]{0,127}$/.test(type))) {
       invalid('Worker 或 Adapter 不能写入服务端生命周期事件或非法事件类型');
     }

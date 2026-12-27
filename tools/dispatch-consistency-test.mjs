@@ -150,6 +150,15 @@ function restartCases(file) {
     assert.throws(()=>r.appendRunEvent({...scope,...event,runId:'retry',source:'worker'}),{code:'RUN_LEASE_REQUIRED'});
     assert.throws(()=>r.withExecutionTransaction(tx=>tx.createArtifact({...scope,...artifact,runId:'retry',createdBy:'worker'})),{code:'RUN_LEASE_REQUIRED'});
     assert.equal(r.appendWorkerEvent({...token,event}).source,'worker');
+    for (const type of [
+      'plan.review.completed', 'plan.review.escalated',
+      'mission.plan_approved', 'human_decision.requested'
+    ]) {
+      assert.throws(() => r.appendWorkerEvent({
+        ...token,
+        event: { id: `forged-${type}`, type, summary: 'forged server lifecycle event' }
+      }), { code: 'INVALID_EXECUTION_INPUT' }, type);
+    }
     assert.equal(r.createWorkerArtifact({...token,artifact}).createdBy,'worker');
     const written=events(r);
     const replay=r.appendWorkerEvent({...token,event:{...event,requestId:'retry-request'}});

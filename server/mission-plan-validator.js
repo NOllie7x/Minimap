@@ -5,7 +5,7 @@ import {
 import { capabilityNames, strictToolNames } from './runtime-definitions.js';
 
 export const PLAN_SCHEMA_VERSION = 2;
-export const PLAN_VALIDATOR_VERSION = 'mission-plan-validator-v2.0';
+export const PLAN_VALIDATOR_VERSION = 'mission-plan-validator-v2.1';
 export const ACTIVE_MISSION_STATES = Object.freeze([
   'planning', 'awaiting_plan_approval', 'running', 'blocked', 'synthesizing', 'awaiting_review'
 ]);
@@ -85,58 +85,151 @@ function concretePath(value, label, errors, path) {
   return normalized;
 }
 
-function patternRegex(pattern) {
-  let expression = '^';
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index];
-    if (character === '*' && pattern[index + 1] === '*') {
-      expression += '.*';
-      index += 1;
-    } else if (character === '*') {
-      expression += '[^/]*';
-    } else if (character === '?') {
-      expression += '[^/]';
-    } else {
-      expression += character.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&');
+function segmentNfa(pattern) {
+  function closure(states) {
+    const result = new Set(states);
+    const pending = [...result];
+    while (pending.length) {
+      const state = pending.pop();
+      if (pattern[state] === '*' && !result.has(state + 1)) {
+        result.add(state + 1);
+        pending.push(state + 1);
+      }
+    }
+    return result;
+  }
+  function move(states, character) {
+    const next = new Set();
+    for (const state of states) {
+      if (state >= pattern.length) continue;
+      const token = pattern[state];
+      if (token === '*') next.add(state);
+      else if (token === '?' || token === character) next.add(state + 1);
+    }
+    return closure(next);
+  }
+  return { length: pattern.length, start: closure([0]), accept: pattern.length, move };
+}
+
+function segmentAlphabet(left, right) {
+  const literals = new Set();
+  for (const pattern of [left, right]) {
+    for (const character of pattern) {
+      if (character !== '*' && character !== '?') literals.add(character);
     }
   }
-  return new RegExp(expression + '$');
+  return [...literals, '\u0001'];
+}
+
+function segmentLanguagesIntersect(left, right) {
+  if (left === right) return true;
+  const a = segmentNfa(left);
+  const b = segmentNfa(right);
+  const alphabet = segmentAlphabet(left, right);
+  const queue = [{ a: a.start, b: b.start, consumed: false }];
+  const seen = new Set();
+  for (let index = 0; index < queue.length && seen.size < 8192; index += 1) {
+    const state = queue[index];
+    const key = `${[...state.a].sort((x, y) => x - y).join(',')}|`
+      + `${[...state.b].sort((x, y) => x - y).join(',')}|${state.consumed ? 1 : 0}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (state.consumed && state.a.has(a.accept) && state.b.has(b.accept)) return true;
+    for (const character of alphabet) {
+      const nextA = a.move(state.a, character);
+      const nextB = b.move(state.b, character);
+      if (nextA.size && nextB.size) {
+        queue.push({ a: nextA, b: nextB, consumed: true });
+      }
+    }
+  }
+  // A bounded analysis that cannot prove disjointness must remain conservative.
+  return seen.size >= 8192;
+}
+
+function segmentLanguageCovers(broad, narrow) {
+  if (broad === narrow || broad === '*') return true;
+  if (!/[?*]/.test(broad) && !/[?*]/.test(narrow)) return broad === narrow;
+  const wide = segmentNfa(broad);
+  const small = segmentNfa(narrow);
+  const alphabet = segmentAlphabet(broad, narrow);
+  const queue = [{ wide: wide.start, small: small.start, consumed: false }];
+  const seen = new Set();
+  for (let index = 0; index < queue.length && seen.size < 8192; index += 1) {
+    const state = queue[index];
+    const key = `${[...state.wide].sort((x, y) => x - y).join(',')}|`
+      + `${[...state.small].sort((x, y) => x - y).join(',')}|${state.consumed ? 1 : 0}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (state.consumed && state.small.has(small.accept) && !state.wide.has(wide.accept)) {
+      return false;
+    }
+    for (const character of alphabet) {
+      const nextWide = wide.move(state.wide, character);
+      const nextSmall = small.move(state.small, character);
+      if (nextSmall.size) {
+        queue.push({ wide: nextWide, small: nextSmall, consumed: true });
+      }
+    }
+  }
+  return seen.size < 8192;
+}
+
+function pathPatternParts(pattern) {
+  const segments = pattern.split('/');
+  const recursive = segments.at(-1) === '**';
+  return {
+    prefix: recursive ? segments.slice(0, -1) : segments,
+    recursive
+  };
+}
+
+function segmentMatches(pattern, value) {
+  const nfa = segmentNfa(pattern);
+  let states = nfa.start;
+  for (const character of value) {
+    states = nfa.move(states, character);
+    if (states.size === 0) return false;
+  }
+  return states.has(nfa.accept);
 }
 
 function concreteMatches(pattern, concrete) {
-  return patternRegex(pattern).test(concrete);
+  const wildcard = pathPatternParts(pattern);
+  const path = concrete.split('/');
+  if (wildcard.recursive) {
+    return path.length >= wildcard.prefix.length
+      && wildcard.prefix.every((segment, index) => segmentMatches(segment, path[index]));
+  }
+  return path.length === wildcard.prefix.length
+    && wildcard.prefix.every((segment, index) => segmentMatches(segment, path[index]));
 }
 
 function scopeCovers(broad, narrow) {
-  if (broad === narrow) return true;
-  if (broad === '**') return true;
-  if (broad.endsWith('/**')) {
-    const base = broad.slice(0, -3);
-    return narrow === base || narrow.startsWith(base + '/');
+  const wide = pathPatternParts(broad);
+  const small = pathPatternParts(narrow);
+  if (!wide.recursive) {
+    if (small.recursive || wide.prefix.length !== small.prefix.length) return false;
+    return wide.prefix.every((segment, index) =>
+      segmentLanguageCovers(segment, small.prefix[index]));
   }
-  if (!/[?*]/.test(narrow) && !/[?*]/.test(broad)) return broad === narrow;
-  return false;
+  if (small.prefix.length < wide.prefix.length) return false;
+  return wide.prefix.every((segment, index) =>
+    segmentLanguageCovers(segment, small.prefix[index]));
 }
 
 function scopesOverlap(left, right) {
-  if (left === right) return true;
-  if (left === '**' || right === '**') return true;
-  if (left.endsWith('/**') && right.endsWith('/**')) {
-    const leftBase = left.slice(0, -3);
-    const rightBase = right.slice(0, -3);
-    return leftBase === rightBase || leftBase.startsWith(rightBase + '/')
-      || rightBase.startsWith(leftBase + '/');
+  if (left === right || left === '**' || right === '**') return true;
+  const a = pathPatternParts(left);
+  const b = pathPatternParts(right);
+  const common = Math.min(a.prefix.length, b.prefix.length);
+  for (let index = 0; index < common; index += 1) {
+    if (!segmentLanguagesIntersect(a.prefix[index], b.prefix[index])) return false;
   }
-  if (left.endsWith('/**')) {
-    return concreteMatches(left, right) || (!/[?*]/.test(right) && right.startsWith(left.slice(0, -3) + '/'))
-      || right.endsWith('/**') && right.startsWith(left.slice(0, -3) + '/');
-  }
-  if (right.endsWith('/**')) return scopesOverlap(right, left);
-  if (!/[?*]/.test(left)) return concreteMatches(right, left);
-  if (!/[?*]/.test(right)) return concreteMatches(left, right);
-  const leftPrefix = left.split(/[?*]/)[0];
-  const rightPrefix = right.split(/[?*]/)[0];
-  return leftPrefix.startsWith(rightPrefix) || rightPrefix.startsWith(leftPrefix);
+  if (!a.recursive && !b.recursive) return a.prefix.length === b.prefix.length;
+  if (!a.recursive) return b.recursive && a.prefix.length >= b.prefix.length;
+  if (!b.recursive) return a.recursive && b.prefix.length >= a.prefix.length;
+  return true;
 }
 
 function arraysEqual(left, right) {
@@ -173,6 +266,31 @@ export function validatePlannerProfile(profile) {
 
 function evidenceFingerprint(snapshot) {
   return digest(snapshot);
+}
+
+function profileEvidenceRecord(profile) {
+  const capabilities = profile.capabilities ?? {};
+  return {
+    id: profile.id,
+    role: profile.role,
+    version: profile.version,
+    status: profile.status,
+    identity: {
+      provider: profile.provider,
+      executorType: profile.executorType,
+      model: profile.model,
+      reasoningLevel: profile.reasoningLevel ?? null
+    },
+    runtime: {
+      name: capabilities.runtime_name ?? null,
+      version: capabilities.runtime_version ?? null,
+      capabilityRevision: capabilities.runtime_capability_version ?? null,
+      requirementsDigest: digest(capabilities.requirements ?? {}),
+      capabilitiesDigest: digest(capabilities)
+    },
+    permissionDigest: digest(profile.permissionScope ?? null),
+    budgetDigest: digest(profile.budget ?? null)
+  };
 }
 
 export function validateMissionPlan({ mission, project, charter, latestCharter, profiles,
@@ -257,6 +375,26 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
   }
 
   const profileMap = new Map((profiles || []).map(profile => [profile.id, profile]));
+  const planner = profileMap.get(mission.leadAgentId);
+  let plannerEvidence = null;
+  if (!planner) {
+    push('PLAN_PLANNER_PROFILE_INVALID', '$.planning.planner_profile_id',
+      'Lead Planner Profile 不存在或不属于本项目');
+  } else {
+    plannerEvidence = profileEvidenceRecord(planner);
+    try {
+      validatePlannerProfile(planner);
+      const plannerSnapshot = buildAgentProfileSnapshot(planner);
+      const inspected = runtimeMatrix.inspectSnapshot(plannerSnapshot);
+      if (inspected.reason !== 'matched') {
+        push('PLAN_PLANNER_RUNTIME_UNBOUND', '$.planning.planner_profile_id',
+          `Lead Planner Runtime 绑定无效：${inspected.reason}`);
+      }
+    } catch (error) {
+      push('PLAN_PLANNER_PROFILE_INVALID', '$.planning.planner_profile_id',
+        error.message || 'Lead Planner Profile 配置无效');
+    }
+  }
   const workstreams = Array.isArray(plan.workstreams) ? plan.workstreams : [];
   const normalizedWorkstreams = new Map();
   const workstreamOrder = [];
@@ -323,9 +461,10 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
     if (!FAILURE_STRATEGIES.has(workstream.failure_strategy)) {
       push('INVALID_FAILURE_STRATEGY', `${base}.failure_strategy`, 'failure_strategy 无效', key);
     }
+    const workstreamTools = Array.isArray(workstream.tools) ? workstream.tools : [];
     if (!Array.isArray(workstream.tools) || workstream.tools.length > strictToolNames.length
-        || workstream.tools.some(tool => !strictToolNames.includes(tool))
-        || new Set(workstream.tools).size !== workstream.tools.length) {
+        || workstreamTools.some(tool => !strictToolNames.includes(tool))
+        || new Set(workstreamTools).size !== workstreamTools.length) {
       push('INVALID_WORKSTREAM_TOOLS', `${base}.tools`, 'tools 必须是允许的唯一工具列表', key);
     }
     if (!isJsonObject(workstream.runtime_requirements)) {
@@ -378,13 +517,29 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
           push('PLAN_PROFILE_RUNTIME_UNBOUND', `${base}.agent_profile_id`,
             `Profile Runtime 绑定无效：${inspected.reason}`, key);
         }
+        const profileRequirements = profile.capabilities?.requirements;
+        if (snapshot && isJsonObject(profileRequirements)) {
+          for (const [name, expected] of Object.entries(profileRequirements)) {
+            if (!capabilityNames.includes(name)
+                || !['supported', 'unsupported'].includes(expected)) continue;
+            const comparison = runtimeMatrix.compareRequirements(
+              snapshot, { [name]: expected }
+            );
+            if (comparison.reason !== 'matched' || comparison.matches !== true) {
+              const actual = comparison.unmet.find(item => item.name === name)?.actual ?? 'unknown';
+              push('PLAN_RUNTIME_REQUIREMENT_UNMET', `${base}.agent_profile_id`,
+                `Profile 自身要求 Runtime ${name}=${expected}，实际 ${actual}，绑定原因 ${comparison.reason}`,
+                key);
+            }
+          }
+        }
       } catch (error) {
         push('PLAN_PROFILE_CONFIG_INVALID', `${base}.agent_profile_id`,
           error.message || 'Profile 配置无效', key);
       }
       const permission = profile.permissionScope;
       const allowedTools = Array.isArray(permission?.tools) ? permission.tools : [];
-      for (const tool of Array.isArray(workstream.tools) ? workstream.tools : []) {
+      for (const tool of workstreamTools) {
         if (!allowedTools.includes(tool)) {
           push('PLAN_TOOL_NOT_AUTHORIZED', `${base}.tools`, `Profile 未授权工具 ${tool}`, key);
         }
@@ -409,7 +564,7 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
         }
       }
       if (scopes.write_scope.length === 0
-          && (workstream.tools || []).some(tool => tool === 'write_file' || tool === 'edit_file')) {
+          && workstreamTools.some(tool => tool === 'write_file' || tool === 'edit_file')) {
         push('PLAN_WRITE_SCOPE_REQUIRED', `${base}.write_scope`,
           '声明文件写入工具时必须提供写范围', key);
       }
@@ -423,39 +578,38 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
           }
         }
       }
-      if (isJsonObject(workstream.runtime_requirements)) {
-        const effective = { ...workstream.runtime_requirements };
-        if ((workstream.tools || []).includes('mcp_tool')) effective.supports_mcp = 'supported';
-        for (const [name, expected] of Object.entries(effective)) {
-          if (!capabilityNames.includes(name) || !['supported', 'unsupported'].includes(expected)) continue;
-          if (profile.capabilities?.requirements?.[name] !== expected) {
-            push('PLAN_PROFILE_REQUIREMENT_MISSING', `${base}.runtime_requirements.${name}`,
-              `Profile 未声明能力要求 ${name}=${expected}`, key);
-          }
-          if (snapshot) {
-            const comparison = runtimeMatrix.compareRequirements(snapshot, { [name]: expected });
-            if (comparison.reason !== 'matched' || comparison.matches !== true) {
-              const actual = comparison.unmet.find(item => item.name === name)?.actual ?? 'unknown';
-              push('PLAN_RUNTIME_REQUIREMENT_UNMET', `${base}.runtime_requirements.${name}`,
-                `Runtime ${name} 期望 ${expected}，实际 ${actual}`, key);
-            }
-          }
+      const effectiveRuntimeRequirements = {
+        ...(isJsonObject(workstream.runtime_requirements) ? workstream.runtime_requirements : {})
+      };
+      if (workstreamTools.includes('mcp_tool')) {
+        effectiveRuntimeRequirements.supports_mcp = 'supported';
+      }
+      for (const [name, expected] of Object.entries(effectiveRuntimeRequirements)) {
+        if (!capabilityNames.includes(name) || !['supported', 'unsupported'].includes(expected)) continue;
+        const profileExpected = profile.capabilities?.requirements?.[name];
+        if (profileExpected === undefined) {
+          push('PLAN_PROFILE_REQUIREMENT_MISSING', `${base}.runtime_requirements.${name}`,
+            `Profile 未声明能力要求 ${name}=${expected}`, key);
+        } else if (profileExpected !== expected) {
+          push('PLAN_PROFILE_REQUIREMENT_CONFLICT', `${base}.runtime_requirements.${name}`,
+            `Profile 已要求 ${name}=${profileExpected}，工作项不能改为 ${expected}`, key);
         }
-        if (effective.native_subagents === 'supported'
-            && profile.capabilities?.subagent_policy?.enabled !== true) {
-          push('PLAN_SUBAGENT_POLICY_MISMATCH', `${base}.runtime_requirements.native_subagents`,
-            'Plan 要求原生 Subagent，但 Profile 未显式开启', key);
+        if (snapshot) {
+          const comparison = runtimeMatrix.compareRequirements(snapshot, { [name]: expected });
+          if (comparison.reason !== 'matched' || comparison.matches !== true) {
+            const actual = comparison.unmet.find(item => item.name === name)?.actual ?? 'unknown';
+            push('PLAN_RUNTIME_REQUIREMENT_UNMET', `${base}.runtime_requirements.${name}`,
+              `Runtime ${name} 期望 ${expected}，实际 ${actual}，绑定原因 ${comparison.reason}`, key);
+          }
         }
       }
+      if (effectiveRuntimeRequirements.native_subagents === 'supported'
+          && profile.capabilities?.subagent_policy?.enabled !== true) {
+        push('PLAN_SUBAGENT_POLICY_MISMATCH', `${base}.runtime_requirements.native_subagents`,
+          'Plan 要求原生 Subagent，但 Profile 未显式开启', key);
+      }
       if (!profileEvidence.has(profile.id)) {
-        profileEvidence.set(profile.id, {
-          id: profile.id,
-          version: profile.version,
-          status: profile.status,
-          runtimeCapabilityRevision: profile.capabilities?.runtime_capability_version ?? null,
-          permissionDigest: digest(permission),
-          budgetDigest: digest(profile.budget)
-        });
+        profileEvidence.set(profile.id, profileEvidenceRecord(profile));
       }
     }
     normalizedWorkstreams.set(key, {
@@ -751,6 +905,7 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
       budget: missionBudget
     },
     charter: charter ? { version: charter.version, hash: charter.charterHash ?? charter.charter_hash } : null,
+    planner: plannerEvidence,
     profiles: [...profileEvidence.values()].sort((left, right) => left.id.localeCompare(right.id)),
     workstreams: workstreamEvidence
   };

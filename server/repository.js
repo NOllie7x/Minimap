@@ -1900,39 +1900,132 @@ export function createRepository({
     return cancelled;
   }
 
+  function planReviewJournal(plan) {
+    const fingerprint = plan.validationResult?.evidence?.fingerprint ?? null;
+    if (!fingerprint) return { completed: [], escalated: [] };
+    const rows = database.prepare(`
+      SELECT sequence, type, payload_json FROM run_events
+      WHERE project_id = ? AND mission_id = ? AND source = 'server'
+        AND type IN ('plan.review.completed', 'plan.review.escalated')
+      ORDER BY sequence ASC, id ASC
+    `).all(plan.projectId, plan.missionId);
+    const completed = [];
+    const escalated = [];
+    for (const row of rows) {
+      const payload = parseStoredJsonObject(
+        row.payload_json, 'run_events.payload_json', 'PLAN_REVIEW_EVIDENCE_INVALID'
+      );
+      if (payload.planId !== plan.id
+          || payload.planVersion !== plan.version
+          || payload.planHash !== plan.planHash
+          || payload.evidenceFingerprint !== fingerprint) continue;
+      if (row.type === 'plan.review.completed') {
+        if (typeof payload.reviewerId !== 'string' || !payload.reviewerId.trim()
+            || !['approve', 'changes_required', 'reject'].includes(payload.verdict)) {
+          throw repositoryError(409, 'PLAN_REVIEW_EVIDENCE_INVALID',
+            '服务端 Reviewer 事件缺少有效身份或结论');
+        }
+        completed.push(payload);
+      } else {
+        if (typeof payload.decisionId !== 'string' || !payload.decisionId.trim()) {
+          throw repositoryError(409, 'PLAN_REVIEW_EVIDENCE_INVALID',
+            '服务端审查升级事件缺少 Decision 绑定');
+        }
+        escalated.push(payload);
+      }
+    }
+    return { completed, escalated };
+  }
+
+  function planReviewHumanState(plan) {
+    const trusted = planReviewJournal(plan).escalated;
+    if (trusted.length === 0) return { status: 'none' };
+    const decisions = [];
+    for (const event of trusted) {
+      const row = decisionRow(plan.projectId, plan.missionId, event.decisionId);
+      if (!row || row.plan_id !== plan.id
+          || !['clarification', 'scope_conflict'].includes(row.type)) {
+        throw repositoryError(409, 'PLAN_REVIEW_PROVENANCE_INVALID',
+          '审查升级事件绑定的 Decision 与当前 Plan 不一致');
+      }
+      decisions.push(mapHumanDecisionRow(row));
+    }
+    const pending = decisions.filter(decision => decision.status === 'pending');
+    if (pending.length) {
+      const unique = [...new Map(pending.map(decision => [decision.id, decision])).values()];
+      if (unique.length !== 1) {
+        throw repositoryError(409, 'PLAN_REVIEW_PROVENANCE_CONFLICT',
+          '同一 Plan 存在多个可信的 pending 审查决定');
+      }
+      return { status: 'pending', decision: unique[0] };
+    }
+    const outcomes = new Map();
+    for (const decision of decisions) {
+      if (['expired', 'cancelled'].includes(decision.status)) continue;
+      if (decision.status === 'rejected') {
+        outcomes.set('rejected', decision);
+        continue;
+      }
+      if (decision.status !== 'approved') continue;
+      const action = decision.resolution?.decision;
+      if (action === 'allow_original') outcomes.set('allow_original', decision);
+      else if (action === 'accept_findings') outcomes.set('changes_required', decision);
+      else if (action === 'reject_plan') outcomes.set('rejected', decision);
+      else outcomes.set('invalid_resolution', decision);
+    }
+    if (outcomes.size > 1) {
+      throw repositoryError(409, 'PLAN_REVIEW_PROVENANCE_CONFLICT',
+        '同一 Plan 的可信人工审查结论互相冲突');
+    }
+    if (outcomes.has('invalid_resolution')) {
+      return { status: 'invalid_resolution', decision: outcomes.get('invalid_resolution') };
+    }
+    if (outcomes.has('rejected')) return { status: 'rejected', decision: outcomes.get('rejected') };
+    if (outcomes.has('changes_required')) {
+      return { status: 'changes_required', decision: outcomes.get('changes_required') };
+    }
+    if (outcomes.has('allow_original')) {
+      return { status: 'allow_original', decision: outcomes.get('allow_original') };
+    }
+    return { status: 'none' };
+  }
+
   function requirePlanReviewResolved(plan) {
     const triggers = plan.validationResult?.review_triggers || [];
     if (triggers.length === 0) return { required: false, status: 'not_required' };
     if (plan.validationResult?.review_resolution?.status === 'addressed') {
       return { required: true, status: 'addressed', ...plan.validationResult.review_resolution };
     }
-    const decisions = database.prepare(`
-      SELECT * FROM human_decisions
-      WHERE project_id = ? AND mission_id = ? AND plan_id = ?
-        AND type IN ('scope_conflict', 'clarification')
-      ORDER BY requested_at DESC, id DESC
-    `).all(plan.projectId, plan.missionId, plan.id);
-    const pending = decisions.find(item => item.status === 'pending');
-    if (pending) {
+    const human = planReviewHumanState(plan);
+    if (human.status === 'pending') {
       throw repositoryError(409, 'PLAN_REVIEW_PENDING', 'Plan 审查人工决策尚未解决', {
-        decisionId: pending.id
+        decisionId: human.decision.id
       });
     }
-    const rejected = decisions.find(item => item.status === 'rejected');
-    if (rejected) {
+    if (human.status === 'rejected') {
       throw repositoryError(409, 'PLAN_REVIEW_REJECTED', '人工已拒绝当前 Plan 的审查结果', {
-        decisionId: rejected.id
+        decisionId: human.decision.id
       });
     }
-    const approved = decisions.find(item => item.status === 'approved');
-    if (approved) return { required: true, status: 'human_approved', decisionId: approved.id };
-    const rows = database.prepare(`
-      SELECT payload_json FROM run_events
-      WHERE project_id = ? AND mission_id = ? AND type = 'plan.review.completed'
-      ORDER BY sequence ASC
-    `).all(plan.projectId, plan.missionId);
-    const reviews = rows.map(row => JSON.parse(row.payload_json))
-      .filter(payload => payload.planId === plan.id && payload.planVersion === plan.version);
+    if (human.status === 'changes_required') {
+      throw repositoryError(409, 'PLAN_REVIEW_CHANGES_REQUIRED',
+        '人工接受审查发现，必须重新规划并生成新版本', {
+          decisionId: human.decision.id
+        });
+    }
+    if (human.status === 'invalid_resolution') {
+      throw repositoryError(409, 'PLAN_REVIEW_RESOLUTION_INVALID',
+        '审查决定必须明确选择 allow_original、accept_findings 或 reject_plan', {
+          decisionId: human.decision.id
+        });
+    }
+    if (human.status === 'allow_original') {
+      return {
+        required: true, status: 'human_approved', decisionId: human.decision.id,
+        resolution: 'allow_original'
+      };
+    }
+    const reviews = planReviewJournal(plan).completed;
     if (reviews.some(review => review.verdict === 'reject')) {
       throw repositoryError(409, 'PLAN_REVIEW_REJECTED', 'Reviewer 已拒绝当前 Plan');
     }
@@ -2730,6 +2823,16 @@ export function createRepository({
           status: plan.status
         });
       }
+      const currentValidation = validatePlanWith(validate, state, plan.plan);
+      if (currentValidation.outcome !== 'valid'
+          || currentValidation.evidence.fingerprint !== plan.validationResult?.evidence?.fingerprint) {
+        throw repositoryError(409, 'PLAN_VALIDATION_STALE',
+          'Profile、章程、目录或计划上下文已变化，必须重新校验 Plan', {
+            storedEvidenceFingerprint: plan.validationResult?.evidence?.fingerprint ?? null,
+            currentEvidenceFingerprint: currentValidation.evidence.fingerprint,
+            currentOutcome: currentValidation.outcome
+          });
+      }
       const triggers = plan.validationResult.review_triggers || [];
       if (plan.validationResult.review_resolution?.status === 'addressed') {
         return {
@@ -2753,17 +2856,51 @@ export function createRepository({
           eventIds: []
         };
       }
-      const pending = database.prepare(`
-        SELECT * FROM human_decisions
-        WHERE project_id = ? AND mission_id = ? AND plan_id = ?
-          AND type IN ('scope_conflict', 'clarification') AND status = 'pending'
-        ORDER BY requested_at DESC, id DESC LIMIT 1
-      `).get(command.projectId, command.missionId, plan.id);
-      if (pending) {
+      const humanReview = planReviewHumanState(plan);
+      if (humanReview.status === 'pending') {
         return {
           status: 'awaiting_human', plan, mission: state.mission,
-          decision: mapHumanDecisionRow(pending),
+          decision: humanReview.decision,
           review: { required: true, reviewerCount: 0, revisionAttempted: false },
+          eventIds: []
+        };
+      }
+      if (humanReview.status === 'invalid_resolution') {
+        throw repositoryError(409, 'PLAN_REVIEW_RESOLUTION_INVALID',
+          '审查决定必须明确选择 allow_original、accept_findings 或 reject_plan', {
+            decisionId: humanReview.decision.id
+          });
+      }
+      if (humanReview.status === 'allow_original') {
+        return {
+          status: 'review_passed_by_human', plan, mission: state.mission,
+          decision: humanReview.decision,
+          review: {
+            required: true, humanDecisionId: humanReview.decision.id,
+            resolution: 'allow_original'
+          },
+          eventIds: []
+        };
+      }
+      if (humanReview.status === 'changes_required') {
+        return {
+          status: 'review_changes_required', plan, mission: state.mission,
+          decision: humanReview.decision,
+          review: {
+            required: true, humanDecisionId: humanReview.decision.id,
+            resolution: 'accept_findings'
+          },
+          eventIds: []
+        };
+      }
+      if (humanReview.status === 'rejected') {
+        return {
+          status: 'review_rejected', plan, mission: state.mission,
+          decision: humanReview.decision,
+          review: {
+            required: true, humanDecisionId: humanReview.decision.id,
+            resolution: 'reject_plan'
+          },
           eventIds: []
         };
       }
@@ -2772,13 +2909,24 @@ export function createRepository({
           state: state.mission.state
         });
       }
-      const eventRows = database.prepare(`
-        SELECT payload_json FROM run_events
-        WHERE project_id = ? AND mission_id = ? AND type = 'plan.review.completed'
-        ORDER BY sequence ASC
-      `).all(command.projectId, command.missionId);
-      const priorReviews = eventRows.map(row => JSON.parse(row.payload_json))
-        .filter(payload => payload.planId === plan.id && payload.planVersion === plan.version);
+      const priorReviews = planReviewJournal(plan).completed;
+      if (new Set(priorReviews.map(review => review.reviewerId)).size !== priorReviews.length
+          || priorReviews.length > 2) {
+        throw repositoryError(409, 'PLAN_REVIEW_EVIDENCE_INVALID',
+          '同一 Plan 的服务端审查记录超过上限或包含重复 Reviewer');
+      }
+      if (priorReviews.length > 0
+          && priorReviews.every(review => review.verdict === 'approve')) {
+        return {
+          status: 'review_passed', plan, mission: state.mission,
+          review: {
+            required: true, reviewerCount: priorReviews.length,
+            reviewerIds: priorReviews.map(review => review.reviewerId),
+            revisionAttempted: false, completed: true
+          },
+          eventIds: []
+        };
+      }
       const remainingReviewers = Math.max(0, 2 - priorReviews.length);
       const eventIds = [];
       let opinions = [];
@@ -2834,6 +2982,7 @@ export function createRepository({
             type: 'plan.review_requested', summary: '调用有界 Planner 审查',
             payload: {
               planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+              evidenceFingerprint: currentValidation.evidence.fingerprint,
               reviewerId: opinion.reviewerId, triggers: triggers.map(trigger => trigger.code)
             },
             createdAt: command.now, requestId: command.requestId
@@ -2843,6 +2992,7 @@ export function createRepository({
             type: 'plan.review.completed', summary: '记录结构化 Reviewer 意见',
             payload: {
               planId: plan.id, planVersion: plan.version, planHash: plan.planHash,
+              evidenceFingerprint: currentValidation.evidence.fingerprint,
               reviewerId: opinion.reviewerId, verdict: opinion.verdict,
               findingCodes: opinion.findings.map(finding => finding.code),
               findingIds: opinion.findings.map(finding => finding.id),
@@ -2886,7 +3036,8 @@ export function createRepository({
         };
         const options = [
           { id: 'accept_findings', label: '接受审查结论并重新规划' },
-          { id: 'reject_plan', label: '拒绝当前计划' }
+          { id: 'reject_plan', label: '拒绝当前计划' },
+          { id: 'allow_original', label: '明确允许当前计划版本继续' }
         ];
         uow.add(
           `INSERT INTO human_decisions (
@@ -2895,20 +3046,31 @@ export function createRepository({
             requested_by, requested_at, expires_at, resolution_json, resolved_by, resolved_at
           ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, 'pending', ?, ?, ?, ?, 'high', ?, ?, NULL, NULL, NULL, NULL)`,
           [decisionId, command.projectId, command.missionId, plan.id, decisionType,
-            'Plan 审查需要人工决定', '请决定接受审查发现并修订，还是拒绝当前计划。',
+            'Plan 审查需要人工决定', '请明确选择重新规划、拒绝当前计划，或明确允许当前版本继续。',
             canonicalJson(decisionContext), canonicalJson(options), actor, command.now]
         );
         const decisionRow = {
           id: decisionId, project_id: command.projectId, mission_id: command.missionId,
           plan_id: plan.id, task_id: null, related_peer_ask_id: null,
           type: decisionType, status: 'pending', title: 'Plan 审查需要人工决定',
-          question: '请决定接受审查发现并修订，还是拒绝当前计划。',
+          question: '请明确选择重新规划、拒绝当前计划，或明确允许当前版本继续。',
           context_json: canonicalJson(decisionContext), options_json: canonicalJson(options),
           risk_level: 'high', requested_by: actor, requested_at: command.now,
           expires_at: null, resolution_json: null, resolved_by: null, resolved_at: null, run_id: null
         };
         const decision = mapHumanDecisionRow(decisionRow);
         addDecisionEvent(uow, decision, command.requestId);
+        const escalation = addMissionEvent(uow, {
+          projectId: command.projectId, missionId: command.missionId,
+          type: 'plan.review.escalated', summary: '将 Plan 审查升级为受信人工决定',
+          payload: {
+            decisionId, planId: plan.id, planVersion: plan.version,
+            planHash: plan.planHash,
+            evidenceFingerprint: currentValidation.evidence.fingerprint,
+            reason, triggerCodes: triggers.map(trigger => trigger.code)
+          },
+          createdAt: command.now, requestId: command.requestId
+        });
         uow.add(
           `UPDATE missions SET state = 'blocked', updated_at = ?
            WHERE project_id = ? AND id = ? AND state = 'planning'`,
@@ -2937,7 +3099,7 @@ export function createRepository({
             revisionAttempted: detail.revisionAttempted === true,
             reason
           },
-          eventIds: [...eventIds, blocked.id]
+          eventIds: [...eventIds, escalation.id, blocked.id]
         };
       }
 
@@ -3729,6 +3891,45 @@ export function createRepository({
           state: blockedFrom
         });
       }
+      let originalWaitingApproval = null;
+      if (blockedFrom === 'awaiting_plan_approval') {
+        const approvals = pendingPlanApprovals(command.projectId, command.missionId);
+        if (approvals.length !== 1) {
+          throw repositoryError(409, 'MISSION_APPROVAL_WAIT_INVALID',
+            '等待审批阶段必须绑定恰好一个 pending Plan Approval', {
+              pendingPlanApprovalCount: approvals.length
+            });
+        }
+        const approval = mapHumanDecisionRow(approvals[0]);
+        const planRowValue = missionPlanRow(
+          command.projectId, command.missionId, approval.planId
+        );
+        if (!planRowValue) {
+          throw repositoryError(409, 'MISSION_APPROVAL_WAIT_INVALID',
+            '原等待 Plan 审批引用的 Plan 不存在');
+        }
+        const plan = mapMissionPlanRow(planRowValue);
+        const latest = latestPlanRow(command.projectId, command.missionId);
+        const evidenceFingerprint = plan.validationResult?.evidence?.fingerprint ?? null;
+        if (plan.status !== 'valid' || latest?.id !== plan.id
+            || approval.planBinding?.projectId !== command.projectId
+            || approval.planBinding?.missionId !== command.missionId
+            || approval.planBinding?.planId !== plan.id
+            || approval.planBinding?.planVersion !== plan.version
+            || approval.planBinding?.planHash !== plan.planHash
+            || approval.context?.validationEvidence?.fingerprint !== evidenceFingerprint
+            || !evidenceFingerprint) {
+          throw repositoryError(409, 'MISSION_APPROVAL_WAIT_INVALID',
+            '原等待 Plan 审批与当前 Plan 版本、Hash 或证据不一致');
+        }
+        originalWaitingApproval = {
+          decisionId: approval.id,
+          planId: plan.id,
+          planVersion: plan.version,
+          planHash: plan.planHash,
+          evidenceFingerprint
+        };
+      }
       if (['human_decision', 'run_recovery'].includes(blockerType)) {
         if (!decisionId) {
           throw invalidArgument('INVALID_MISSION_COMMAND', `${blockerType} 阻塞必须关联 Decision`);
@@ -3737,6 +3938,12 @@ export function createRepository({
         if (!row || row.status !== 'pending') {
           throw repositoryError(409, 'MISSION_BLOCKER_DECISION_REQUIRED',
             '阻塞必须关联当前 Mission 的 pending Decision', { decisionId });
+        }
+        if (row.type === 'plan_approval') {
+          throw repositoryError(409, 'PLAN_APPROVAL_NOT_GENERIC_BLOCKER',
+            'Plan Approval 必须使用专用审批命令，不能伪装成通用阻塞 Decision', {
+              decisionId
+            });
         }
         if (blockerType === 'run_recovery' && row.type !== 'run_recovery') {
           throw repositoryError(409, 'MISSION_BLOCKER_DECISION_REQUIRED',
@@ -3757,19 +3964,21 @@ export function createRepository({
         type: 'mission.blocked', summary: 'Mission 进入可恢复阻塞',
         payload: {
           from: blockedFrom, to: 'blocked', blockedFrom, blockerType,
-          reason, decisionId, actor
+          reason, decisionId, actor, originalWaitingApproval
         },
         createdAt: command.now, requestId: command.requestId
       });
       return {
         mission: mapMissionRow({ ...state.missionRaw, state: 'blocked', updated_at: command.now }),
-        blocker: { type: blockerType, reason, decisionId, from: blockedFrom },
+        blocker: {
+          type: blockerType, reason, decisionId, from: blockedFrom, originalWaitingApproval
+        },
         eventIds: [event.id]
       };
     });
   }
 
-  function resumeMission(input) {
+  function resumeMission(input, validate = null) {
     requireInputObject(input);
     const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
     const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
@@ -3789,7 +3998,7 @@ export function createRepository({
         throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED', '缺少 Mission 进入 blocked 的可信记录');
       }
       const blocker = JSON.parse(blockedRow.payload_json);
-      const target = blocker.blockedFrom;
+      let target = blocker.blockedFrom;
       if (!['planning', 'awaiting_plan_approval', 'running', 'synthesizing', 'awaiting_review'].includes(target)) {
         throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED', '阻塞前状态记录无效');
       }
@@ -3819,11 +4028,121 @@ export function createRepository({
           throw invalidArgument('MISSION_RESUME_EVIDENCE_REQUIRED', '解除外部阻塞必须提供可复核证据');
         }
       }
+      let waitingApprovalDecision = null;
+      let waitingApprovalOutcome = null;
+      let preservedWaitingApproval = null;
+      if (target === 'awaiting_plan_approval') {
+        const waiting = blocker.originalWaitingApproval;
+        if (!isJsonObject(waiting)
+            || typeof waiting.decisionId !== 'string' || !waiting.decisionId
+            || typeof waiting.planId !== 'string' || !waiting.planId
+            || !Number.isSafeInteger(waiting.planVersion) || waiting.planVersion < 1
+            || typeof waiting.planHash !== 'string' || !PLAN_HASH_PATTERN.test(waiting.planHash)
+            || typeof waiting.evidenceFingerprint !== 'string'
+            || !/^[a-f0-9]{64}$/.test(waiting.evidenceFingerprint)) {
+          throw repositoryError(409, 'MISSION_RESUME_EVIDENCE_REQUIRED',
+            '等待审批任务进入 blocked 时缺少原 Plan Approval 精确绑定');
+        }
+        const row = decisionRow(command.projectId, command.missionId, waiting.decisionId);
+        if (!row) {
+          target = 'planning';
+          waitingApprovalOutcome = 'missing';
+        } else {
+          const mapped = mapHumanDecisionRow(row);
+          const bindingMatches = mapped.type === 'plan_approval'
+            && mapped.planId === waiting.planId
+            && mapped.planBinding?.projectId === command.projectId
+            && mapped.planBinding?.missionId === command.missionId
+            && mapped.planBinding?.planVersion === waiting.planVersion
+            && mapped.planBinding?.planHash === waiting.planHash
+            && mapped.context?.validationEvidence?.fingerprint === waiting.evidenceFingerprint;
+          if (!bindingMatches) {
+            if (row.status === 'approved') {
+              throw repositoryError(409, 'MISSION_APPROVAL_STATE_CONFLICT',
+                '阻塞期间的 Plan Approval 绑定不一致，但记录已标记批准', {
+                  decisionId: row.id
+                });
+            }
+            if (row.status === 'pending') {
+              waitingApprovalDecision = cancelPendingDecisionRows(
+                uow, [row], actor, command.now, command.requestId
+              )[0];
+            }
+            target = 'planning';
+            waitingApprovalOutcome = 'invalidated';
+          } else if (row.status === 'pending') {
+            const expiresAtMs = row.expires_at === null ? null : Date.parse(row.expires_at);
+            const expired = expiresAtMs !== null
+              && Number.isFinite(expiresAtMs)
+              && expiresAtMs <= Date.parse(command.now);
+            const planRowValue = missionPlanRow(
+              command.projectId, command.missionId, waiting.planId
+            );
+            const plan = planRowValue ? mapMissionPlanRow(planRowValue) : null;
+            const latest = latestPlanRow(command.projectId, command.missionId);
+            const planStillValid = plan !== null
+              && plan.status === 'valid'
+              && plan.version === waiting.planVersion
+              && plan.planHash === waiting.planHash
+              && latest?.id === plan.id
+              && plan.validationResult?.evidence?.fingerprint === waiting.evidenceFingerprint;
+            let currentEvidenceValid = true;
+            if (planStillValid && typeof validate === 'function') {
+              const current = validatePlanWith(validate, state, plan.plan);
+              currentEvidenceValid = current.outcome === 'valid'
+                && current.evidence.fingerprint === waiting.evidenceFingerprint;
+            }
+            if (!expired && planStillValid && currentEvidenceValid) {
+              target = 'awaiting_plan_approval';
+              waitingApprovalOutcome = 'preserved';
+              waitingApprovalDecision = mapped;
+              preservedWaitingApproval = mapped.id;
+            } else {
+              if (expired) {
+                uow.add(
+                  `UPDATE human_decisions SET status = 'expired', resolved_at = ?,
+                     resolved_by = NULL, resolution_json = NULL
+                   WHERE id = ? AND project_id = ? AND mission_id = ? AND status = 'pending'`,
+                  [command.now, row.id, command.projectId, command.missionId],
+                  { assertChanges: 1, assertError: () => repositoryError(409,
+                    'DECISION_ALREADY_RESOLVED', 'Plan Approval Decision 已被其他命令处理', {
+                      decisionId: row.id
+                    }) }
+                );
+                waitingApprovalDecision = mapHumanDecisionRow({
+                  ...row, status: 'expired', resolved_by: null, resolved_at: command.now,
+                  resolution_json: null
+                });
+                addDecisionEvent(uow, waitingApprovalDecision, command.requestId);
+              } else {
+                waitingApprovalDecision = cancelPendingDecisionRows(
+                  uow, [row], actor, command.now, command.requestId
+                )[0];
+              }
+              target = 'planning';
+              waitingApprovalOutcome = expired ? 'expired' : 'invalidated';
+            }
+          } else if (row.status === 'approved') {
+            throw repositoryError(409, 'MISSION_APPROVAL_STATE_CONFLICT',
+              '阻塞期间出现已批准 Plan Approval，但仍缺少对应的任务生成事务', {
+                decisionId: row.id
+              });
+          } else {
+            waitingApprovalDecision = mapped;
+            target = 'planning';
+            waitingApprovalOutcome = row.status === 'rejected'
+              ? 'rejected' : row.status;
+          }
+        }
+      }
       const stillPending = database.prepare(`
         SELECT id FROM human_decisions
         WHERE project_id = ? AND mission_id = ? AND status = 'pending'
         ORDER BY requested_at ASC, id ASC
-      `).all(command.projectId, command.missionId);
+      `).all(command.projectId, command.missionId)
+        .filter(item => item.id !== preservedWaitingApproval
+          && !(waitingApprovalDecision?.status !== 'pending'
+            && item.id === waitingApprovalDecision?.id));
       if (stillPending.length) {
         throw repositoryError(409, 'MISSION_BLOCKER_PENDING', '仍有未解决的人工 Decision，不能恢复 Mission', {
           pendingDecisionIds: stillPending.map(item => item.id)
@@ -3845,6 +4164,11 @@ export function createRepository({
         payload: {
           from: 'blocked', to: target, blockerType: blocker.blockerType,
           decisionId: blocker.decisionId ?? null, decisionStatus: decision?.status ?? null,
+          originalWaitingApproval: blocker.originalWaitingApproval ?? null,
+          waitingApprovalOutcome,
+          awaitingApprovalPreserved: preservedWaitingApproval !== null,
+          waitingApprovalDecisionId: waitingApprovalDecision?.id ?? null,
+          waitingApprovalDecisionStatus: waitingApprovalDecision?.status ?? null,
           reason, evidenceDigest, actor, executionRestarted: false
         },
         createdAt: command.now, requestId: command.requestId
@@ -3852,7 +4176,9 @@ export function createRepository({
       return {
         mission: mapMissionRow({ ...state.missionRaw, state: target, updated_at: command.now }),
         resumedFrom: 'blocked',
-        decision,
+        decision: decision ?? waitingApprovalDecision,
+        awaitingApprovalPreserved: preservedWaitingApproval !== null,
+        waitingApprovalOutcome,
         executionRestarted: false,
         eventIds: [event.id]
       };

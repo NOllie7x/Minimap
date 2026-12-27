@@ -38,6 +38,7 @@ function createSetup({
   name = 'case', file = ':memory:', capabilityStatuses = completeSupportedStatuses(),
   reviewerCallbacks = [], revise = null, plannerRequirements = {},
   workerRequirements = {}, workerTools = ['read_file', 'write_file', 'run_tests'],
+  workerReadScopes = ['src/**'], workerWriteScopes = ['src/**'],
   runtimeMatrix: suppliedMatrix = null, identity: suppliedIdentity = null
 } = {}) {
   setupCounter += 1;
@@ -97,7 +98,7 @@ function createSetup({
     reasoningLevel: 'medium',
     capabilities: baseCapabilities(identity, { requirements: workerRequirements }),
     permissionScope: basePermission({
-      tools: workerTools, read: ['src/**'], write: ['src/**']
+      tools: workerTools, read: workerReadScopes, write: workerWriteScopes
     }),
     budget: baseBudget()
   });
@@ -256,6 +257,19 @@ function resolveApprove(setup, approved, key = 'approve-plan') {
   });
 }
 
+function resolveReviewDecision(setup, decision, action, key, outcome = 'approved') {
+  return setup.service.resolveHumanDecision(setup.context, {
+    missionId: setup.mission.id,
+    idempotencyKey: key,
+    decisionId: decision.id,
+    outcome,
+    resolution: {
+      decision: action,
+      reason: `fixture review decision: ${action}`
+    }
+  });
+}
+
 function eventTypes(setup, missionId = setup.mission.id) {
   return setup.repository.listRunEventsAfterCursor({
     projectId: setup.projectId, missionId, limit: 200
@@ -266,6 +280,31 @@ function assertNoExecutionArtifacts(setup, missionId = setup.mission.id) {
   assert.equal(setup.database.prepare('SELECT count(*) n FROM agent_runs WHERE mission_id=?').get(missionId).n, 0);
   assert.equal(setup.database.prepare('SELECT count(*) n FROM run_dispatches WHERE mission_id=?').get(missionId).n, 0);
   assert.equal(setup.database.prepare('SELECT count(*) n FROM execution_commands WHERE mission_id=?').get(missionId).n, 0);
+}
+
+function missionFacts(setup, missionId = setup.mission.id) {
+  const count = (sql, ...values) => Number(setup.database.prepare(sql).get(...values).n);
+  return {
+    missionState: setup.repository.getMission(setup.projectId, missionId).state,
+    plans: count('SELECT count(*) AS n FROM mission_plans WHERE mission_id = ?', missionId),
+    decisions: count('SELECT count(*) AS n FROM human_decisions WHERE mission_id = ?', missionId),
+    tasks: count('SELECT count(*) AS n FROM tasks WHERE mission_id = ?', missionId),
+    dependencies: count(`
+      SELECT count(*) AS n FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
+      WHERE t.mission_id = ?
+    `, missionId),
+    events: count('SELECT count(*) AS n FROM run_events WHERE mission_id = ?', missionId),
+    receipts: count('SELECT count(*) AS n FROM idempotency_keys'),
+    runs: count('SELECT count(*) AS n FROM agent_runs WHERE mission_id = ?', missionId),
+    dispatches: count('SELECT count(*) AS n FROM run_dispatches WHERE mission_id = ?', missionId),
+    executionCommands: count(
+      'SELECT count(*) AS n FROM execution_commands WHERE mission_id = ?', missionId
+    )
+  };
+}
+
+function assertMissionFactsUnchanged(setup, before, label) {
+  assert.deepEqual(missionFacts(setup), before, label);
 }
 
 function cleanup(setup) {
@@ -380,6 +419,30 @@ async function invalidPlanCases() {
     ['write-conflict', setup => planV2(setup, [
       workstream(setup, 'A', { write_scope: ['src/shared/**'] }),
       workstream(setup, 'B', { write_scope: ['src/shared/**'] })
+    ]), 'PLAN_WRITE_CONFLICT'],
+    ['wildcard-write-intersection', setup => planV2(setup, [
+      workstream(setup, 'A', { write_scope: ['src/shared/**'] }),
+      workstream(setup, 'B', { write_scope: ['src/*/config.json'] })
+    ]), 'PLAN_WRITE_CONFLICT'],
+    ['wildcard-write-intersection-swapped', setup => planV2(setup, [
+      workstream(setup, 'A', { write_scope: ['src/*/config.json'] }),
+      workstream(setup, 'B', { write_scope: ['src/shared/**'] })
+    ]), 'PLAN_WRITE_CONFLICT'],
+    ['wildcard-read-write-intersection', setup => planV2(setup, [
+      workstream(setup, 'A', {
+        write_scope: ['SRC\\Shared\\**'], read_only_scope: ['src/**']
+      }),
+      workstream(setup, 'B', {
+        write_scope: ['src/b/**'], read_only_scope: ['src\\*\\Config.json']
+      })
+    ]), 'PLAN_READ_WRITE_CONFLICT'],
+    ['wildcard-question-overlap', setup => planV2(setup, [
+      workstream(setup, 'A', { write_scope: ['src/a?/**'] }),
+      workstream(setup, 'B', { write_scope: ['src/a1/file.json'] })
+    ]), 'PLAN_WRITE_CONFLICT'],
+    ['wildcard-recursive-overlap', setup => planV2(setup, [
+      workstream(setup, 'A', { write_scope: ['src/*/**'] }),
+      workstream(setup, 'B', { write_scope: ['src/a/**'] })
     ]), 'PLAN_WRITE_CONFLICT'],
     ['unauthorized-tool', setup => planV2(setup, [
       workstream(setup, 'A', { tools: ['read_file', 'network_request'] })
@@ -566,6 +629,89 @@ async function invalidPlanCases() {
         idempotencyKey: 'empty-optional-lists'
       });
       assert.equal(emptyListsResult.validation.outcome, 'valid');
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'disjoint-path-patterns', workerReadScopes: ['**'], workerWriteScopes: ['**']
+    });
+    try {
+      const plan = planV2(setup, [
+        workstream(setup, 'A', {
+          read_only_scope: ['src/**'], write_scope: ['src/**']
+        }),
+        workstream(setup, 'B', {
+          read_only_scope: ['src2/**'], write_scope: ['src2/**']
+        })
+      ]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      assert.equal(submitted.validation.errors.some(error =>
+        ['PLAN_WRITE_CONFLICT', 'PLAN_READ_WRITE_CONFLICT'].includes(error.code)), false);
+      assert.deepEqual(submitted.validation.topology.batches, [['A', 'B']]);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'malformed-workstream-inputs' });
+    try {
+      setup.service.startPlanning(setup.context, {
+        missionId: setup.mission.id, idempotencyKey: 'malformed-start', reason: 'start'
+      });
+      const malformedTools = [
+        ['object', {}], ['number', 42], ['string', 'write_file'], ['null', null],
+        ['element', ['read_file', 7]], ['duplicate', ['read_file', 'read_file']]
+      ];
+      let expectedVersion = null;
+      for (const [name, value] of malformedTools) {
+        const item = workstream(setup, 'A', { tools: value });
+        const plan = planV2(setup, [item], {
+          integration_order: ['A'],
+          planning: {
+            revision: 0, planner_profile_id: setup.planner.id,
+            proposal_id: `malformed-tools-${name}`
+          }
+        });
+        const result = setup.service.submitPlanDraft(setup.context, {
+          missionId: setup.mission.id,
+          schemaVersion: 2,
+          plan,
+          expectedLatestVersion: expectedVersion,
+          idempotencyKey: `malformed-tools-${name}`
+        });
+        assert.equal(result.plan.status, 'invalid', name);
+        assert.ok(result.validation.errors.some(error =>
+          error.code === 'INVALID_WORKSTREAM_TOOLS'
+          && error.path === '$.workstreams[0].tools'), name);
+        expectedVersion = result.plan.version;
+      }
+      const wrongShapes = [
+        ['depends_on', {}, 'INVALID_WORKSTREAM_DEPENDENCIES'],
+        ['interface_contracts', {}, 'INVALID_INTERFACE_REFERENCES'],
+        ['shared_files', {}, 'INVALID_SHARED_FILE_REFERENCES'],
+        ['runtime_requirements', [], 'INVALID_RUNTIME_REQUIREMENTS']
+      ];
+      for (const [field, value, code] of wrongShapes) {
+        const item = workstream(setup, 'A', { [field]: value });
+        const plan = planV2(setup, [item], {
+          integration_order: ['A'],
+          planning: {
+            revision: 0, planner_profile_id: setup.planner.id,
+            proposal_id: `wrong-shape-${field}`
+          }
+        });
+        const result = setup.service.submitPlanDraft(setup.context, {
+          missionId: setup.mission.id,
+          schemaVersion: 2,
+          plan,
+          expectedLatestVersion: expectedVersion,
+          idempotencyKey: `wrong-shape-${field}`
+        });
+        assert.equal(result.plan.status, 'invalid', field);
+        assert.ok(result.validation.errors.some(error =>
+          error.code === code && error.path.startsWith(`$.workstreams[0].${field}`)), field);
+        expectedVersion = result.plan.version;
+      }
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
     } finally { cleanup(setup); }
   }
   for (const dimension of [
@@ -846,6 +992,69 @@ async function faultInjectionCases() {
 
 async function capabilityAndStalenessCases() {
   {
+    const setup = createSetup({
+      name: 'profile-own-requirement-unknown',
+      capabilityStatuses: completeSupportedStatuses({ supports_resume: 'unknown' }),
+      workerRequirements: { supports_resume: 'supported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_RUNTIME_REQUIREMENT_UNMET'
+        && error.path === '$.workstreams[0].agent_profile_id'));
+      assert.equal(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_RUNTIME_REQUIREMENT_UNMET'
+        && error.path.includes('runtime_requirements')), false);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'profile-own-requirement-unsupported',
+      capabilityStatuses: completeSupportedStatuses({ supports_resume: 'unsupported' }),
+      workerRequirements: { supports_resume: 'supported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_RUNTIME_REQUIREMENT_UNMET'));
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'profile-workstream-requirement-conflict',
+      capabilityStatuses: completeSupportedStatuses({ supports_resume: 'unsupported' }),
+      workerRequirements: { supports_resume: 'unsupported' }
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A', {
+        runtime_requirements: { supports_resume: 'supported' }
+      })]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'invalid');
+      assert.ok(submitted.validation.errors.some(error =>
+        error.code === 'PLAN_PROFILE_REQUIREMENT_CONFLICT'));
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'unrequired-unknown-single-agent',
+      capabilityStatuses: completeSupportedStatuses({ supports_resume: 'unknown' })
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      assert.equal(submitted.plan.status, 'valid');
+      const requested = approvalRequest(setup, submitted.plan);
+      const approved = resolveApprove(setup, requested);
+      assert.equal(approved.tasks.length, 1);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
     const setup = createSetup({ name: 'archived-and-forged-identity' });
     try {
       assert.throws(() => setup.service.startPlanning(setup.context, {
@@ -938,12 +1147,83 @@ async function capabilityAndStalenessCases() {
       setup.repository.updateAgentProfile(setup.projectId, setup.worker.id, {
         expectedVersion: setup.worker.version, model: 'fixture-model-v2'
       });
+      const beforeStaleRequest = missionFacts(setup);
       assert.throws(() => approvalRequest(setup, submitted.plan), {
         code: 'PLAN_VALIDATION_STALE'
       });
+      assertMissionFactsUnchanged(
+        setup, beforeStaleRequest, 'stale Profile validation must have no approval side effects'
+      );
       assert.equal(setup.repository.listHumanDecisions({
         projectId: setup.projectId, missionId: setup.mission.id, type: 'plan_approval'
       }).length, 0);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'planner-writable-before-approval' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      setup.repository.updateAgentProfile(setup.projectId, setup.planner.id, {
+        expectedVersion: setup.planner.version,
+        permissionScope: basePermission({
+          tools: ['read_file', 'write_file'], read: ['**'], write: ['src/**']
+        })
+      });
+      const beforeWritablePlanner = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan), {
+        code: 'PLAN_VALIDATION_STALE'
+      });
+      assertMissionFactsUnchanged(
+        setup, beforeWritablePlanner, 'writable Lead Planner drift must have no approval side effects'
+      );
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId: setup.projectId, missionId: setup.mission.id, type: 'plan_approval'
+      }).length, 0);
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'planner-disabled-before-approval' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      setup.database.prepare(
+        "UPDATE agent_profiles SET status = 'disabled', version = version + 1 WHERE id = ?"
+      ).run(setup.planner.id);
+      const beforeDisabledPlanner = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan), {
+        code: 'PLAN_VALIDATION_STALE'
+      });
+      assertMissionFactsUnchanged(
+        setup, beforeDisabledPlanner, 'disabled Lead Planner drift must have no approval side effects'
+      );
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId: setup.projectId, missionId: setup.mission.id, type: 'plan_approval'
+      }).length, 0);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'planner-version-after-request' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      const requested = approvalRequest(setup, submitted.plan);
+      setup.repository.updateAgentProfile(setup.projectId, setup.planner.id, {
+        expectedVersion: setup.planner.version, model: 'fixture-planner-v2'
+      });
+      const beforePlannerEvidenceDrift = missionFacts(setup);
+      assert.throws(() => resolveApprove(setup, requested), {
+        code: 'PLAN_EVIDENCE_STALE'
+      });
+      assertMissionFactsUnchanged(
+        setup, beforePlannerEvidenceDrift, 'Lead Planner drift must roll back approval completely'
+      );
+      assert.equal(setup.repository.getHumanDecision({
+        projectId: setup.projectId, missionId: setup.mission.id, id: requested.decision.id
+      }).status, 'pending');
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assertNoExecutionArtifacts(setup);
     } finally { cleanup(setup); }
   }
   {
@@ -1468,7 +1748,10 @@ async function reviewEscalationRestartCase() {
       missionId: setup.mission.id,
       decisionId: escalated.decision.id,
       outcome: 'approved',
-      resolution: { decision: 'accept findings' },
+      resolution: {
+        decision: 'allow_original',
+        reason: 'human explicitly allows the reviewed original version'
+      },
       idempotencyKey: 'resolve-escalation'
     });
     const resumed = setup.service.resumeMission(setup.context, {
@@ -1572,6 +1855,521 @@ async function revisionStillUnresolvedCase() {
     } finally { cleanup(failing); }
   }
   console.log('ok: unresolved findings persist one revision, invalid version and human escalation');
+}
+
+async function reviewProvenanceCases() {
+  for (const type of ['clarification', 'scope_conflict']) {
+    const setup = createSetup({ name: `forged-review-${type}` });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')], {
+        risks: [{ description: 'requires trusted review', severity: 'high' }]
+      });
+      const { submitted } = startAndSubmit(setup, plan);
+      const beforeRequiredReview = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan), {
+        code: 'PLAN_REVIEW_REQUIRED'
+      });
+      assertMissionFactsUnchanged(
+        setup, beforeRequiredReview, 'missing trusted review must have no approval side effects'
+      );
+      const forged = setup.service.createHumanDecision(setup.context, {
+        missionId: setup.mission.id,
+        ...(type === 'scope_conflict' ? { planId: submitted.plan.id } : {}),
+        type,
+        title: 'Ordinary decision cannot replace review',
+        question: 'Only naming preference?',
+        context: {
+          reason: 'forged review approval',
+          planBinding: {
+            projectId: setup.projectId, missionId: setup.mission.id,
+            planId: submitted.plan.id, planVersion: submitted.plan.version,
+            planHash: submitted.plan.planHash
+          },
+          evidenceFingerprint: submitted.plan.validationResult.evidence.fingerprint,
+          reviewTriggers: submitted.plan.validationResult.review_triggers,
+          trustedReview: true
+        },
+        options: ['allow_original', 'accept_findings'],
+        riskLevel: 'low',
+        idempotencyKey: `forged-review-create-${type}`
+      });
+      setup.service.blockMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: `forged-review-block-${type}`,
+        blockerType: 'human_decision',
+        decisionId: forged.id,
+        reason: 'test ordinary server mission.blocked cannot prove review provenance'
+      });
+      resolveReviewDecision(
+        setup, forged, 'allow_original', `forged-review-resolve-${type}`
+      );
+      const resumed = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: `forged-review-resume-${type}`,
+        reason: 'ordinary decision resolved'
+      });
+      assert.equal(resumed.mission.state, 'planning');
+      const beforeRejectedApproval = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan, {
+        key: `forged-review-request-${type}`
+      }), { code: 'PLAN_REVIEW_REQUIRED' });
+      assertMissionFactsUnchanged(
+        setup, beforeRejectedApproval, `forged ${type} review approval must have no side effects`
+      );
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assert.equal(setup.repository.listHumanDecisions({
+        projectId: setup.projectId, missionId: setup.mission.id, type: 'plan_approval'
+      }).length, 0);
+      assert.equal(eventTypes(setup).includes('mission.plan_approved'), false);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
+    let reviewerCalls = 0;
+    const setup = createSetup({
+      name: 'pending-clarification-does-not-preempt-review',
+      reviewerCallbacks: [() => {
+        reviewerCalls += 1;
+        return { verdict: 'approve', findings: [], evidence: 'reviewed independently' };
+      }]
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')], {
+        risks: [{ description: 'high risk', severity: 'high' }]
+      });
+      const { submitted } = startAndSubmit(setup, plan);
+      setup.service.createHumanDecision(setup.context, {
+        missionId: setup.mission.id,
+        type: 'clarification',
+        title: 'Unrelated naming question',
+        question: 'Which fixture label?',
+        context: { unrelated: true },
+        options: ['one', 'two'],
+        riskLevel: 'low',
+        idempotencyKey: 'unrelated-pending-clarification'
+      });
+      const reviewed = setup.service.reviewPlan(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'review-with-ordinary-pending',
+        planId: submitted.plan.id,
+        expectedPlanVersion: submitted.plan.version,
+        expectedPlanHash: submitted.plan.planHash
+      });
+      assert.equal(reviewed.status, 'review_passed');
+      assert.equal(reviewerCalls, 1);
+      assert.equal(setup.repository.getMission(setup.projectId, setup.mission.id).state, 'planning');
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'review-accept-findings-requires-replan',
+      reviewerCallbacks: [() => ({
+        verdict: 'changes_required',
+        findings: [{
+          id: 'PLAN-FIX-1', code: 'PLAN_SCOPE_TOO_WIDE', severity: 'high',
+          evidence: 'fixture evidence', recommendation: 'narrow or revise the plan'
+        }],
+        evidence: 'independent structured finding'
+      })]
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')], {
+        risks: [{ description: 'high risk', severity: 'high' }]
+      });
+      const { submitted } = startAndSubmit(setup, plan);
+      const escalated = setup.service.reviewPlan(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'review-findings',
+        planId: submitted.plan.id,
+        expectedPlanVersion: submitted.plan.version,
+        expectedPlanHash: submitted.plan.planHash
+      });
+      assert.equal(escalated.status, 'awaiting_human');
+      resolveReviewDecision(
+        setup, escalated.decision, 'accept_findings', 'accept-review-findings'
+      );
+      const resumed = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-accepted-findings',
+        reason: 'human accepted findings and requires a new version'
+      });
+      assert.equal(resumed.mission.state, 'planning');
+      const beforeOldVersionApproval = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan, {
+        key: 'request-with-accepted-findings'
+      }), { code: 'PLAN_REVIEW_CHANGES_REQUIRED' });
+      assertMissionFactsUnchanged(
+        setup, beforeOldVersionApproval, 'accepted findings must not approve old version'
+      );
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      const revisedPlan = structuredClone(plan);
+      revisedPlan.risks = [];
+      revisedPlan.planning = {
+        revision: 0,
+        planner_profile_id: setup.planner.id,
+        proposal_id: 'proposal-after-accepted-findings'
+      };
+      const revised = setup.service.submitPlanDraft(setup.context, {
+        missionId: setup.mission.id,
+        schemaVersion: 2,
+        plan: revisedPlan,
+        expectedLatestVersion: 1,
+        idempotencyKey: 'submit-revised-after-findings'
+      });
+      assert.equal(revised.plan.version, 2);
+      assert.equal(revised.plan.status, 'valid');
+      const revisedRequest = approvalRequest(setup, revised.plan, {
+        key: 'request-revised-after-findings'
+      });
+      assert.equal(revisedRequest.plan.id, revised.plan.id);
+      assert.equal(revisedRequest.mission.state, 'awaiting_plan_approval');
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({
+      name: 'review-reject-plan',
+      reviewerCallbacks: [() => ({
+        verdict: 'changes_required',
+        findings: [{
+          id: 'PLAN-REJECT-1', code: 'PLAN_SCOPE_UNSAFE', severity: 'high',
+          evidence: 'fixture evidence', recommendation: 'reject this version'
+        }],
+        evidence: 'independent structured finding'
+      })]
+    });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')], {
+        risks: [{ description: 'high risk', severity: 'high' }]
+      });
+      const { submitted } = startAndSubmit(setup, plan);
+      const escalated = setup.service.reviewPlan(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'review-for-rejection',
+        planId: submitted.plan.id,
+        expectedPlanVersion: submitted.plan.version,
+        expectedPlanHash: submitted.plan.planHash
+      });
+      resolveReviewDecision(
+        setup, escalated.decision, 'reject_plan', 'reject-reviewed-plan', 'rejected'
+      );
+      setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-rejected-review',
+        reason: 'human rejected the reviewed plan'
+      });
+      const beforeRejectedReview = missionFacts(setup);
+      assert.throws(() => approvalRequest(setup, submitted.plan, {
+        key: 'request-rejected-review'
+      }), { code: 'PLAN_REVIEW_REJECTED' });
+      assertMissionFactsUnchanged(
+        setup, beforeRejectedReview, 'rejected review must not materialize work'
+      );
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+    } finally { cleanup(setup); }
+  }
+  console.log('ok: review provenance, generic-decision isolation and explicit human outcomes');
+}
+
+async function reviewCompletionCases() {
+  const file = path.join(ROOT, 'review-completion.db');
+  let reviewerCalls = 0;
+  const reviewer = () => {
+    reviewerCalls += 1;
+    return { verdict: 'approve', findings: [], evidence: 'single reviewer approved' };
+  };
+  let setup = createSetup({
+    name: 'review-completion', file, reviewerCallbacks: [reviewer]
+  });
+  const plan = planV2(setup, [workstream(setup, 'A')], {
+    risks: [{ description: 'high risk', severity: 'high' }]
+  });
+  const { submitted } = startAndSubmit(setup, plan);
+  const request = (key) => setup.service.reviewPlan(setup.context, {
+    missionId: setup.mission.id,
+    idempotencyKey: key,
+    planId: submitted.plan.id,
+    expectedPlanVersion: submitted.plan.version,
+    expectedPlanHash: submitted.plan.planHash
+  });
+  try {
+    assert.equal(request('review-completed-first').status, 'review_passed');
+    assert.equal(reviewerCalls, 1);
+    const sameKey = request('review-completed-first');
+    assert.equal(sameKey.replayed, true);
+    assert.equal(sameKey.status, 'review_passed');
+    assert.equal(reviewerCalls, 1);
+    const differentKey = request('review-completed-second');
+    assert.equal(differentKey.status, 'review_passed');
+    assert.equal(differentKey.review.completed, true);
+    assert.equal(reviewerCalls, 1);
+    assert.equal(setup.repository.listHumanDecisions({
+      projectId: setup.projectId, missionId: setup.mission.id
+    }).length, 0);
+    assert.equal(eventTypes(setup).includes('mission.blocked'), false);
+    assert.equal(setup.repository.listRunEventsAfterCursor({
+      projectId: setup.projectId, missionId: setup.mission.id, limit: 200
+    }).filter(event => event.type === 'plan.review.completed').length, 1);
+    setup.database.close();
+    setup = createSetupFromFile({ file, setup, reviewerCallbacks: [reviewer] });
+    const afterRestart = request('review-completed-after-restart');
+    assert.equal(afterRestart.status, 'review_passed');
+    assert.equal(reviewerCalls, 1);
+    assert.equal(setup.repository.listHumanDecisions({
+      projectId: setup.projectId, missionId: setup.mission.id
+    }).length, 0);
+    const requested = approvalRequest(setup, submitted.plan, {
+      key: 'request-after-completed-review', riskLevel: 'high',
+      expiresAt: '2099-01-01T00:00:00.000Z'
+    });
+    assert.equal(requested.mission.state, 'awaiting_plan_approval');
+  } finally { cleanup(setup); }
+  {
+    let firstCalls = 0;
+    let secondCalls = 0;
+    const twoReviewerSetup = createSetup({
+      name: 'two-reviewer-completion',
+      reviewerCallbacks: [
+        { id: 'reviewer_a', review: () => {
+          firstCalls += 1;
+          return { verdict: 'approve', findings: [], evidence: 'reviewer a' };
+        } },
+        { id: 'reviewer_b', review: () => {
+          secondCalls += 1;
+          return { verdict: 'approve', findings: [], evidence: 'reviewer b' };
+        } }
+      ]
+    });
+    try {
+      const twoPlan = planV2(twoReviewerSetup, [workstream(twoReviewerSetup, 'A')], {
+        risks: [{ description: 'high risk', severity: 'high' }]
+      });
+      const { submitted: twoSubmitted } = startAndSubmit(twoReviewerSetup, twoPlan);
+      const review = (key) => twoReviewerSetup.service.reviewPlan(twoReviewerSetup.context, {
+        missionId: twoReviewerSetup.mission.id,
+        idempotencyKey: key,
+        planId: twoSubmitted.plan.id,
+        expectedPlanVersion: twoSubmitted.plan.version,
+        expectedPlanHash: twoSubmitted.plan.planHash
+      });
+      assert.equal(review('two-reviewers-first').status, 'review_passed');
+      assert.equal(firstCalls, 1);
+      assert.equal(secondCalls, 1);
+      assert.equal(review('two-reviewers-second').status, 'review_passed');
+      assert.equal(firstCalls, 1);
+      assert.equal(secondCalls, 1);
+      assert.equal(twoReviewerSetup.repository.listHumanDecisions({
+        projectId: twoReviewerSetup.projectId, missionId: twoReviewerSetup.mission.id
+      }).length, 0);
+    } finally { cleanup(twoReviewerSetup); }
+  }
+  console.log('ok: completed Plan review is terminal across keys/restarts and never blocks again');
+}
+
+async function blockedPlanApprovalResumeCases() {
+  {
+    const setup = createSetup({ name: 'resume-preserved-approval' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      const requested = approvalRequest(setup, submitted.plan, {
+        key: 'preserved-approval-request'
+      });
+      const unrelated = setup.service.createHumanDecision(setup.context, {
+        missionId: setup.mission.id,
+        type: 'clarification',
+        title: 'Other pending decision',
+        question: 'Resolve explicitly?',
+        context: { unrelated: true },
+        options: ['yes', 'no'],
+        riskLevel: 'low',
+        idempotencyKey: 'preserved-other-pending'
+      });
+      const blocked = setup.service.blockMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'block-with-waiting-approval',
+        blockerType: 'external_dependency',
+        reason: 'temporary external dependency'
+      });
+      assert.equal(blocked.mission.state, 'blocked');
+      assert.equal(blocked.blocker.originalWaitingApproval.decisionId, requested.decision.id);
+      const beforeBlockedResume = missionFacts(setup);
+      assert.throws(() => setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-before-other-decision',
+        reason: 'other pending decision still blocks',
+        evidence: { dependency: 'resolved' }
+      }), error => error.code === 'MISSION_BLOCKER_PENDING'
+        && error.details.pendingDecisionIds.includes(unrelated.id)
+        && !error.details.pendingDecisionIds.includes(requested.decision.id));
+      assertMissionFactsUnchanged(
+        setup, beforeBlockedResume, 'rejected resume must not change persisted facts'
+      );
+      setup.service.resolveHumanDecision(setup.context, {
+        missionId: setup.mission.id,
+        decisionId: unrelated.id,
+        outcome: 'approved',
+        resolution: { answer: 'resolved' },
+        idempotencyKey: 'resolve-unrelated-before-resume'
+      });
+      const resumed = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-preserving-approval',
+        reason: 'dependency resolved and other decision closed',
+        evidence: { dependency: 'resolved' }
+      });
+      assert.equal(resumed.mission.state, 'awaiting_plan_approval');
+      assert.equal(resumed.awaitingApprovalPreserved, true);
+      assert.equal(resumed.waitingApprovalOutcome, 'preserved');
+      assert.equal(resumed.decision.id, requested.decision.id);
+      assert.equal(resumed.decision.status, 'pending');
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      const replayedResume = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-preserving-approval',
+        reason: 'dependency resolved and other decision closed',
+        evidence: { dependency: 'resolved' }
+      });
+      assert.equal(replayedResume.replayed, true);
+      assert.equal(replayedResume.mission.state, 'awaiting_plan_approval');
+      const approved = resolveApprove(setup, requested, 'approve-after-resume');
+      assert.equal(approved.tasks.length, 1);
+      const approvedReplay = resolveApprove(setup, requested, 'approve-after-resume');
+      assert.equal(approvedReplay.replayed, true);
+      assert.deepEqual(
+        approvedReplay.tasks.map(task => task.id), approved.tasks.map(task => task.id)
+      );
+      assert.throws(() => resolveApprove(setup, requested, 'different-approval-key'), {
+        code: 'DECISION_ALREADY_RESOLVED'
+      });
+      const events = setup.repository.listRunEventsAfterCursor({
+        projectId: setup.projectId, missionId: setup.mission.id, limit: 200
+      });
+      assert.equal(events.filter(event =>
+        event.type === 'mission.plan_approved'
+        && event.payload.planId === submitted.plan.id
+      ).length, 1);
+      assert.equal(events.filter(event =>
+        event.type === 'human_decision.resolved'
+        && event.payload.decisionId === requested.decision.id
+      ).length, 1);
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 1);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'resume-expired-unswept-approval' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      const requested = approvalRequest(setup, submitted.plan, {
+        key: 'unswept-expiry-request',
+        expiresAt: '2026-12-27T06:00:01.000Z'
+      });
+      setup.service.blockMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'block-before-unswept-expiry',
+        blockerType: 'external_dependency',
+        reason: 'block until after approval deadline'
+      });
+      setup.setNow('2026-12-27T06:00:02.000Z');
+      const resumed = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-expired-unswept',
+        reason: 'dependency resolved after approval expiry',
+        evidence: { dependency: 'resolved' }
+      });
+      assert.equal(resumed.mission.state, 'planning');
+      assert.equal(resumed.awaitingApprovalPreserved, false);
+      assert.equal(resumed.waitingApprovalOutcome, 'expired');
+      assert.equal(setup.repository.getHumanDecision({
+        projectId: setup.projectId, missionId: setup.mission.id, id: requested.decision.id
+      }).status, 'expired');
+      const beforeLateApproval = missionFacts(setup);
+      assert.throws(() => resolveApprove(setup, requested, 'late-after-unswept-expiry'), {
+        code: 'DECISION_ALREADY_RESOLVED'
+      });
+      assertMissionFactsUnchanged(
+        setup, beforeLateApproval, 'late approval must not add a second resolution'
+      );
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assert.equal(eventTypes(setup).includes('mission.plan_approved'), false);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'resume-expired-scanned-approval' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      const requested = approvalRequest(setup, submitted.plan, {
+        key: 'scanned-expiry-request',
+        expiresAt: '2026-12-27T06:00:01.000Z'
+      });
+      setup.service.blockMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'block-before-scanned-expiry',
+        blockerType: 'external_dependency',
+        reason: 'block until after approval deadline'
+      });
+      setup.setNow('2026-12-27T06:00:01.000Z');
+      const system = trusted('system:clock', setup.projectId, 'system');
+      const sweep = setup.service.expireDecisions(system, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'scan-expiry-while-blocked'
+      });
+      assert.equal(sweep.mission.state, 'blocked');
+      assert.equal(setup.repository.getHumanDecision({
+        projectId: setup.projectId, missionId: setup.mission.id, id: requested.decision.id
+      }).status, 'expired');
+      const resumed = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-expired-scanned',
+        reason: 'dependency resolved after scan',
+        evidence: { dependency: 'resolved' }
+      });
+      assert.equal(resumed.mission.state, 'planning');
+      assert.equal(resumed.waitingApprovalOutcome, 'expired');
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  {
+    const setup = createSetup({ name: 'resume-invalidated-approval' });
+    try {
+      const plan = planV2(setup, [workstream(setup, 'A')]);
+      const { submitted } = startAndSubmit(setup, plan);
+      const requested = approvalRequest(setup, submitted.plan, {
+        key: 'invalidated-approval-request'
+      });
+      setup.service.blockMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'block-before-evidence-drift',
+        blockerType: 'external_dependency',
+        reason: 'block before Profile changes'
+      });
+      setup.repository.updateAgentProfile(setup.projectId, setup.planner.id, {
+        expectedVersion: setup.planner.version, model: 'fixture-planner-blocked-v2'
+      });
+      const resumed = setup.service.resumeMission(setup.context, {
+        missionId: setup.mission.id,
+        idempotencyKey: 'resume-evidence-drift',
+        reason: 'resolve dependency after evidence became stale',
+        evidence: { dependency: 'resolved' }
+      });
+      assert.equal(resumed.mission.state, 'planning');
+      assert.equal(resumed.awaitingApprovalPreserved, false);
+      assert.equal(resumed.waitingApprovalOutcome, 'invalidated');
+      assert.equal(setup.repository.getHumanDecision({
+        projectId: setup.projectId, missionId: setup.mission.id, id: requested.decision.id
+      }).status, 'cancelled');
+      assert.throws(() => resolveApprove(setup, requested, 'approve-invalidated'), {
+        code: 'DECISION_ALREADY_RESOLVED'
+      });
+      assert.equal(setup.repository.listMissionTasks(setup.projectId, setup.mission.id).length, 0);
+      assertNoExecutionArtifacts(setup);
+    } finally { cleanup(setup); }
+  }
+  console.log('ok: blocked Plan approval is precisely bound, resumed once and never left expired/stale');
 }
 
 async function planReplacementAndInterfaceCases() {
@@ -1754,21 +2552,67 @@ function openExistingDatabase(file) {
 async function runConcurrent(entries) {
   const workers = entries.map(entry => new Worker(new URL(import.meta.url), { workerData: entry }));
   try {
-    return await Promise.all(workers.map(worker => new Promise((resolve, reject) => {
-      let ready = false;
-      worker.once('error', reject);
-      worker.once('exit', code => {
-        if (!ready || code !== 0) reject(new Error(`Race worker exited early: ${code}`));
+    return await new Promise((resolve, reject) => {
+      const results = new Array(workers.length);
+      const settled = new Array(workers.length).fill(false);
+      const ready = new Array(workers.length).fill(false);
+      let readyCount = 0;
+      let completed = 0;
+      let finished = false;
+      let released = false;
+      const timeout = setTimeout(() => {
+        fail(new Error(`Concurrent workers timed out after 15000ms (ready ${readyCount}/${workers.length}, completed ${completed}/${workers.length})`));
+      }, 15000);
+      function fail(error) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        reject(error);
+      }
+      function finish() {
+        if (finished || completed !== workers.length) return;
+        finished = true;
+        clearTimeout(timeout);
+        resolve(results);
+      }
+      workers.forEach((worker, index) => {
+        worker.once('error', error => fail(new Error(`Race worker ${index} failed: ${error.message}`, { cause: error })));
+        worker.once('exit', code => {
+          if (!settled[index]) {
+            fail(new Error(`Race worker ${index} exited before returning (${code})`));
+          } else if (!finished && code !== 0) {
+            fail(new Error(`Race worker ${index} exited unexpectedly (${code})`));
+          }
+        });
+        worker.on('message', (message) => {
+          if (message === 'ready') {
+            if (ready[index]) {
+              fail(new Error(`Race worker ${index} sent duplicate ready`));
+              return;
+            }
+            ready[index] = true;
+            readyCount += 1;
+            if (readyCount === workers.length) {
+              released = true;
+              for (const target of workers) target.postMessage('go');
+            }
+            return;
+          }
+          if (!released) {
+            fail(new Error(`Race worker ${index} returned before the shared barrier`));
+            return;
+          }
+          if (settled[index]) {
+            fail(new Error(`Race worker ${index} returned duplicate results`));
+            return;
+          }
+          settled[index] = true;
+          results[index] = message;
+          completed += 1;
+          finish();
+        });
       });
-      worker.on('message', (message) => {
-        if (message === 'ready' && !ready) {
-          ready = true;
-          worker.postMessage('go');
-        } else if (message !== 'ready') {
-          resolve(message);
-        }
-      });
-    })));
+    });
   } finally {
     await Promise.all(workers.map(worker => worker.terminate()));
   }
@@ -1862,11 +2706,78 @@ async function concurrencyCases() {
     try {
       assert.equal(restarted.repository.listMissionTasks(projectId, missionId).length, 1);
       assert.equal(restarted.repository.listMissionTaskDependencies(projectId, missionId).length, 0);
+      const events = restarted.repository.listRunEventsAfterCursor({
+        projectId, missionId, limit: 200
+      });
+      assert.equal(events.filter(event => event.type === 'mission.plan_approved').length, 1);
+      assert.equal(events.filter(event =>
+        event.type === 'human_decision.resolved'
+        && event.payload.decisionId === requested.decision.id
+      ).length, 1);
       assert.throws(() => restarted.service.resolvePlanApproval(restarted.context, {
         missionId, idempotencyKey: 'different-approve', ...common
       }), { code: 'DECISION_ALREADY_RESOLVED' });
       assert.equal(restarted.repository.listMissionTasks(projectId, missionId).length, 1);
     } finally { cleanup(restarted); }
+  }
+  {
+    const file = path.join(ROOT, 'race-different-key-approval.db');
+    const setup = createSetup({ name: 'race-different-key-approval', file });
+    const plan = planV2(setup, [workstream(setup, 'A')]);
+    const { submitted } = startAndSubmit(setup, plan);
+    const requested = approvalRequest(setup, submitted.plan);
+    const common = {
+      decisionId: requested.decision.id,
+      expectedPlanId: requested.plan.id,
+      expectedPlanVersion: requested.plan.version,
+      expectedPlanHash: requested.plan.planHash,
+      expectedCurrentApprovedPlanId: null,
+      outcome: 'approved',
+      resolution: { reason: 'different keys approve the same exact plan' }
+    };
+    const projectId = setup.projectId;
+    const missionId = setup.mission.id;
+    setup.database.close();
+    const results = await runConcurrent([
+      {
+        mode: 'resolve', file, projectId, missionId, idempotencyKey: 'different-approval-a',
+        resolve: common, now: fixedNow
+      },
+      {
+        mode: 'resolve', file, projectId, missionId, idempotencyKey: 'different-approval-b',
+        resolve: common, now: fixedNow
+      }
+    ]);
+    assert.equal(results.filter(result => result.ok).length, 1);
+    assert.equal(results.find(result => !result.ok)?.code, 'DECISION_ALREADY_RESOLVED');
+    const database = openExistingDatabase(file);
+    try {
+      const mission = database.prepare('SELECT state FROM missions WHERE id = ?').get(missionId);
+      const decision = database.prepare('SELECT status FROM human_decisions WHERE id = ?')
+        .get(requested.decision.id);
+      const tasks = database.prepare('SELECT count(*) n FROM tasks WHERE mission_id = ?')
+        .get(missionId).n;
+      const dependencies = database.prepare(`
+        SELECT count(*) n FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
+        WHERE t.mission_id = ?
+      `).get(missionId).n;
+      const approvals = database.prepare(`
+        SELECT count(*) n FROM run_events WHERE mission_id = ? AND type = 'mission.plan_approved'
+      `).get(missionId).n;
+      const resolutions = database.prepare(`
+        SELECT count(*) n FROM run_events
+        WHERE mission_id = ? AND type = 'human_decision.resolved'
+          AND json_extract(payload_json, '$.decisionId') = ?
+      `).get(missionId, requested.decision.id).n;
+      assert.equal(mission.state, 'running');
+      assert.equal(decision.status, 'approved');
+      assert.equal(tasks, 1);
+      assert.equal(dependencies, 0);
+      assert.equal(approvals, 1);
+      assert.equal(resolutions, 1);
+      assert.equal(database.prepare('SELECT count(*) n FROM agent_runs WHERE mission_id = ?')
+        .get(missionId).n, 0);
+    } finally { database.close(); }
   }
   {
     const file = path.join(ROOT, 'race-opposite-approval.db');
@@ -1904,13 +2815,25 @@ async function concurrencyCases() {
       const decision = database.prepare('SELECT status FROM human_decisions WHERE id = ?')
         .get(requested.decision.id);
       const tasks = database.prepare('SELECT count(*) n FROM tasks WHERE mission_id = ?').get(missionId).n;
+      const resolutions = database.prepare(`
+        SELECT count(*) n FROM run_events
+        WHERE mission_id = ? AND type = 'human_decision.resolved'
+          AND json_extract(payload_json, '$.decisionId') = ?
+      `).get(missionId, requested.decision.id).n;
+      const approvals = database.prepare(`
+        SELECT count(*) n FROM run_events
+        WHERE mission_id = ? AND type = 'mission.plan_approved'
+      `).get(missionId).n;
+      assert.equal(resolutions, 1);
       if (decision.status === 'approved') {
         assert.equal(mission.state, 'running');
         assert.equal(tasks, 1);
+        assert.equal(approvals, 1);
       } else {
         assert.equal(decision.status, 'rejected');
         assert.equal(mission.state, 'planning');
         assert.equal(tasks, 0);
+        assert.equal(approvals, 0);
       }
       assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
     } finally { database.close(); }
@@ -2044,19 +2967,142 @@ async function concurrencyCases() {
           AND json_extract(payload_json, '$.decisionId') = ?
       `).get(missionId, requested.decision.id).n;
       assert.equal(resolutions, 1);
+      const approvals = database.prepare(`
+        SELECT count(*) n FROM run_events
+        WHERE mission_id = ? AND type = 'mission.plan_approved'
+      `).get(missionId).n;
       if (decision.status === 'approved') {
         assert.equal(results[0].ok, true);
         assert.equal(mission.state, 'running');
         assert.equal(tasks, 1);
+        assert.equal(approvals, 1);
       } else {
         assert.equal(decision.status, 'expired');
         assert.equal(results[0].ok, false);
         assert.equal(mission.state, 'planning');
         assert.equal(tasks, 0);
+        assert.equal(approvals, 0);
       }
     } finally { database.close(); }
   }
-  console.log('ok: independent connections serialize active Mission, Start replay and opposing approvals');
+  {
+    const file = path.join(ROOT, 'race-resume-expire-approval.db');
+    const setup = createSetup({ name: 'race-resume-expire-approval', file });
+    const plan = planV2(setup, [workstream(setup, 'A')]);
+    const { submitted } = startAndSubmit(setup, plan);
+    const requested = approvalRequest(setup, submitted.plan, {
+      key: 'race-resume-expire-request',
+      expiresAt: '2026-12-27T06:00:01.000Z'
+    });
+    setup.service.blockMission(setup.context, {
+      missionId: setup.mission.id,
+      idempotencyKey: 'race-resume-expire-block',
+      blockerType: 'external_dependency',
+      reason: 'race resume against trusted-clock expiry'
+    });
+    const projectId = setup.projectId;
+    const missionId = setup.mission.id;
+    setup.database.close();
+    const results = await runConcurrent([
+      {
+        mode: 'resume', file, projectId, missionId,
+        idempotencyKey: 'race-resume-at-deadline',
+        reason: 'resume at approval deadline',
+        evidence: { dependency: 'resolved' },
+        now: '2026-12-27T06:00:01.000Z'
+      },
+      {
+        mode: 'expire', file, projectId, missionId,
+        idempotencyKey: 'race-expire-at-deadline',
+        now: '2026-12-27T06:00:01.000Z'
+      }
+    ]);
+    assert.ok(results.every(result => result.ok));
+    const database = openExistingDatabase(file);
+    try {
+      const mission = database.prepare('SELECT state FROM missions WHERE id = ?').get(missionId);
+      const decision = database.prepare('SELECT status FROM human_decisions WHERE id = ?')
+        .get(requested.decision.id);
+      const tasks = database.prepare('SELECT count(*) n FROM tasks WHERE mission_id = ?')
+        .get(missionId).n;
+      const resolutions = database.prepare(`
+        SELECT count(*) n FROM run_events
+        WHERE mission_id = ? AND type = 'human_decision.resolved'
+          AND json_extract(payload_json, '$.decisionId') = ?
+      `).get(missionId, requested.decision.id).n;
+      assert.equal(mission.state, 'planning');
+      assert.equal(decision.status, 'expired');
+      assert.equal(tasks, 0);
+      assert.equal(resolutions, 1);
+      assert.equal(database.prepare(`
+        SELECT count(*) n FROM run_events
+        WHERE mission_id = ? AND type = 'mission.plan_approved'
+      `).get(missionId).n, 0);
+    } finally { database.close(); }
+  }
+  {
+    const file = path.join(ROOT, 'race-resume-approval.db');
+    const setup = createSetup({ name: 'race-resume-approval', file });
+    const plan = planV2(setup, [workstream(setup, 'A')]);
+    const { submitted } = startAndSubmit(setup, plan);
+    const requested = approvalRequest(setup, submitted.plan, {
+      key: 'race-resume-approval-request'
+    });
+    setup.service.blockMission(setup.context, {
+      missionId: setup.mission.id,
+      idempotencyKey: 'race-resume-approval-block',
+      blockerType: 'external_dependency',
+      reason: 'race resume against approval decision'
+    });
+    const projectId = setup.projectId;
+    const missionId = setup.mission.id;
+    setup.database.close();
+    const results = await runConcurrent([
+      {
+        mode: 'resume', file, projectId, missionId,
+        idempotencyKey: 'race-resume-with-pending',
+        reason: 'resume while approval races',
+        evidence: { dependency: 'resolved' },
+        now: fixedNow
+      },
+      {
+        mode: 'resolve', file, projectId, missionId,
+        idempotencyKey: 'race-approval-with-resume',
+        resolve: {
+          decisionId: requested.decision.id,
+          expectedPlanId: requested.plan.id,
+          expectedPlanVersion: requested.plan.version,
+          expectedPlanHash: requested.plan.planHash,
+          expectedCurrentApprovedPlanId: null,
+          outcome: 'approved',
+          resolution: { reason: 'approval racing with blocked resume' }
+        },
+        now: fixedNow
+      }
+    ]);
+    assert.equal(results[0].ok, true);
+    const database = openExistingDatabase(file);
+    try {
+      const mission = database.prepare('SELECT state FROM missions WHERE id = ?').get(missionId);
+      const decision = database.prepare('SELECT status FROM human_decisions WHERE id = ?')
+        .get(requested.decision.id);
+      const tasks = database.prepare('SELECT count(*) n FROM tasks WHERE mission_id = ?')
+        .get(missionId).n;
+      if (results[1].ok) {
+        assert.equal(decision.status, 'approved');
+        assert.equal(mission.state, 'running');
+        assert.equal(tasks, 1);
+      } else {
+        assert.equal(results[1].code, 'MISSION_TRANSITION_INVALID');
+        assert.equal(decision.status, 'pending');
+        assert.equal(mission.state, 'awaiting_plan_approval');
+        assert.equal(tasks, 0);
+      }
+      assert.equal(database.prepare('SELECT count(*) n FROM agent_runs WHERE mission_id = ?')
+        .get(missionId).n, 0);
+    } finally { database.close(); }
+  }
+  console.log('ok: independent connections synchronize Mission slot, approvals, expiry and replay');
 }
 
 async function startLocalServer(databaseFile, dataDir) {
@@ -2282,6 +3328,51 @@ async function httpServiceAndRestartCase() {
   console.log('ok: HTTP service commands, authorization, replay, legacy isolation and restart read model');
 }
 
+async function httpMalformedToolsCase() {
+  const directory = path.join(ROOT, 'http-malformed-tools');
+  const file = path.join(directory, 'minimap.db');
+  const identity = {
+    provider: 'deepseek', executorType: 'api', runtime: 'chat-completions',
+    version: 'docs-2026-12-26', model: null, platform: null
+  };
+  let setup = createSetup({
+    name: 'http-malformed-tools', file, runtimeMatrix: productionRuntimeMatrix, identity
+  });
+  const projectId = setup.projectId;
+  const prefix = setup.prefix;
+  const missionId = setup.mission.id;
+  const plan = planV2(setup, [workstream(setup, 'A', { tools: {} })]);
+  setup.database.close();
+  const local = await startLocalServer(file, directory);
+  try {
+    const missionUrl = `${local.baseUrl}/api/v1/projects/${prefix}/missions/${missionId}`;
+    const started = await httpJson(`${missionUrl}/commands/start-planning`, 'POST', {
+      idempotencyKey: 'http-malformed-start', reason: 'start malformed input case'
+    });
+    assert.equal(started.status, 200);
+    const submitted = await httpJson(`${missionUrl}/commands/submit-plan`, 'POST', {
+      idempotencyKey: 'http-malformed-submit',
+      schemaVersion: 2,
+      plan,
+      expectedLatestVersion: null
+    });
+    assert.equal(submitted.status, 200);
+    assert.equal(submitted.body.result.plan.status, 'invalid');
+    assert.ok(submitted.body.result.validation.errors.some(error =>
+      error.code === 'INVALID_WORKSTREAM_TOOLS'
+      && error.path === '$.workstreams[0].tools'));
+    assert.equal(JSON.stringify(submitted.body).includes('TypeError'), false);
+  } finally {
+    await local.stop();
+  }
+  setup = createSetupFromFile({ file, setup });
+  try {
+    assert.equal(setup.repository.listMissionTasks(projectId, missionId).length, 0);
+    assert.equal(setup.repository.getMission(projectId, missionId).state, 'planning');
+  } finally { cleanup(setup); }
+  console.log('ok: HTTP malformed Workstream tools return a stable domain validation result');
+}
+
 async function raceWorker() {
   const database = openExistingDatabase(workerData.file);
   try {
@@ -2323,6 +3414,13 @@ async function raceWorker() {
         missionId: workerData.missionId,
         idempotencyKey: workerData.idempotencyKey
       });
+    } else if (workerData.mode === 'resume') {
+      result = service.resumeMission(context, {
+        missionId: workerData.missionId,
+        idempotencyKey: workerData.idempotencyKey,
+        reason: workerData.reason || 'concurrent resume',
+        evidence: workerData.evidence
+      });
     } else {
       throw new Error(`Unknown race mode: ${workerData.mode}`);
     }
@@ -2360,9 +3458,13 @@ async function main() {
   await genericDecisionCases();
   await reviewEscalationRestartCase();
   await revisionStillUnresolvedCase();
+  await reviewProvenanceCases();
+  await reviewCompletionCases();
+  await blockedPlanApprovalResumeCases();
   await planReplacementAndInterfaceCases();
   await concurrencyCases();
   await httpServiceAndRestartCase();
+  await httpMalformedToolsCase();
   console.log('Mission planning governance passed');
 }
 

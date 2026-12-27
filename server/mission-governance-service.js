@@ -259,7 +259,8 @@ export function createMissionGovernanceService({
 
   function resumeMission(trusted, input) {
     return command(trusted, input, MANAGEMENT_ROLES,
-      commandFields(['reason', 'evidence']), repository.resumeMission);
+      commandFields(['reason', 'evidence']),
+      value => repository.resumeMission(value, validate));
   }
 
   function cancelMission(trusted, input) {
