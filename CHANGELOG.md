@@ -6,6 +6,13 @@ All notable changes to Minimap are documented here.
 
 ### Changed
 
+- Agent Profile v2 adds explicit capability requirements, permission scopes, four budget ceilings, execution policy and immutable Run snapshots while preserving legacy profile readability.
+- Added the trusted unified Mission Run launch gate for snapshot requirements, lease, workspace, budget, credential binding and Adapter enforcement; production adapters remain fail-closed.
+- Adapter events are normalized, size-limited, redacted, required to carry stable IDs and validated for ownership/order/replay before persistence.
+- Normal executor exit remains `blocked/exited` pending independent verification; post-permit start failure or lost execution enters recovery instead of being closed or retried automatically.
+- Added default-off native Subagent governance with capability gates, maximum depth/concurrency/total, tool subset, parent-remaining budget reservation, cancellation cascade and aggregate-only observability fallback.
+- Added Mission Run authorization to the real HTTP/MCP path with trusted actor, project/mission/run, worker, lease generation, phase, tool, path and idempotent audit checks.
+- CLI child environments now use a minimal explicit allowlist, empty PATH and scratch Home/AppData; adapter factories no longer self-attest unsupported enforcement.
 - Task, Lease and Peer Ask business mutations now register their idempotency record in the same UnitOfWork and commit or roll back as one transaction.
 - Failed transaction registration or execution now restores in-memory state through one shared recovery path; Heartbeat keeps its existing non-idempotent renewal semantics.
 - Request idempotency now uses a canonical SHA-256 fingerprint over HTTP method, normalized path, query parameters and JSON body; property order is normalized while array order remains significant.
@@ -39,6 +46,12 @@ All notable changes to Minimap are documented here.
 
 ### Added
 
+- Windows current-user DPAPI credential envelope behind opaque `keychain:` references, scoped to project/provider/executor/model/profile/role/permission digest/worker/mission.
+- Strict path containment checks for traversal, Windows Junction/reparse, UNC, drive changes, case and changed-path scenarios, plus server-registered command and independent high-risk operation authorization.
+- MCP tools `minimap_run_context`, `minimap_run_event` and `minimap_run_artifact`; existing 9 tools remain compatible for 12 total.
+- Runtime adapter, Subagent, security/credential and joint acceptance regression suites; full `npm test` is now 28 suites.
+- Codex CLI `0.180.0` win32 reviewed catalog row while preserving the historical `0.180.0-alpha.5.1` row and fingerprint.
+- ADR-0004 and `docs/runtime-adapter-subagent-security-report.md` with 36-item acceptance evidence, residual real-runtime experiments and backend review notes.
 - SQLite migration 6 adds nullable `request_hash` and `request_id` columns to `idempotency_keys`.
 - SQLite migration 7 adds `tasks.lease_generation`, initializes unleased history to 0 and retained active/expired-unrecovered history to 1 without changing legacy Lease state.
 - Request fingerprint, permission-aware replay, migration 6, legacy idempotency compatibility and UnitOfWork rollback responsibility test coverage.

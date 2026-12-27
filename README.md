@@ -22,6 +22,23 @@ npm run runtime:matrix -- --probe-codex C:\path\to\codex.exe
 
 `--probe-codex` 是操作员主动执行的隔离离线检查，不携带模型凭证、不调用付费模型，也不会自动改写服务端目录。当前只有 Codex 的 MCP 配置回环达到行为证据；JSONL、resume、subagent 开关和 sandbox 选项仅为接口证据，真实 MCP 调用、模型执行、Subagent 与恢复行为仍保持未知。详见 [Runtime 能力矩阵验收报告](docs/runtime-capability-matrix-report.md) 和 [ADR-0003](docs/adr/0003-runtime-capability-evidence.md)。
 
+## Profile、Adapter、Subagent 与安全边界
+
+v0.3 子阶段 2.2–2.4 已建立本地后端契约。新 Profile 可使用 `profile_config_version=2` 声明能力要求、工具、读写路径、禁止操作、四项预算、执行超时/重试/取消策略和默认关闭的 Subagent 策略；旧 Profile 和旧 Run 快照继续可读，但不能绕过新启动门禁。
+
+统一启动器基于服务端不可变 Run 快照检查 `inspectSnapshot()`、`compareRequirements()`、Adapter 身份、权限、预算、凭证绑定、工作区与强制能力，只在一次性 `launchGranted` 后解析凭证并调用 Adapter。正常退出码 0 不表示验收通过；已发许可后的失败或失联保留恢复语义，不自动重试。
+
+本机 Windows 凭证存储使用当前用户范围 DPAPI，数据库和 Run 只保存 `keychain:` 不透明引用；其他平台或后端不可用时安全拒绝，不回退明文。生产 Adapter 注册表当前为空，真实 Runtime 行为验证前生产启动入口会失败关闭，不会自动信任测试矩阵、包装脚本或模型名称。
+
+```powershell
+npm run runtime:adapter:test
+npm run runtime:subagent:test
+npm run runtime:security:test
+npm run runtime:joint:test
+```
+
+详见 [Adapter、Subagent 与安全边界报告](docs/runtime-adapter-subagent-security-report.md)和 [ADR-0004](docs/adr/0004-runtime-adapter-subagent-security-boundary.md)。
+
 ## 环境与启动
 
 - Node.js 24（使用内置 `node:sqlite`，无需第三方运行依赖）
@@ -44,6 +61,9 @@ node server/index.js
 - 中文 Web 工作台、JSON HTTP API、Node 命令行客户端和 MCP 服务。
 - 持久化任务租约、心跳、工作目录绑定和过期恢复，避免多个 worker 同时处理同一任务。
 - Worker 自动执行器支持 Codex 子进程、持续心跳、日志捕获、超时终止和失败回写。
+- Agent Profile v2、统一 Run 启动门禁、规范 Adapter 事件与错误分类，以及 CLI/API 两类 Adapter 边界。
+- 默认关闭的原生 Subagent 策略、深度/并发/总数/工具/预算限制、聚合可观测性与单 Agent 兼容。
+- Windows DPAPI 安全凭证引用、路径/Junction 包含检查、命令与高风险操作授权、Mission Run 的 MCP/HTTP 授权及拒绝审计。
 - API、MCP 和 Worker 支持 OIDC Bearer JWT、JWKS 缓存、issuer/audience 和过期时间校验。
 - 浏览器支持 OIDC Authorization Code + PKCE 登录、签名 HttpOnly 会话和退出登录。
 - 项目和任务支持安全归档与恢复；“管理”页面不会删除底层数据。
@@ -68,7 +88,7 @@ node tools/tasks.mjs log OPS-1 "慢查询集中在导出阶段" --action checkpo
 
 ## MCP
 
-MCP 服务通过现有 HTTP API 读取和更新任务，不直接访问 SQLite。读取工具包括 `minimap_context`、`minimap_queue` 和 `minimap_ticket`；写入工具包括开始、更新、检查点、等待、完成和协作请求。写入需要当前任务版本并提供确定性的幂等键。先启动 Minimap，再让 MCP 宿主执行：
+MCP 服务通过现有 HTTP API 读取和更新任务，不直接访问 SQLite。读取工具包括 `minimap_context`、`minimap_queue`、`minimap_ticket` 和 `minimap_run_context`；写入工具包括普通 Task 的开始、更新、检查点、等待、完成、协作请求，以及绑定租约与权限的 `minimap_run_event`、`minimap_run_artifact`。Mission Run 工具不信任参数中的 Actor，不能仅凭 Run/Ticket ID 跨 Project、Mission 或权限写入。先启动 Minimap，再让 MCP 宿主执行：
 
 ```powershell
 node mcp/server.mjs
@@ -134,6 +154,12 @@ API 前缀为 `/api/v1`。常用路由：
 | POST | `/api/v1/tasks/{ticket}/lease/release` | 按可选 `expected_lease_generation` 释放租约并恢复任务为就绪 |
 | GET | `/api/v1/notifications/inbox` | 读取当前主体的待回复请求 |
 | GET | `/api/v1/reports` | 获取任务状态汇总 |
+| GET | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/adapter/status` | 读取 Mission Run 的 Adapter/派发/验证状态，不暴露凭证 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/adapter/launch` | 通过统一启动门禁尝试启动；当前无经审查生产 Adapter 时失败关闭 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/adapter/cancel` | 持久化取消请求；仅确认停止后标记已取消 |
+| GET | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/context` | 经身份、租约、阶段和工具授权后读取 Mission Run 上下文 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/events` | 经 Run 身份与顺序校验后追加规范事件 |
+| POST | `/api/v1/projects/{prefix}/missions/{missionId}/runs/{runId}/artifacts` | 校验路径、权限、摘要和大小后登记 Artifact 元数据 |
 
 本地开发版用 `x-minimap-actor` 请求头区分主体，`local-dev` 是开发管理员。该身份机制不提供登录或可信身份校验；不要直接暴露到公网或共享网络。正式多人部署前必须接入 OIDC/可信网关身份、CSRF 与速率限制，并完成权限和部署审查。
 
@@ -141,7 +167,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker 和 Runtime 能力矩阵等 23 组测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行 Repository 多进程并发、Lease generation、API、MCP、安全、OIDC、Worker、Runtime 能力矩阵及 Profile/Adapter、Subagent、安全凭证和联合验收等 28 组测试；GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 `npm run benchmark:hydrate` 使用独立临时数据库运行 `hydrateState()` 性能基线，不纳入默认 `npm test`；报告见 `docs/hydrate-benchmark-report.md`。
 

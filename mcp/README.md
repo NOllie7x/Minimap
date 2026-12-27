@@ -7,6 +7,7 @@
 - `minimap_context`：当前主体、能力和可见项目。
 - `minimap_queue`：读取任务队列，默认只返回 `ready` 任务。
 - `minimap_ticket`：读取单张任务及 context-pack，默认使用 v2。
+- `minimap_run_context`：读取 Mission Run 身份、当前租约代际和最小权限摘要。
 
 写入工具：
 
@@ -16,8 +17,10 @@
 - `minimap_wait`：进入等待，可指定阻塞任务。
 - `minimap_done`：写入完成结果。
 - `minimap_ask`：发起 Question、Decision 或 FYI 请求。
+- `minimap_run_event`：在 Mission Run 的有效租约、阶段与 `mcp_tool` 权限内追加规范事件；稳定事件 ID 支持重复回执，sequence 必须严格递增。
+- `minimap_run_artifact`：校验 Run 身份、租约、工具、相对路径、大小和 checksum 后登记 Artifact 元数据。
 
-适配器不直接访问 SQLite。所有写操作都要求 `expected_version`，并使用确定性幂等键；版本冲突时必须重新读取任务，不能盲目重试。
+适配器不直接访问 SQLite。普通 Task 写操作要求 `expected_version` 并使用确定性幂等键；Mission Run 写操作要求当前 `expected_generation`，Actor 只取自已认证 HTTP 主体，不能通过参数伪造。Run 工具不能仅凭 Ticket/Run ID 获得跨 Project、Mission 或当前 Worker 的权限；越权与敏感拒绝写入独立审计。
 
 ## 启动
 
@@ -35,13 +38,13 @@ codex mcp add minimap `
   --env MINIMAP_ACTOR=codex-mcp `
   --env MINIMAP_TIMEOUT_MS=10000 `
   -- "C:\Program Files\nodejs\node.exe" `
-  "C:\Users\olive\Desktop\Minimap\mcp\server.mjs"
+  "D:\Minimap\mcp\server.mjs"
 ```
 
 也可以直接使用 stdio 命令：
 
 ```text
-node C:\Users\olive\Desktop\Minimap\mcp\server.mjs
+node D:\Minimap\mcp\server.mjs
 ```
 
 可用环境变量：

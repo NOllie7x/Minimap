@@ -238,6 +238,8 @@ schema，复用已有实体和字段；不要仅为满足命名而重复建立�
 
 > **子阶段 2.1 验收记录（2026-12-26）：** 见[Runtime 能力矩阵验收报告](../runtime-capability-matrix-report.md)与 [ADR-0003](../adr/0003-runtime-capability-evidence.md)。后端已实现 16 项能力声明、三态证据门槛、Profile/Run 不可变绑定、Codex 离线探测和 Runtime Matrix 命令。本节 17 项已验收；最后一项前端未知/聚合展示保留至阶段 10，不提前勾选。
 
+> **子阶段 2.2–2.4 本地工程验收（2026-12-27）：** 见[Adapter、Subagent 与安全边界报告](../runtime-adapter-subagent-security-report.md)和 [ADR-0004](../adr/0004-runtime-adapter-subagent-security-boundary.md)。§3.2 的 11 项后端契约全部通过；§3.3 的 10 项中 8 项通过，真实 Astra/Codex Subagent 行为研究仍为部分完成；§3.4 的 15 项中 14 项通过，部署级诊断包脱敏留待阶段 11。模拟 Adapter、测试矩阵和 DPAPI 测试凭证均未进入生产目录或用户业务数据。
+
 不同 Provider、CLI 和 API Runtime
 的能力不应被假设为完全一致。建立统一能力声明，至少覆盖：
 
@@ -287,18 +289,18 @@ schema，复用已有实体和字段；不要仅为满足命名而重复建立�
 Agent = Model + Role + Tools + Workspace + Permissions + Budget + Runtime
 ```
 
--   [ ] Agent Profile 独立配置 Provider、Model 和 Reasoning Level。
--   [ ] Model ID 与智能级别 / Reasoning Effort 分开存储。
--   [ ] 每个 Profile 声明 Executor 类型和能力要求。
--   [ ] 每个 Profile 声明可用工具、可读路径、可写路径和禁止操作。
--   [ ] 每个 Profile 声明 Token、费用、时间和轮次预算。
--   [ ] 每个 Profile 声明超时、重试和取消策略。
--   [ ] Adapter 启动前验证所需能力是否可用。
--   [ ] Adapter 统一返回 Run ID、Runtime Session
+-   [x] Agent Profile 独立配置 Provider、Model 和 Reasoning Level。
+-   [x] Model ID 与智能级别 / Reasoning Effort 分开存储。
+-   [x] 每个 Profile 声明 Executor 类型和能力要求。
+-   [x] 每个 Profile 声明可用工具、可读路径、可写路径和禁止操作。
+-   [x] 每个 Profile 声明 Token、费用、时间和轮次预算。
+-   [x] 每个 Profile 声明超时、重试和取消策略。
+-   [x] Adapter 启动前验证所需能力是否可用。
+-   [x] Adapter 统一返回 Run ID、Runtime Session
     ID、进程状态、退出码和可用事件。
--   [ ] Adapter 不把某一 Provider 的私有事件格式泄漏到业务层。
--   [ ] CLI Executor 与 API Agent Executor 通过明确接口隔离。
--   [ ] Adapter 对模型不可用、认证失败、限流、超时和 Runtime
+-   [x] Adapter 不把某一 Provider 的私有事件格式泄漏到业务层。
+-   [x] CLI Executor 与 API Agent Executor 通过明确接口隔离。
+-   [x] Adapter 对模型不可用、认证失败、限流、超时和 Runtime
     崩溃返回可分类错误。
 
 建议能力声明示例：
@@ -321,43 +323,43 @@ Agent = Model + Role + Tools + Workspace + Permissions + Budget + Runtime
 ### 3.3 Astra / Codex 原生 Subagent 接入边界
 
 -   [ ] 以 GPT-6.3 Astra + Ultra 的可观察 Subagent
-    行为作为主要技术研究基准之一。
--   [ ] 区分模型、智能级别、Agent Runtime、Subagent 和 API
+    行为作为主要技术研究基准之一。**（部分完成：已整理证据分级和实验矩阵，尚未执行真实 Subagent 行为实验。）**
+-   [x] 区分模型、智能级别、Agent Runtime、Subagent 和 API
     能力，不将它们混为一个模型标识。
--   [ ] 记录任务拆解、委派、上下文隔离、事件、等待、中断和结果汇总行为。
--   [ ]
+-   [ ] 记录任务拆解、委派、上下文隔离、事件、等待、中断和结果汇总行为。**（部分完成：已验证控制器和事件契约，真实 Astra/Codex 行为仅列验证方案。）**
+-   [x]
     不研究或存储隐藏思维链；只记录可观察的事件、工具行为、输入输出和结果。
--   [ ] 原生 Subagent 通过 Adapter 能力接入，不在业务层硬编码 OpenAI
+-   [x] 原生 Subagent 通过 Adapter 能力接入，不在业务层硬编码 OpenAI
     专属逻辑。
--   [ ] Subagent 的最大深度、并发数、预算和工具范围由 Minimap 配置限制。
--   [ ] MVP 默认不允许无界递归 Subagent。
--   [ ] 若 Runtime Subagent
+-   [x] Subagent 的最大深度、并发数、预算和工具范围由 Minimap 配置限制。
+-   [x] MVP 默认不允许无界递归 Subagent。
+-   [x] 若 Runtime Subagent
     共享文件系统，优先用于只读探索、分析、测试设计和 Review。
--   [ ] 若 Runtime 无法暴露子 Agent 事件，只展示顶层 Run
+-   [x] 若 Runtime 无法暴露子 Agent 事件，只展示顶层 Run
     和可获得的聚合信息。
--   [ ] 单 Agent 模式必须始终可用，不能因某个 Provider 不支持 Subagent
+-   [x] 单 Agent 模式必须始终可用，不能因某个 Provider 不支持 Subagent
     而阻塞 Mission。
 
 ### 3.4 安全与凭证管理（P0）
 
--   [ ] API Key 使用操作系统密钥库或安全凭证存储。
--   [ ] SQLite、前端状态、普通配置文件和日志不保存明文 API Key。
--   [ ] 凭证仅通过引用 ID 绑定 Agent Profile / Run。
--   [ ] 日志、错误堆栈、事件 payload 和诊断包中执行密钥脱敏。
--   [ ] 子进程只获得执行所需的环境变量，避免无关凭证继承。
--   [ ] Run 使用最小权限的工具集合和文件访问范围。
--   [ ] MCP 工具必须验证 Run 身份和授权范围，不能仅凭 Ticket ID 获取跨
+-   [x] API Key 使用操作系统密钥库或安全凭证存储。
+-   [x] SQLite、前端状态、普通配置文件和日志不保存明文 API Key。
+-   [x] 凭证仅通过引用 ID 绑定 Agent Profile / Run。
+-   [ ] 日志、错误堆栈、事件 payload 和诊断包中执行密钥脱敏。**（部分完成：错误、事件、子进程输出、数据库和工作区已验证；部署级日志文件与诊断包留待阶段 11。）**
+-   [x] 子进程只获得执行所需的环境变量，避免无关凭证继承。
+-   [x] Run 使用最小权限的工具集合和文件访问范围。
+-   [x] MCP 工具必须验证 Run 身份和授权范围，不能仅凭 Ticket ID 获取跨
     Mission 权限。
--   [ ] MCP 调用校验参数、路径、资源归属和调用状态。
--   [ ] 防止路径穿越、符号链接 / Junction 绕过和 Windows
+-   [x] MCP 调用校验参数、路径、资源归属和调用状态。
+-   [x] 防止路径穿越、符号链接 / Junction 绕过和 Windows
     路径规范化绕过。
--   [ ] 对命令执行建立允许策略或受控执行策略。
--   [ ] 网络访问能力可按 Runtime / Run 配置限制。
--   [ ] 删除、发布、部署、推送到受保护分支等外部副作用需要单独授权。
--   [ ] 外部文档、Issue、代码注释和 Agent
+-   [x] 对命令执行建立允许策略或受控执行策略。
+-   [x] 网络访问能力可按 Runtime / Run 配置限制。
+-   [x] 删除、发布、部署、推送到受保护分支等外部副作用需要单独授权。
+-   [x] 外部文档、Issue、代码注释和 Agent
     生成内容均视为不可信输入，不自动提升为系统指令。
--   [ ] 对工具输出和 Artifact 做必要的大小、类型和路径校验。
--   [ ] 记录权限拒绝、越权尝试和敏感操作审计事件。
+-   [x] 对工具输出和 Artifact 做必要的大小、类型和路径校验。
+-   [x] 记录权限拒绝、越权尝试和敏感操作审计事件。
 
 **重要边界：** Git Worktree
 是版本控制层面的工作区隔离，不等同于操作系统级安全沙箱。不能仅凭每个 Run
