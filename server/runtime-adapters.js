@@ -14,6 +14,20 @@ function adapterContractError(message) {
   return createRuntimeError('INVALID_ADAPTER_REQUEST', message);
 }
 
+function explicitTimeoutStopEvidence(decoded) {
+  if (!decoded?.error || typeof decoded.error !== 'object'
+      || Array.isArray(decoded.error)
+      || !decoded.error.details || typeof decoded.error.details !== 'object'
+      || Array.isArray(decoded.error.details)
+      || !Object.hasOwn(decoded.error.details, 'stopConfirmed')) {
+    return { present:false, confirmed:false };
+  }
+  return {
+    present:true,
+    confirmed:decoded.error.details.stopConfirmed === true
+  };
+}
+
 function validateStringArray(value, label, maxItems = 64) {
   if (!Array.isArray(value) || value.length > maxItems || value.some(item =>
     typeof item !== 'string' || !item || item.length > 2048 || item.includes('\0') || !item.isWellFormed())) {
@@ -564,7 +578,10 @@ export function createApiAdapter({
           });
         }
         if (cause === 'timeout') {
-          if (['timed_out','failed','crashed'].includes(decoded.processStatus)) {
+          const stopEvidence = explicitTimeoutStopEvidence(decoded);
+          const explicitUnconfirmed = stopEvidence.present && !stopEvidence.confirmed;
+          if (!explicitUnconfirmed
+              && ['timed_out','failed','crashed'].includes(decoded.processStatus)) {
             return makeResult(decoded,{
               error:{ code:'RUN_TIMEOUT',
                 message:'API 调用超时，传输层返回明确失败结束状态',
@@ -576,7 +593,9 @@ export function createApiAdapter({
           return makeResult(decoded,{
             processStatus:'unknown',
             error:{ code:'RUN_TIMEOUT',
-              message:'API 调用超时后未提供可信停止证据',
+              message:explicitUnconfirmed
+                ? 'API 调用超时，传输层明确报告尚未确认停止'
+                : 'API 调用超时后未提供可信停止证据',
               details:{ timeoutSeconds:ctx.timeoutSeconds,
                 abortSent:true,transportSettled:true,stopConfirmed:false,
                 transportStatus:decoded.processStatus ?? null } }

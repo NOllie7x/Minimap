@@ -1480,6 +1480,243 @@ async function adapterSettlementAndUsageConsistencyCase() {
   );
 }
 
+async function apiTimeoutStopEvidenceCase() {
+  const overBudget = {
+    tokens:301,cost_micros:3,wall_time_seconds:1,turns:1
+  };
+  const scenarios = [
+    {
+      name:'Y01', mode:'timed_out', proof:false, afterDeadline:false
+    },
+    {
+      name:'Y02', mode:'timed_out', proof:true, afterDeadline:true
+    },
+    {
+      name:'Y03', mode:'failed', proof:'missing', afterDeadline:true
+    },
+    {
+      name:'Y04', mode:'timed_out', proof:false, afterDeadline:true
+    },
+    {
+      name:'Y05', mode:'crashed', proof:false, afterDeadline:true,
+      usage:overBudget,event:true,restart:true
+    },
+    {
+      name:'Y06', mode:'failed', proof:false, afterDeadline:true
+    },
+    {
+      name:'Y07', mode:'timed_out', proof:null, afterDeadline:true
+    },
+    {
+      name:'Y10-explicit-zero', mode:'timed_out', proof:0, afterDeadline:true
+    },
+    {
+      name:'Y11-string-true', mode:'crashed', proof:'true', afterDeadline:true
+    }
+  ];
+  const compared = new Map();
+
+  for (const scenario of scenarios) {
+    const identity = fixtureIdentity({ executorType:'api' });
+    const enforcement = createCountingAdapter().adapter.enforcement;
+    const directory = scenario.restart
+      ? path.join(ROOT,`api-timeout-${scenario.name}`) : null;
+    const databaseFile = scenario.restart
+      ? path.join(directory,'timeout.db') : ':memory:';
+    let calls = 0;
+    let aborted = false;
+    let rawAdapterResult = null;
+    const nativeAdapter = createApiAdapter({
+      identity,
+      enforcement,
+      requiresCredential:false,
+      request:async ({ signal }) => {
+        calls += 1;
+        if (scenario.afterDeadline) {
+          await new Promise(resolve => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener('abort',resolve,{ once:true });
+          });
+        }
+        aborted = signal.aborted;
+        return {
+          processStatus:scenario.mode,
+          runtimeSessionId:'api-timeout-session',
+          events:scenario.event ? [{
+            id:`${scenario.name}-event`,
+            sequence:1,
+            type:'run.progress',
+            summary:'API timeout usage evidence',
+            payload:{ source:'fixture' }
+          }] : [],
+          usage:scenario.usage ?? null,
+          error:scenario.proof === 'missing' ? null : {
+            code:'RUN_TIMEOUT',
+            message:'local timeout result',
+            details:{ stopConfirmed:scenario.proof }
+          }
+        };
+      },
+      decode:value => value
+    });
+    const adapter = {
+      identity:nativeAdapter.identity,
+      requiredTools:nativeAdapter.requiredTools,
+      enforcement:nativeAdapter.enforcement,
+      requiresCredential:nativeAdapter.requiresCredential,
+      async execute(context) {
+        rawAdapterResult = await nativeAdapter.execute(context);
+        return rawAdapterResult;
+      }
+    };
+    const setup = createRunFixture({
+      name:`api-timeout-${scenario.name}`,
+      identity,
+      adapters:[adapter],
+      workerExecutionPolicy:baseExecutionPolicy({ timeout_seconds:1 }),
+      ...(scenario.restart ? { directory,databaseFile } : {})
+    });
+    let reopened = null;
+    try {
+      const prepared = await prepareRun(
+        setup,setup.taskA,`api-timeout-${scenario.name}`
+      );
+      const claimed = claimRun(setup,prepared.runId);
+      const request = {
+        runId:prepared.runId,expectedGeneration:claimed.generation,
+        idempotencyKey:`launch-${scenario.name}`
+      };
+      const result = await setup.launcher.launch(
+        workerAction(setup,'launch'),request
+      );
+      const stats = settlementStats(setup,prepared.runId);
+      const mustHold = scenario.proof !== 'missing' && scenario.proof !== true;
+      const expectedReported = scenario.proof === true
+        || scenario.proof === 'missing';
+      assert.equal(calls,1,scenario.name);
+      assert.equal(aborted,scenario.afterDeadline,scenario.name);
+      assert.equal(rawAdapterResult.runtimeSessionId,
+        'api-timeout-session',scenario.name);
+      assert.equal(rawAdapterResult.error.code,'RUN_TIMEOUT',scenario.name);
+      assert.equal(rawAdapterResult.error.details.stopConfirmed,
+        expectedReported,scenario.name);
+      if (scenario.afterDeadline) {
+        assert.equal(rawAdapterResult.error.details.abortSent,
+          true,scenario.name);
+        assert.equal(rawAdapterResult.error.details.transportSettled,
+          true,scenario.name);
+        assert.equal(rawAdapterResult.error.details.transportStatus,
+          scenario.mode,scenario.name);
+        if (mustHold) {
+          assert.equal(rawAdapterResult.processStatus,'unknown',scenario.name);
+        }
+      }
+      assert.equal(stats.run.state,mustHold ? 'blocked' : 'failed',scenario.name);
+      assert.equal(stats.dispatch.status,
+        mustHold ? 'uncertain' : 'closed',scenario.name);
+      assert.equal(stats.run.failureCode,'RUN_TIMEOUT',scenario.name);
+      assert.equal(stats.exitEvents,mustHold ? 0 : 1,scenario.name);
+      assert.equal(stats.recoveryDecisions,mustHold ? 1 : 0,scenario.name);
+      assert.equal(stats.usageEvents,scenario.usage ? 1 : 0,scenario.name);
+      assert.equal(stats.verifiedEvents,0,scenario.name);
+      assert.equal(stats.permits,1,scenario.name);
+      assert.equal(result.runState,stats.run.state,scenario.name);
+      assert.equal(result.dispatchStatus,stats.dispatch.status,scenario.name);
+      assert.equal(result.error?.code,'RUN_TIMEOUT',scenario.name);
+      assert.equal(result.error?.details?.stopConfirmed,
+        expectedReported,scenario.name);
+      assert.equal(result.usage?.tokens ?? null,
+        scenario.usage ? 301 : null,scenario.name);
+      assert.equal(result.budgetExceeded?.exceeded ?? false,
+        Boolean(scenario.usage),scenario.name);
+      if (scenario.event) {
+        assert.equal(setup.repository.listRunEventsAfterCursor({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run.progress',limit:20
+        }).length,1,scenario.name);
+        assert.equal(result.events.length,1,scenario.name);
+      }
+      const beforeReplay = JSON.stringify(stats);
+      const replay = await setup.launcher.launch(
+        workerAction(setup,'launch'),request
+      );
+      assert.equal(replay.replayed,true,scenario.name);
+      assert.equal(replay.launchGranted,false,scenario.name);
+      assert.equal(calls,1,scenario.name);
+      assert.equal(JSON.stringify(
+        settlementStats(setup,prepared.runId)
+      ),beforeReplay,scenario.name);
+      const comparable = {
+        reported:result.error.details.stopConfirmed,
+        state:{
+          run:stats.run.state,dispatch:stats.dispatch.status,
+          exit:stats.exitEvents,recovery:stats.recoveryDecisions,
+          usage:stats.usageEvents,verified:stats.verifiedEvents,
+          failure:stats.run.failureCode
+        }
+      };
+      compared.set(scenario.name,comparable);
+
+      if (scenario.restart) {
+        setup.database.close();
+        reopened = openLifecycleDatabase(databaseFile);
+        const repository = createRepository({
+          database:reopened,clock:() => new Date(FIXTURE_NOW),
+          runtimeMatrix:setup.runtimeMatrix
+        });
+        const persistedRun = repository.getAgentRun({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          id:prepared.runId
+        });
+        const persistedDispatch = repository.getRunDispatch({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId
+        });
+        assert.equal(persistedRun.state,'blocked');
+        assert.equal(persistedDispatch.status,'uncertain');
+        assert.equal(repository.listHumanDecisions({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run_recovery',status:'pending'
+        }).length,1);
+        assert.equal(repository.listRunEventsAfterCursor({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run.usage',limit:20
+        }).length,1);
+        assert.equal(repository.listRunEventsAfterCursor({
+          projectId:setup.projectId,missionId:setup.mission.id,
+          runId:prepared.runId,type:'run.launch_requested',limit:20
+        }).length,1);
+        assert.equal(reopened.prepare(`SELECT count(*) n FROM execution_commands
+          WHERE mission_id=? AND run_id=? AND operation='launch'`).get(
+          setup.mission.id,prepared.runId).n,1);
+        const restarted = createMissionRunLauncher({
+          repository,runtimeMatrix:setup.runtimeMatrix,adapters:[],
+          currentTime:() => FIXTURE_NOW
+        });
+        const replayAfterRestart = await restarted.launch(
+          workerAction(setup,'launch'),request
+        );
+        assert.equal(replayAfterRestart.replayed,true);
+        assert.equal(replayAfterRestart.launchGranted,false);
+        assert.equal(calls,1);
+      }
+    } finally {
+      if (reopened) {
+        try { reopened.close(); } catch { /* already closed */ }
+      }
+      setup.cleanup();
+      if (directory) rmSync(directory,{ recursive:true,force:true });
+    }
+  }
+
+  assert.deepEqual(compared.get('Y01').state,compared.get('Y04').state);
+  assert.equal(compared.get('Y01').reported,compared.get('Y04').reported);
+  assert.equal(compared.get('Y01').reported,false);
+  console.log(
+    'ok: H1 API timeout preserves explicit stop evidence, first cause, usage, recovery and restart replay'
+  );
+}
+
 async function waitFor(read, predicate, label, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -3826,6 +4063,7 @@ async function main() {
   lifecycleErrorTaxonomyCase();
   await adapterOutcomeAndExitEvidenceCase();
   await adapterSettlementAndUsageConsistencyCase();
+  await apiTimeoutStopEvidenceCase();
   await trustedContextAndCancellationCase();
   await cancelScanBoundaryRaceCase();
   await artifactAuthorizationAndVerificationCase();
