@@ -7,7 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { parsePorcelainV2Status } from '../server/git-runtime.js';
 import { createIntegrationManager } from '../server/integration-manager.js';
 import { createRepository } from '../server/repository.js';
-import { createWorktreeManager } from '../server/worktree-manager.js';
+import {
+  createWorktreeManager, worktreeDigestJson
+} from '../server/worktree-manager.js';
 import {
   createWorktreeFixture, gitRun, workstream
 } from './worktree-test-fixture.mjs';
@@ -1000,9 +1002,299 @@ async function caseH02() {
   console.log('ok: R4-H02 isolated recheck preserves changed or unowned workspaces');
 }
 
+function predecessorArgs(setup, key) {
+  return {
+    ...params(setup, key),
+    taskId: setup.taskByKey('B').id
+  };
+}
+
+function normalizedCheckConfiguration(checkValue) {
+  return {
+    key: checkValue.key,
+    kind: checkValue.kind,
+    executable: path.resolve(checkValue.executable),
+    args: [...checkValue.args],
+    timeoutMs: checkValue.timeoutMs
+  };
+}
+
+function rewritePredecessorAsLegacyCombined(setup, integrationId) {
+  const row = one(setup, `SELECT evidence_json FROM integration_bindings
+    WHERE id=?`, integrationId);
+  assert.ok(row);
+  const evidence = JSON.parse(row.evidence_json);
+  delete evidence.checkRequirementScope;
+  evidence.checkRequirements = {
+    schemaVersion: 1,
+    step: completeStepChecks.map(normalizedCheckConfiguration),
+    final: completeFinalChecks.map(normalizedCheckConfiguration)
+  };
+  evidence.checkRequirementDigest = worktreeDigestJson(
+    evidence.checkRequirements
+  );
+  setup.database.prepare(`UPDATE integration_bindings SET
+    evidence_json=?,evidence_digest=? WHERE id=?`).run(
+    JSON.stringify(evidence), worktreeDigestJson(evidence), integrationId
+  );
+}
+
+async function caseH03() {
+  const fillStep = await createWorktreeFixture({
+    name: 'third-h03-fill-step',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await fillStep.executeRun(fillStep.taskByKey('A'));
+    const missing = integrationManager(fillStep, { stepChecks: [] });
+    await expectCode(
+      missing.preparePredecessorBaseline(
+        predecessorArgs(fillStep, 'missing-step')
+      ),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    const original = one(fillStep, `SELECT * FROM integration_bindings
+      WHERE scope='predecessors' ORDER BY generation LIMIT 1`);
+    assert.ok(original);
+    assert.equal(original.state, 'pending_verification');
+    assert.equal(one(fillStep, `SELECT count(*) n FROM integration_commits
+      WHERE integration_id=?`, original.id).n, 1);
+    assert.equal(one(fillStep, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND status='not_configured'`, original.id).n, 1);
+
+    reopenFixture(fillStep);
+    const counter = path.join(fillStep.root, 'h03-step-count.log');
+    const passing = integrationManager(fillStep, {
+      stepChecks: [check('third-step', 'test',
+        `require('node:fs').appendFileSync(${JSON.stringify(counter)},'x')`)]
+    });
+    await expectCode(
+      passing.preparePredecessorBaseline(
+        predecessorArgs(fillStep, 'missing-step')
+      ),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    assert.equal(existsSync(counter), false);
+
+    const configured = await passing.preparePredecessorBaseline(
+      predecessorArgs(fillStep, 'configured-step')
+    );
+    assert.equal(configured.verified, true);
+    assert.equal(configured.state, 'completed');
+    assert.ok(configured.integrationId !== original.id);
+    assert.equal(readFileSync(counter, 'utf8'), 'x');
+    assert.equal(one(fillStep, `SELECT state FROM integration_bindings
+      WHERE id=?`, original.id).state, 'superseded');
+    assert.equal(one(fillStep, `SELECT count(*) n FROM integration_bindings
+      WHERE scope='predecessors'`).n, 2);
+    assert.equal(one(fillStep, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND status='passed'`,
+    configured.integrationId).n, 1);
+
+    await expectCode(
+      passing.preparePredecessorBaseline(
+        predecessorArgs(fillStep, 'missing-step')
+      ),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    assert.equal(readFileSync(counter, 'utf8'), 'x');
+    assert.equal(one(fillStep, `SELECT count(*) n FROM integration_bindings
+      WHERE scope='predecessors'`).n, 2);
+  } finally {
+    await fillStep.cleanup();
+  }
+
+  const failingStep = await createWorktreeFixture({
+    name: 'third-h03-failing-step',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await failingStep.executeRun(failingStep.taskByKey('A'));
+    await expectCode(
+      integrationManager(failingStep, { stepChecks: [] })
+        .preparePredecessorBaseline(
+          predecessorArgs(failingStep, 'missing-before-failure')
+        ),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    reopenFixture(failingStep);
+    const failing = integrationManager(failingStep, {
+      stepChecks: [check('third-step', 'test', 'process.exit(7)')]
+    });
+    await expectCode(
+      failing.preparePredecessorBaseline(
+        predecessorArgs(failingStep, 'failing-configured-step')
+      ),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    const latest = one(failingStep, `SELECT * FROM integration_bindings
+      WHERE scope='predecessors' ORDER BY generation DESC LIMIT 1`);
+    assert.equal(latest.state, 'checks_failed');
+    assert.equal(one(failingStep, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND status='failed' AND exit_code=7`,
+    latest.id).n, 1);
+    assert.equal(one(failingStep, `SELECT count(*) n FROM integration_bindings
+      WHERE scope='predecessors' AND state='completed'`).n, 0);
+  } finally {
+    await failingStep.cleanup();
+  }
+
+  const finalOnly = await createWorktreeFixture({
+    name: 'third-h03-final-only-change',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await finalOnly.executeRun(finalOnly.taskByKey('A'));
+    await finalOnly.executeRun(finalOnly.taskByKey('B'));
+    const first = await prepareFull(
+      finalOnly, integrationManager(finalOnly), 'original-final'
+    );
+    assert.equal(first.verified, true);
+    const predecessor = one(finalOnly, `SELECT * FROM integration_bindings
+      WHERE scope='predecessors' ORDER BY generation LIMIT 1`);
+    assert.ok(predecessor);
+    rewritePredecessorAsLegacyCombined(finalOnly, predecessor.id);
+
+    reopenFixture(finalOnly);
+    const failingLint = integrationManager(finalOnly, {
+      finalChecks: [
+        completeFinalChecks[0],
+        completeFinalChecks[1],
+        check('third-lint', 'lint', 'process.exit(7)')
+      ]
+    });
+    const legacyReplay = await failingLint.preparePredecessorBaseline(
+      predecessorArgs(finalOnly, 'legacy-step-proof')
+    );
+    assert.equal(legacyReplay.verified, true);
+    assert.equal(legacyReplay.reused, true);
+    assert.equal(one(finalOnly, `SELECT count(*) n FROM integration_bindings
+      WHERE scope='predecessors'`).n, 1);
+    assert.equal(one(finalOnly, `SELECT state FROM integration_bindings
+      WHERE id=?`, predecessor.id).state, 'completed');
+
+    const changed = await prepareFull(
+      finalOnly, failingLint, 'changed-final-only'
+    );
+    assert.equal(changed.state, 'checks_failed');
+    assert.equal(changed.verified, false);
+    assert.equal(one(finalOnly, `SELECT count(*) n FROM integration_checks
+      WHERE exit_code=7 AND check_key='third-lint'`).n, 1);
+    assert.equal(one(finalOnly, `SELECT count(*) n FROM integration_bindings
+      WHERE scope='full' AND state='superseded'`).n, 1);
+
+    const historical = await prepareFull(
+      finalOnly, failingLint, 'original-final'
+    );
+    assert.equal(historical.replayed, true);
+    assert.equal(historical.verified, true);
+  } finally {
+    await finalOnly.cleanup();
+  }
+
+  const stepChanged = await createWorktreeFixture({
+    name: 'third-h03-step-change-fails',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await stepChanged.executeRun(stepChanged.taskByKey('A'));
+    const accepted = await integrationManager(stepChanged)
+      .preparePredecessorBaseline(
+        predecessorArgs(stepChanged, 'step-change-original')
+      );
+    assert.equal(accepted.verified, true);
+    const old = one(stepChanged, `SELECT * FROM integration_bindings
+      WHERE id=?`, accepted.integrationId);
+    reopenFixture(stepChanged);
+    const failing = integrationManager(stepChanged, {
+      stepChecks: [check('third-step', 'test', 'process.exit(9)')]
+    });
+    await expectCode(
+      failing.preparePredecessorBaseline(
+        predecessorArgs(stepChanged, 'step-change-revalidation')
+      ),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    const latest = one(stepChanged, `SELECT * FROM integration_bindings
+      WHERE scope='predecessors' ORDER BY generation DESC LIMIT 1`);
+    assert.equal(latest.state, 'checks_failed');
+    assert.equal(one(stepChanged, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND status='failed' AND exit_code=9`,
+    latest.id).n, 1);
+    const oldAfter = one(stepChanged, `SELECT * FROM integration_bindings
+      WHERE id=?`, old.id);
+    assert.equal(oldAfter.state, 'superseded');
+    assert.equal(one(stepChanged, `SELECT count(*) n FROM integration_commits
+      WHERE integration_id=? AND status='applied'`, old.id).n, 1);
+    assert.equal(one(stepChanged, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND status='passed' AND exit_code=0`,
+    old.id).n, 1);
+    assert.equal(
+      JSON.parse(oldAfter.evidence_json).supersededByRevalidation.integrationId,
+      latest.id
+    );
+  } finally {
+    await stepChanged.cleanup();
+  }
+
+  const stepOnly = await createWorktreeFixture({
+    name: 'third-h03-step-only-baseline',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: []
+  });
+  try {
+    await stepOnly.executeRun(stepOnly.taskByKey('A'));
+    const result = await integrationManager(stepOnly, {
+      stepChecks: completeStepChecks,
+      finalChecks: []
+    }).preparePredecessorBaseline(
+      predecessorArgs(stepOnly, 'step-only')
+    );
+    assert.equal(result.verified, true);
+    assert.equal(result.state, 'completed');
+    assert.equal(one(stepOnly, `SELECT count(*) n FROM integration_commits
+      WHERE integration_id=?`, result.integrationId).n, 1);
+    assert.equal(one(stepOnly, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND phase='step' AND status='passed'`,
+    result.integrationId).n, 1);
+    assert.equal(one(stepOnly, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND phase='final'`,
+    result.integrationId).n, 0);
+  } finally {
+    await stepOnly.cleanup();
+  }
+
+  console.log('ok: R4-H03 scoped check requirements and pending predecessor revalidation');
+}
+
 const cases = [
   ['H01', caseH01],
   ['H02', caseH02],
+  ['H03', caseH03],
   ['H06', caseH06]
 ];
 

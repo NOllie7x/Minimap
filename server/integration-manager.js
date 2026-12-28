@@ -263,15 +263,29 @@ export function createIntegrationManager({
   const trustedFinalChecks = normalizeTrustedChecks(finalChecks, 'finalChecks');
   const git = worktreeManager.runtime;
   const transaction = worktreeManager.transaction;
+  const stepCheckRequirements = {
+    schemaVersion: FINAL_CHECK_POLICY_SCHEMA_VERSION,
+    step: trustedStepChecks.map(normalizedCheckConfiguration)
+  };
   const checkRequirements = {
     schemaVersion: FINAL_CHECK_POLICY_SCHEMA_VERSION,
     step: trustedStepChecks.map(normalizedCheckConfiguration),
     final: trustedFinalChecks.map(normalizedCheckConfiguration)
   };
   const checkRequirementDigest = digest(checkRequirements);
+  const stepCheckRequirementDigest = digest(stepCheckRequirements);
   const configuredFinalKinds = new Set(trustedFinalChecks.map(check => check.kind));
   const missingRequiredFinalKinds = REQUIRED_FINAL_CHECK_KINDS
     .filter(kind => !configuredFinalKinds.has(kind));
+
+  function requirementsForScope(scope) {
+    return scope === 'predecessors' ? stepCheckRequirements : checkRequirements;
+  }
+
+  function checkRequirementDigestForScope(scope) {
+    return scope === 'predecessors'
+      ? stepCheckRequirementDigest : checkRequirementDigest;
+  }
 
   function operationForExternalCommand({
     projectId, missionId, actor, idempotencyKey, operation, scope,
@@ -662,10 +676,43 @@ export function createIntegrationManager({
     };
   }
 
-  function integrationProofMatches(integration) {
-    if (integration?.evidence?.checkRequirementDigest !== checkRequirementDigest
-        || integration?.evidence?.checkRequirements?.schemaVersion
+  function requirementsMatchForScope(integration, scope) {
+    const evidenceRequirements = integration?.evidence?.checkRequirements;
+    if (!isJsonObject(evidenceRequirements)
+        || evidenceRequirements.schemaVersion
           !== FINAL_CHECK_POLICY_SCHEMA_VERSION) {
+      return false;
+    }
+    const expectedRequirements = requirementsForScope(scope);
+    const expectedDigest = checkRequirementDigestForScope(scope);
+    let evidenceDigestValue;
+    try { evidenceDigestValue = digest(evidenceRequirements); }
+    catch { return false; }
+    if (integration.evidence?.checkRequirementDigest !== evidenceDigestValue) {
+      return false;
+    }
+    if (canonicalJson(evidenceRequirements)
+        === canonicalJson(expectedRequirements)
+        && evidenceDigestValue === expectedDigest) {
+      return true;
+    }
+    // Legacy predecessor evidence stored the combined step+final summary.
+    // Reusing it is valid only when its stored step configuration is exactly
+    // equivalent to the current predecessor requirement and its digest binds
+    // that stored summary.
+    if (scope !== 'predecessors'
+        || !Array.isArray(evidenceRequirements.final)) {
+      return false;
+    }
+    const projected = {
+      schemaVersion: evidenceRequirements.schemaVersion,
+      step: evidenceRequirements.step
+    };
+    return canonicalJson(projected) === canonicalJson(stepCheckRequirements);
+  }
+
+  function integrationProofMatches(integration) {
+    if (!requirementsMatchForScope(integration, integration?.scope)) {
       return false;
     }
     if (integration.evidence?.recheckRequired) return false;
@@ -2416,6 +2463,9 @@ export function createIntegrationManager({
   function integrationEvidence({
     context, inputSet, integration, mappings, mainBefore, checks, state, extra = {}
   }) {
+    const effectiveCheckRequirements = requirementsForScope(integration.scope);
+    const effectiveCheckRequirementDigest =
+      checkRequirementDigestForScope(integration.scope);
     return {
       schemaVersion: 1,
       scope: integration.scope,
@@ -2427,8 +2477,9 @@ export function createIntegrationManager({
         topologyOrder: context.order,
         evidenceFingerprint: context.approvedPlan.validationResult.evidence.fingerprint
       },
-      checkRequirements,
-      checkRequirementDigest,
+      checkRequirementScope: integration.scope,
+      checkRequirements: effectiveCheckRequirements,
+      checkRequirementDigest: effectiveCheckRequirementDigest,
       retainedProofs: Array.isArray(integration.evidence?.retainedProofs)
         ? integration.evidence.retainedProofs : [],
       rollbackOf: integration.evidence?.rollbackOf ?? null,
@@ -3644,6 +3695,8 @@ export function createIntegrationManager({
     context, inputSet, requestFingerprint
   }) {
     assertMissionRunning(projectId, missionId);
+    const scopedCheckRequirements = requirementsForScope(scope);
+    const scopedCheckRequirementDigest = checkRequirementDigestForScope(scope);
     let supersededExisting = null;
     const existing = mapIntegration(db.prepare(`SELECT * FROM integration_bindings
       WHERE project_id=? AND mission_id=? AND plan_id=? AND scope=?
@@ -3663,8 +3716,7 @@ export function createIntegrationManager({
           integrationId:existing.id,state:existing.state
         });
       }
-      const acceptedState = scope === 'predecessors'
-        ? ['completed'] : ['completed','pending_verification']
+      const acceptedState = ['completed','pending_verification'];
       if (acceptedState.includes(existing.state)) {
         if (integrationProofMatches(existing)) {
           const proof = await verifyIntegrationTree(
@@ -3704,7 +3756,7 @@ export function createIntegrationManager({
           const parameters = {
             projectId,missionId,integrationId:existing.id,
             inputDigest:inputSet.digest,
-            checkRequirementDigest,
+            checkRequirementDigest: scopedCheckRequirementDigest,
             externalCommand: {
               operation: 'integration',
               scope,
@@ -3802,7 +3854,7 @@ export function createIntegrationManager({
       projectId,missionId,planId:context.approvedPlan.id,
       scope,targetTaskId,generation,inputDigest:inputSet.digest,
       requestFingerprint,
-      checkRequirementDigest,
+      checkRequirementDigest: scopedCheckRequirementDigest,
       revalidatesIntegrationId: supersededExisting?.id ?? null,
       sourceWorkspaceIds:inputSet.inputs.map(input => input.managed.id)
     };
@@ -3860,7 +3912,7 @@ export function createIntegrationManager({
             supersededByRevalidation: {
               integrationId,
               generation,
-              checkRequirementDigest,
+              checkRequirementDigest: scopedCheckRequirementDigest,
               reason: 'CHECK_REQUIREMENTS_CHANGED',
               at: now
             }
@@ -3893,8 +3945,9 @@ export function createIntegrationManager({
         );
         const initialEvidence = canonicalJson({
           schemaVersion:1,scope,state:'prepared',
-          checkRequirements,
-          checkRequirementDigest,
+          checkRequirementScope: scope,
+          checkRequirements: scopedCheckRequirements,
+          checkRequirementDigest: scopedCheckRequirementDigest,
           revalidatesIntegrationId: supersededExisting?.id ?? null,
           sourceWorkspaceIds:inputSet.inputs.map(input => input.managed.id)
         });
@@ -3989,8 +4042,10 @@ export function createIntegrationManager({
           schemaVersion: 1,
           scope: integration.scope,
           state: 'integrating',
-          checkRequirements,
-          checkRequirementDigest,
+          checkRequirementScope: integration.scope,
+          checkRequirements: requirementsForScope(integration.scope),
+          checkRequirementDigest:
+            checkRequirementDigestForScope(integration.scope),
           mainStart: mainBefore,
           binding: expectedEvidence
         };
@@ -4392,8 +4447,9 @@ export function createIntegrationManager({
         rollbackOf:old.id,targetCommit:old.lastSuccessCommit,
         baseCommit:old.baseCommit,inputDigest:inputSet.digest,finalTree:tree,
         sourceWorkspaceIds:inputSet.inputs.map(input => input.managed.id),
-        checkRequirements,
-        checkRequirementDigest,
+        checkRequirementScope: old.scope,
+        checkRequirements: requirementsForScope(old.scope),
+        checkRequirementDigest: checkRequirementDigestForScope(old.scope),
         retainedSourceSequence:retainedMappings.map(mapping=>mapping.sequence),
         retainedProofs
       };
