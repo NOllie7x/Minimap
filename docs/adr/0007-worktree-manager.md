@@ -1,8 +1,8 @@
 # ADR-0007：Worktree Manager、结束快照与独立集成
 
-> 状态：阶段 4 已实施，等待原生 Codex 独立复验
+> 状态：首次独立复验未通过；R4-F01～F10 定向返修已实施，等待原生 Codex 二次独立复验
 >
-> 日期：2026-12-27
+> 日期：2026-12-28
 >
 > 起点：`d5263078fae6bb669286e3c00bf15681ccb3b966`
 >
@@ -119,6 +119,17 @@ Preflight 依次验证：Git 绝对可执行路径、最低版本和命令能力
 - 不使用 `git worktree remove --force`。普通移除成功后，branch 默认保留；只有 Decision 明确 `deleteBranches=true` 时，才以期望 OID 条件删除。
 - 清理操作幂等；重复不会删除其他资源或创建第二个物理效果。
 
+### 11. 首次独立复验后的定向返修
+
+- **项目仓库独立授权**：新增服务端 `MINIMAP_PROJECT_REPOSITORIES_FILE`（每次检查重读）和静态 `MINIMAP_PROJECT_REPOSITORIES` 配置，把精确 Project ID 绑定到绝对仓库路径。生产默认拒绝新 Git 操作；未授权请求不探测目标 Git。绑定的仓库 realpath、目录身份和 Git common-dir 身份在写前、写事务及受保护读取中复核；撤权后历史重放同样拒绝。客户端路径只能匹配配置，不能产生授权。
+- **先决所有权**：写 Run、Integration 和 Rollback 在第一次 Git/文件系统创建前，将包含随机 `operationId` 的独占凭据写入 `DATA_DIR/worktree-claims`。恢复只接受与当前操作、路径、branch、base、仓库和受管根身份完全一致且先于效果落盘的凭据；仅凭路径、branch 或 OID 匹配不能认领外部对象。
+- **冻结内容与交付策略**：Preflight 检查实际冻结 base 树，不用当前 HEAD 替代；扫描全部受限数量的嵌套属性文件、`.git/info/attributes`、gitlink、`.gitmodules`、LFS 指针与 filter/encoding。交付快照逐提交和最终树核对 Git mode（120000/160000 等）、平台大小写规则、禁止项和 Workstream/Profile/Run 写范围交集；Integration 消费前重算实际树与历史。
+- **验证绑定原结束事实**：Run 验证不再以新幂等键重新冻结可交付快照，而是按 Run/Attempt/Generation 查找退出时形成的唯一最终快照，并在验证器前后复核目录、branch、HEAD、状态摘要和主区；最终事务只消费该快照 ID 与摘要。漂移产生的新诊断快照不得成为可交付证据。
+- **资源租约与迟到写入**：同一 Integration 的创建、继续、恢复、回滚共用资源占用仲裁；有效租约存在时其他连接得到 `INTEGRATION_ALREADY_ACTIVE`。过期接管先核对目录、HEAD、提交父子、完整 trailers、作者/提交时间、patch-id、实际文件集合、预期结果 OID/树和操作证据；所有异步 Git/检查边界及写事务均复核所有者、代际、租约、状态和影响行数。旧持有者迟到不能提交、释放新租约或清理胜者资源。
+- **恢复与检查完整性**：Integration mapping 只证明“已应用”；恢复按顺序补齐必须的步级检查，失败停在当前步，不运行后续步骤/final，且不前移成功点。`integration_checks` 的 `not_configured` 写入补齐 `summary`；缺失任一必要步级或最终检查返回 `pending_verification`/`verified=false`。受信检查回调前后核对 Integration 目录/HEAD/branch/索引/工作树、主区和操作租约，任何漂移都拒绝写入通过证据。
+- **源占用与清理对账**：Integration 在首条 mapping 前把全部源 Workspace ID 原子登记在持久化占用中；清理和集成分别在同一 SQLite 事务内互查，先到者有效。清理 Decision 必须明确目标、理由和版本，`synthesis_exception` 只有显式 `allowWorkspaceCleanup=true` 才可删；未结束、未验收、活动租约、恢复、回滚、dirty/ignored 和未解除引用均保留现场。Worktree 删除、branch 删除/保留分步持久化进度，启动与同键重试只在证据足够时补记一次 `cleaned`、事件和回执；锁残留、同名重建或归属不明转人工。Branch 缺失使用 `show-ref` 语义确认，任意其他 Git 错误不视为不存在。
+- **诊断归属与夹具清理**：恢复诊断先由当前授权范围建立 Mission 分区、Run、Integration、Rollback 和旧布局引用集合，再在受管根内递归识别真正无主目录；不暴露或删除其他 Mission 分区。测试夹具对目录型链接/Junction 使用 `rmdir`，关闭所有重开数据库连接并等待句柄释放后仅删除自身拥有的临时根。
+
 ## Schema 约束与并发语义
 
 - 操作幂等键在 Mission + actor 下不区分操作类型唯一，跨操作复用返回 `IDEMPOTENCY_KEY_CONFLICT`。
@@ -131,5 +142,5 @@ Preflight 依次验证：Git 绝对可执行路径、最低版本和命令能力
 - 不实现阶段 5 调度器或常驻 Supervisor；本批只提供可调用的受信准备、复核和 Integration 能力。
 - 不支持 checkout 会执行外部程序或改变对象来源的配置、submodule、Git LFS、自定义 filter、working-tree encoding 和仓库外对象库。
 - 不自动解决语义冲突，不合并主分支，不 Push，不执行发布，不改写 Mission 验收状态。
-- 生产 Integration 检查注册为空，因此 Git 集成只能保持 `pending_verification`；阶段 8 必须注入项目受信检查后才能把集成结果标为已验证。
+- 生产 Integration 检查注册为空，因此 Git 集成只能保持 `pending_verification`；阶段 8 必须注入项目受信检查后才能把集成结果标为已验证。返修后的结论仍属实施者自测，须由原生 Codex 二次独立复验，不能由本 ADR 自行宣告通过。
 - 真实 Provider、外部 MCP、原生 Subagent 和阶段 5 常驻进程不在本批授权内。

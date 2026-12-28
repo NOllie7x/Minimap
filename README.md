@@ -114,7 +114,15 @@ node server/index.js
 
 数据默认位于 `var/minimap.db`。首次启动会从 `var/minimap.json` 导入项目、任务与活动。可以用 `MINIMAP_DATA_DIR` 或 `MINIMAP_DB_FILE` 指定数据库位置，用 `PORT` 和 `HOST` 修改监听设置。
 
-Worktree 使用受信绝对 Git 路径 `MINIMAP_GIT_EXECUTABLE`。受管根可用 `MINIMAP_WORKTREE_ROOT` 指定，默认是 `DATA_DIR/worktrees`；若该路径位于目标主仓库内，Preflight 会明确拒绝并提示改到仓库外。未配置 Git 时普通读取仍可用，但 Mission/Integration 写入路径失败关闭。
+Worktree 使用受信绝对 Git 路径 `MINIMAP_GIT_EXECUTABLE`。受管根可用 `MINIMAP_WORKTREE_ROOT` 指定，默认是 `DATA_DIR/worktrees`；显式相对路径在解析前即被拒绝，若受管根位于目标主仓库内，Preflight 也会明确拒绝并提示改到仓库外。未配置 Git 时普通读取仍可用，但 Mission/Integration 写入路径失败关闭。
+
+新 Git 操作还要求“项目 → 仓库”的独立服务端授权，默认拒绝。推荐通过受保护的绝对路径文件 `MINIMAP_PROJECT_REPOSITORIES_FILE` 配置：
+
+```json
+{"prj_example": ["D:\\trusted\\repository"]}
+```
+
+文件会在每次受保护操作中重新读取，移除授权即可撤销，包括已提交操作的后续重放。也可用 `MINIMAP_PROJECT_REPOSITORIES` 提供同样的 JSON 对象，但该静态配置需重启后才会生效。客户端请求中的仓库路径只能匹配授权，不能创建授权；已有 v12 绑定继续用于只读历史，但新 Git 操作和撤权后的重放仍须当前授权。
 
 ## 当前功能
 
@@ -129,8 +137,8 @@ Worktree 使用受信绝对 Git 路径 `MINIMAP_GIT_EXECUTABLE`。受管根可�
 - 默认关闭的原生 Subagent 策略、深度/并发/总数/工具/预算限制、聚合可观测性与单 Agent 兼容。
 - Windows DPAPI 安全凭证引用、路径/Junction 包含检查、命令与高风险操作授权、Mission Run 的 MCP/HTTP 授权及拒绝审计。
 - Mission execution Run 生命周期：有效策略绑定、Lease/Generation、等待输入、显式 Retry、独立验证、保守取消和 uncertain 人工退休。
-- 受信 Git Preflight、每个写 Run 的唯一 Worktree/branch、前驱集成基线与独立 Integration Worktree。
-- Run 不可变结束快照、commit mapping、冲突保留、集成回滚、受信检查、验收后安全清理与 v12 崩溃恢复。
+- 受信 Git Preflight、项目独立仓库授权、每个写 Run 的唯一 Worktree/branch、前驱集成基线与独立 Integration Worktree。
+- Run 不可变结束快照与退出证据绑定、内容/模式/权限交集复核、commit mapping、资源租约仲裁、冲突保留、集成回滚、受信检查、验收后安全清理与断点恢复。
 - Worker/服务重启分类、只读 Git 工作区观察、受管根诊断、随机 ownership token 核验，以及 Windows CLI Job Object 的父/子/孙进程树停止确认。
 - API、MCP 和 Worker 支持 OIDC Bearer JWT、JWKS 缓存、issuer/audience 和过期时间校验。
 - 浏览器支持 OIDC Authorization Code + PKCE 登录、签名 HttpOnly 会话和退出登录。

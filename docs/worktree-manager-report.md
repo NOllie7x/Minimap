@@ -1,8 +1,8 @@
 # Minimap v0.3 阶段 4 Worktree Manager 与代码隔离实施报告
 
-更新日期：2026-12-27
+更新日期：2026-12-28
 
-角色：DeepSeek Flash CLI 实施工程师。产品最终验收由产品负责人决定，本报告只记录实施者自测，不代替原生 Codex 独立复验。
+角色：DeepSeek Flash CLI 实施工程师。产品最终验收由产品负责人决定，本报告只记录实施者自测，不代替原生 Codex 独立复验。首次独立复验未通过；R4-F01～F10 定向返修已完成实施者自测，等待二次独立复验。
 
 ## 1. 基线、范围与执行顺序
 
@@ -213,3 +213,51 @@ v11 已能记录 `agent_runs` 的单一路径、分支、基线、HEAD 和 `work
 - 代码与测试提交为 `3d69dbcc0eb89077a4ecc6b128c772ade20c4303`；本报告、ADR、README 与清单在独立文档提交中交付。最终文档提交哈希由聊天交付信息给出，不回写文档以免产生自引用。
 
 最终结果仍是阶段 4 实施者自测，等待原生 Codex 独立复验与产品负责人最终验收。
+
+## 13. 首次独立复验 R4-F01～F10 定向返修（2026-12-28）
+
+### 13.1 起点、结论和范围
+
+- 返修起点：`230c99c8280962cc887b73a9a1620f0560a78278`；上批业务代码：`3d69dbcc0eb89077a4ecc6b128c772ade20c4303`。
+- 返修代码与测试提交：`2aeaf94a4ef1e66ae0e2039a4c927f8958299c0f`。
+- 首次独立复验结论保持为未通过：29 个定向场景中 5 通过、24 失败。本批仅处理合并后的 R4-F01～F10，不回退上批已通过语义，不修改已发布迁移，也不扩大阶段 4 能力声明。
+- 本轮未改 v12 表结构；继续使用既有 `worktree_operations.evidence_json`、`integration_bindings.evidence_json` 和不可变历史保存授权、源占用、检查、清理进度与恢复证据。
+- 新增独立部署授权：`MINIMAP_PROJECT_REPOSITORIES_FILE` 每次受保护操作重读，支持即时撤权；静态 `MINIMAP_PROJECT_REPOSITORIES` 作为替代。客户端字段不参与授权。
+- 范围终点仍为清单 §5.4；生产 Adapter 仍为空，verifier 仍为 `null`，生产 Integration 检查注册仍为空，未进入阶段 5，未 Push。
+
+### 13.2 逐项返修证据
+
+| 任务 | 状态 | 实现和仓内回归 | 修前缺口与修后实测 |
+| --- | --- | --- | --- |
+| R4-F01 P0 | 实施者自测通过 | `server/project-repository-authorization.js:68`、`server/worktree-manager.js:484`、`server/mission-governance-service.js:211`；`tools/worktree-remediation-test.mjs:276`（F01） | 修前跨项目可首次抢占仓库并绑定第二项目；修后未授权请求在 Git 前 403，Git 调用 0，绑定项目数保持 1。文件撤权后旧键重放 403；显式授权后合法项目成功且绑定项目数 1→2；同路径换新仓库被目录身份拒绝；显式相对受管根在解析前拒绝。 |
+| R4-F02 P0 | 实施者自测通过 | `server/worktree-manager.js:867,1191,1837,2041,2555,4276`、`server/integration-manager.js:1389`；`tools/worktree-remediation-test.mjs:433`（F02）及 W10 | 修前既存匹配路径会被认领，受管根替换后才在 Git 后失败，只读 Run 复制 `.git` 后仍 valid。修后在 Git 前建立独占所有权凭据；无凭据既存路径/分支拒绝且 Run、目录、ref 不变；受管根替换无新分支/目录；`.git` common-dir 身份变化在重启后仍被拒绝；Integration/Rollback 同样要求先决凭据。 |
+| R4-F03 P1 | 实施者自测通过 | `server/worktree-manager.js:867,2748,2795,3468`、`server/run-lifecycle-policy.js:39`；`tools/worktree-remediation-test.mjs:542`（F03） | 修前只查 HEAD 与前 64 个属性文件，大小写敏感路径及 mode 120000 误判可交付。修后检查冻结 base 树、全部受限属性层、`.git/info/attributes`、gitlink、`.gitmodules`、LFS/filter/encoding；旧 base 返回 `WORKSPACE_UNSUPPORTED_CONTENT`，第 65 个风险属性也拒绝。逐提交及最终树检查 mode、改名两端、大小写敏感路径和 Workstream/Profile/Run 写范围交集；`.ENV` 与 mode 120000 均 `not_deliverable`，合法普通文件正例保留，Integration 消费前重算。 |
+| R4-F04 P1 | 实施者自测通过 | `server/mission-run-lifecycle-service.js:322,343,398,658`、`server/mission-governance-service.js:377`、`server/repository.js:4023`、`server/integration-manager.js:2474,2737`；`tools/worktree-remediation-test.mjs:698`（F04） | 修前恢复未走干净检查、错误版本会先创建前驱 Integration、取消 Mission 仍完成、主区变脏后 Integration 已写绑定。修后重新进入 running 前执行同一 Preflight；版本/当前 Attempt/Task/依赖在任何前驱 Git 前核对；取消后新 Integration 零绑定/映射/检查；主区变脏时绑定、登记、目录、ref 与用户文件均不变。 |
+| R4-F05 P0 | 实施者自测通过 | `server/mission-run-lifecycle-service.js:658,752`、`server/worktree-manager.js:3112,3309,3419`；`tools/worktree-remediation-test.mjs:813`（F05） | 修前退出后新提交可被新幂等键冻结并验证通过。修后验证按 Run/Attempt/Generation 消费唯一原退出快照，验证前后复核目录、branch、HEAD、状态、主区与操作租约；新键不得重冻可交付证据，缺失/多快照明确保留现场。新增提交后验证不调用 verifier、原快照仍 pending、Run 保持 blocked；verifier 回调内改 tracked 文件也被拒绝且只有一个最终快照。 |
+| R4-F06 P1 | 实施者自测通过 | `server/integration-manager.js:239,253,287,301,344,1812`；`tools/worktree-remediation-test.mjs:894`（F06）及 J03 | 修前异键恢复可绕过活动租约并赢得错误结果。修后同资源有效租约返回 `INTEGRATION_ALREADY_ACTIVE`；过期租约由唯一恢复操作对账并将旧操作转 manual；每个异步 Git/检查边界和写事务核对 owner/generation/lease/state/影响行数。实测活动租约下第二连接失败、第一连接完成；过期接管后旧持有者迟到失败、仅一提交与映射；源目录变脏后原提交键无 Git/新映射/新检查地返回同一回执，新键仍被拒绝。 |
+| R4-F07 P0 | 实施者自测通过 | `server/worktree-manager.js:3633,3755,3786,3849,3912,4276`、`server/integration-manager.js:359,2624,2682,2990`；`tools/worktree-remediation-test.mjs:1076`（F07） | 修前无关例外可删 pending Run，首条 mapping 前清理可删活动 Integration 源，清理 COMMIT 失败无法对账。修后 Decision 必须绑定明确 workspace 集合、理由和版本，`synthesis_exception` 需显式 `allowWorkspaceCleanup`，清理者须当前 owner/manager/admin；pending/未验收/活动租约/恢复/dirty/ignored/源引用全部保留。Integration 首条 mapping 前持久登记全部源占用，清理与集成事务内互查；反向竞争零 binding。删除目录、删除/保留 branch 分步持久化，启动和新键只按已证明进度补记一次 cleaned、事件与回执；branch 缺失用 `show-ref` 语义判定。 |
+| R4-F08 P0 | 实施者自测通过 | `server/integration-manager.js:1186,1244,1389,1812,1956`；`tools/worktree-remediation-test.mjs:1276`（F08）及 J03 | 修前 mapping 后恢复会跳过步级检查，amend 后仅凭 rev-parse/trailers 补记。修后恢复核对活动操作、目录/branch、唯一父、完整 trailers、作者与提交者身份/时间、patch-id、实际改动文件集、预期 OID/tree；缺检查按序补跑，失败停当前步且不跑 final。实测 mapping COMMIT 后恢复执行 step 7 并 `checks_failed`，成功点不前移；amend 新增文件保持映射 0；检查写入 COMMIT 失败可补一次；检查成功但成功点未更新可恢复且不重复检查。 |
+| R4-F09 P0 | 实施者自测通过 | `server/integration-manager.js:1091,1186,1244,2404`；`tools/worktree-remediation-test.mjs:1487`（F09） | 修前空注册写入缺 `summary` 导致 SQL 错误，缺步检查仍可能 completed，检查后修改工作树仍通过。修后修正参数与时间列，`not_configured` 可观察；任一必要步级/最终检查缺失返回 `pending_verification`、`verified=false`；已存通过检查幂等复用。受信回调前后检查 cwd、目录身份、HEAD、branch、干净性（含 ignored）、主区与租约。实测 `.ENV`/mode 规则之外，缺失步骤、缺失 final、无任何检查均 pending；test/build/lint 各自独立失败均 `checks_failed`；最终检查改文件保留现场且不写通过检查。 |
+| R4-F10 P2 | 实施者自测通过 | `server/mission-run-recovery.js:572`、`server/worktree-manager.js:550`、`tools/worktree-test-fixture.mjs:78`；`tools/worktree-remediation-test.mjs:1676`（F10） | 修前 Mission 父目录误报 orphan，夹具清理出现 EPERM。修后诊断先按当前授权 Mission 构建分区、Run、Integration、Rollback 与旧布局归属集合，再递归扫描；同 Mission 多 Run 和旧布局不报警，真正未引用目录保留一条 orphan 且不删除，其他 Mission 分区不暴露信息。夹具先关闭重开的所有数据库连接、等待句柄释放，Junction 用 `rmdir` 解除且不修改外部哨兵；连续两次清理后临时根不存在，无 `fixture cleanup warning`。 |
+
+### 13.3 命令、退出码与结果
+
+| 记录 | 命令 | 退出码 | 实测 |
+| --- | --- | --- | --- |
+| C13 | `npm.cmd run worktree:remediation:test` | 0 | 注册并完成 R4-F01～F10 共 10 组，`executed=10, failed=0`；无清理告警。 |
+| C14 | `npm.cmd test` | 0 | 最终 37/37 套件全部完成；原 31 套件与上批 5 个 Worktree 套件不删减，新增 remediation 套件通过。 |
+| C15 | `npm.cmd run verify:persistence` | 0 | v11→v11 20 表摘要一致；v11→v12 新增 7 表/18 守卫、重复迁移幂等、恢复 27 表摘要一致，完整性 ok、外键违规 0。 |
+| C16 | `npm.cmd run runtime:matrix -- --json` | 0 | 3 行 × 16 项，仅原 Codex `mcp_config` 为 supported，生产 Adapter 仍空、verifier 仍 null。 |
+| C17 | `npm.cmd run runtime:adapter:test`、`runtime:security:test` | 0 / 0 | Adapter 5 行、安全 6 行通过；未使用真实凭证或模型。 |
+| C18 | `npm.cmd run worktree:preflight:test`、`worktree:manager:test`、`worktree:snapshot:test`、`worktree:integration:test`、`worktree:joint:test` | 0 / 0 / 0 / 0 / 0 | 五组均在最终全量中各完成一次；P01～P09、W01～W11、S01～S10、I01～I09/R4-A01/A02、J01～J05 均保留。 |
+| C19 | `npm.cmd run mission:governance:test`、`run:lifecycle:test`、`run:recovery:test`、`run:joint:test` | 0 / 0 / 0 / 0 | 最终全量及对应直接复核通过；原生命周期、恢复、联合断言保留。 |
+| C20 | 四份阶段 3 外部只读脚本 | 0 / 0 / 0 / 0 | SHA-256 全部匹配；V 17/17、W 15/15、X 13/13、Y 9/9，共 54/54。 |
+| C21 | 本轮统一外部脚本 `replay.ps1 -Revision 2aeaf94a4ef1e66ae0e2039a4c927f8958299c0f` | 1；分组 `1 / 1 / 0 / 0 / 0` | 旧脚本 29 项中 26 项通过、3 项在新授权边界提前阻断：#03 的合成 Mission 未携带 Project 身份；#07/#15 重开连接后直接构造无授权 Manager，返回 `PROJECT_REPOSITORY_NOT_AUTHORIZED`。等强授权仓内 F03/F07/F08 均已跑到目标断言通过。 |
+| C22 | `node tools/worktree-remediation-test.mjs R4-F10` 连续两次 | 0 / 0 | `executed=1, failed=0` × 2；`minimap-remediation-f10-cleanup-*` 临时残留 `before=0, after=0`。 |
+
+### 13.4 外部脚本适配说明与残余风险
+
+- 新授权契约要求直接 Manager 调用携带当前 Project 身份，并要求重新打开数据库后的 Manager 仍提供当前项目-仓库授权；外部 #03/#07/#15 因此在目标断言前被阻断。这些阻断不删除原脚本，也不通过扩大默认授权绕过；相同目标断言已由使用显式受信授权的仓内 F03/F07/F08 场景覆盖。
+- 真实 Provider、远端停止、外部 MCP、原生 Subagent 和操作系统级强制隔离仍未验证；生产 Integration 检查注册保持为空，阶段 8 前只能 `pending_verification`。
+- SQLite 与 Git/文件系统仍非单一事务。本轮已把授权、占用、租约、意图、结果、检查、清理进度和故障恢复提升到可重证，但宿主机在最后一个检查到外部动作之间的物理竞态仍不能被 SQLite 完全消除。
+- 本报告只记录返修后的实施者自测；首次独立复验未通过的历史不变，二次独立复验和产品验收仍由架构师/产品负责人分别完成。
