@@ -6,6 +6,12 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parsePorcelainV2Status } from '../server/git-runtime.js';
 import { createIntegrationManager } from '../server/integration-manager.js';
+import {
+  createMissionRunLauncher, createTrustedMissionRunContext
+} from '../server/mission-run-launcher.js';
+import {
+  createMissionRunLifecycleService
+} from '../server/mission-run-lifecycle-service.js';
 import { createRepository } from '../server/repository.js';
 import {
   createWorktreeManager, worktreeDigestJson
@@ -65,6 +71,64 @@ function integrationManager(setup, options = {}) {
     finalChecks: completeFinalChecks,
     ...options
   });
+}
+
+function restartedExecutionServices(setup, integration, options = {}) {
+  const launcher = createMissionRunLauncher({
+    repository: setup.repository,
+    runtimeMatrix: setup.runtimeMatrix,
+    adapters: [setup.adapter],
+    worktreeManager: setup.manager,
+    integrationManager: integration,
+    currentTime: () => setup.clock().toISOString(),
+    ...options
+  });
+  const lifecycle = createMissionRunLifecycleService({
+    repository: setup.repository,
+    runtimeMatrix: setup.runtimeMatrix,
+    launcher,
+    worktreeManager: setup.manager,
+    integrationManager: integration,
+    clock: setup.clock
+  });
+  const managerContext = createTrustedMissionRunContext({
+    actor: 'owner',
+    projectId: setup.projectId,
+    missionId: setup.missionId,
+    role: 'manager',
+    actions: ['enqueue-run']
+  });
+  const workerContext = createTrustedMissionRunContext({
+    actor: 'worker',
+    projectId: setup.projectId,
+    missionId: setup.missionId,
+    role: 'worker',
+    actions: ['claim-run', 'launch']
+  });
+  return {
+    launcher,
+    lifecycle,
+    enqueue: (runId, expectedVersion, key) =>
+      lifecycle.enqueueExecutionRun(managerContext, {
+        missionId: setup.missionId,
+        runId,
+        expectedVersion,
+        idempotencyKey: key
+      }),
+    claim: (runId, key) =>
+      lifecycle.claimExecutionRun(workerContext, {
+        missionId: setup.missionId,
+        runId,
+        ttlSeconds: 300,
+        idempotencyKey: key
+      }),
+    launch: (runId, expectedGeneration, key) =>
+      launcher.launch(workerContext, {
+        runId,
+        expectedGeneration,
+        idempotencyKey: key
+      })
+  };
 }
 
 function prepareFull(setup, manager, key) {
@@ -1291,10 +1355,378 @@ async function caseH03() {
   console.log('ok: R4-H03 scoped check requirements and pending predecessor revalidation');
 }
 
+function preparePredecessor(setup, manager, key) {
+  return manager.preparePredecessorBaseline({
+    ...params(setup, key),
+    taskId: setup.taskByKey('B').id
+  });
+}
+
+function launchEventTypes(setup, runId) {
+  return rows(setup, `SELECT type FROM run_events
+    WHERE run_id=? AND type IN ('run.launch_requested','run.started')
+    ORDER BY sequence,id`, runId).map(row => row.type);
+}
+
+async function caseH04() {
+  const stale = await createWorktreeFixture({
+    name: 'third-h04-stale-launch',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const a = await stale.executeRun(stale.taskByKey('A'));
+    const managedA = managedByRun(stale, a.created.runId);
+    const b = await stale.createRun(stale.taskByKey('B'));
+    const prepared = await stale.prepareRun(b);
+    const managedB = managedByRun(stale, b.runId);
+    assert.ok(managedB.baselineIntegrationId);
+    writeFileSync(path.join(managedA.path, 'late.txt'), 'late\n');
+    await expectCode(
+      preparePredecessor(
+        stale, integrationManager(stale), 'fresh-recheck'
+      ),
+      'WORKTREE_NOT_CLEAN'
+    );
+    const calls = stale.adapterCounter.calls;
+    const outcome = await attempt(async () => {
+      await stale.enqueueRun(b, prepared.version);
+      const claimed = await stale.claimRun(b);
+      return stale.launchRun(b, claimed.generation);
+    });
+    assert.equal(outcome.error, 'WORKTREE_NOT_CLEAN');
+    assert.equal(stale.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(stale, b.runId), []);
+  } finally {
+    await stale.cleanup();
+  }
+
+  const superseded = await createWorktreeFixture({
+    name: 'third-h04-superseded-launch',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await superseded.executeRun(superseded.taskByKey('A'));
+    const b = await superseded.createRun(superseded.taskByKey('B'));
+    const prepared = await superseded.prepareRun(b);
+    const managedB = managedByRun(superseded, b.runId);
+    const originalBaseline = managedB.baselineIntegrationId;
+    const failing = integrationManager(superseded, {
+      stepChecks: [check('third-step', 'test', 'process.exit(7)')]
+    });
+    await expectCode(
+      preparePredecessor(superseded, failing, 'supersede-step'),
+      'DEPENDENCY_BASELINE_REQUIRED'
+    );
+    assert.equal(one(superseded, `SELECT state FROM integration_bindings
+      WHERE id=?`, originalBaseline).state, 'superseded');
+    assert.equal(one(superseded, `SELECT count(*) n FROM integration_bindings
+      WHERE scope='predecessors' AND state='checks_failed'`).n, 1);
+    const calls = superseded.adapterCounter.calls;
+    const outcome = await attempt(async () => {
+      await superseded.enqueueRun(b, prepared.version);
+      const claimed = await superseded.claimRun(b);
+      return superseded.launchRun(b, claimed.generation);
+    });
+    assert.equal(outcome.error, 'DEPENDENCY_BASELINE_REQUIRED');
+    assert.equal(superseded.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(superseded, b.runId), []);
+  } finally {
+    await superseded.cleanup();
+  }
+
+  const normal = await createWorktreeFixture({
+    name: 'third-h04-normal-launch',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await normal.executeRun(normal.taskByKey('A'));
+    const b = await normal.createRun(normal.taskByKey('B'));
+    const prepared = await normal.prepareRun(b);
+    const calls = normal.adapterCounter.calls;
+    await normal.enqueueRun(b, prepared.version);
+    const claimed = await normal.claimRun(b);
+    const launched = await normal.launchRun(b, claimed.generation);
+    assert.equal(launched.runState, 'blocked');
+    assert.equal(normal.adapterCounter.calls, calls + 1);
+    assert.ok(launchEventTypes(normal, b.runId).includes('run.started'));
+  } finally {
+    await normal.cleanup();
+  }
+
+  const history = await createWorktreeFixture({
+    name: 'third-h04-historical-receipt',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const a = await history.executeRun(history.taskByKey('A'));
+    const managedA = managedByRun(history, a.created.runId);
+    const b = await history.createRun(history.taskByKey('B'));
+    const suffix = 'repeat';
+    history.database.exec(`
+      CREATE TABLE third_h04_fk(x INTEGER PRIMARY KEY);
+      CREATE TABLE third_h04_child(
+        x INTEGER REFERENCES third_h04_fk(x) DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER third_h04_create_failure
+        AFTER INSERT ON worktree_operations
+        WHEN NEW.operation_kind='create_run'
+      BEGIN
+        INSERT INTO third_h04_child VALUES (1);
+      END;
+    `);
+    const first = await attempt(() => history.prepareRun(b, suffix));
+    assert.equal(first.error, 'ERR_SQLITE_ERROR');
+    assert.equal(managedByRun(history, b.runId), null);
+    history.database.exec(`
+      DROP TRIGGER third_h04_create_failure;
+      DROP TABLE third_h04_child;
+      DROP TABLE third_h04_fk;
+    `);
+    const baselineKey =
+      `run-baseline:${history.name}-prepare-${b.runId}-${suffix}`;
+    const manager = integrationManager(history);
+    const replay = await manager.preparePredecessorBaseline({
+      ...params(history, baselineKey),
+      taskId: history.taskByKey('B').id
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.verified, true);
+    writeFileSync(
+      path.join(managedA.path, 'late.txt'), 'late after historical replay\n'
+    );
+    const historicalReplay = await manager.preparePredecessorBaseline({
+      ...params(history, baselineKey),
+      taskId: history.taskByKey('B').id
+    });
+    assert.equal(historicalReplay.replayed, true);
+    await expectCode(
+      manager.preparePredecessorBaseline({
+        ...params(history, 'fresh-after-history'),
+        taskId: history.taskByKey('B').id
+      }),
+      'WORKTREE_NOT_CLEAN'
+    );
+    const retry = await attempt(() => history.prepareRun(b, suffix));
+    assert.equal(retry.error, 'WORKTREE_NOT_CLEAN');
+    assert.equal(managedByRun(history, b.runId), null);
+  } finally {
+    await history.cleanup();
+  }
+
+  const afterEnqueue = await createWorktreeFixture({
+    name: 'third-h04-after-enqueue',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const a = await afterEnqueue.executeRun(afterEnqueue.taskByKey('A'));
+    const managedA = managedByRun(afterEnqueue, a.created.runId);
+    const b = await afterEnqueue.createRun(afterEnqueue.taskByKey('B'));
+    const prepared = await afterEnqueue.prepareRun(b);
+    await afterEnqueue.enqueueRun(b, prepared.version);
+    writeFileSync(path.join(managedA.path, 'after-enqueue.txt'), 'late\n');
+    const calls = afterEnqueue.adapterCounter.calls;
+    await expectCode(afterEnqueue.claimRun(b), 'WORKTREE_NOT_CLEAN');
+    assert.equal(afterEnqueue.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(afterEnqueue, b.runId), []);
+  } finally {
+    await afterEnqueue.cleanup();
+  }
+
+  const afterClaim = await createWorktreeFixture({
+    name: 'third-h04-after-claim',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const a = await afterClaim.executeRun(afterClaim.taskByKey('A'));
+    const managedA = managedByRun(afterClaim, a.created.runId);
+    const b = await afterClaim.createRun(afterClaim.taskByKey('B'));
+    const prepared = await afterClaim.prepareRun(b);
+    await afterClaim.enqueueRun(b, prepared.version);
+    const claimed = await afterClaim.claimRun(b);
+    writeFileSync(path.join(managedA.path, 'after-claim.txt'), 'late\n');
+    const calls = afterClaim.adapterCounter.calls;
+    await expectCode(
+      afterClaim.launchRun(b, claimed.generation),
+      'WORKTREE_NOT_CLEAN'
+    );
+    assert.equal(afterClaim.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(afterClaim, b.runId), []);
+  } finally {
+    await afterClaim.cleanup();
+  }
+
+  let preflightRunId = null;
+  let preflightSourcePath = null;
+  const adapterBoundary = await createWorktreeFixture({
+    name: 'third-h04-adapter-preflight',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks,
+    adapterOptions: {
+      preflight: async ({ runId }) => {
+        if (runId === preflightRunId) {
+          writeFileSync(
+            path.join(preflightSourcePath, 'preflight-drift.txt'), 'late\n'
+          );
+        }
+      }
+    }
+  });
+  try {
+    const a = await adapterBoundary.executeRun(adapterBoundary.taskByKey('A'));
+    preflightSourcePath = managedByRun(
+      adapterBoundary, a.created.runId
+    ).path;
+    const b = await adapterBoundary.createRun(adapterBoundary.taskByKey('B'));
+    const prepared = await adapterBoundary.prepareRun(b);
+    preflightRunId = b.runId;
+    await adapterBoundary.enqueueRun(b, prepared.version);
+    const claimed = await adapterBoundary.claimRun(b);
+    const calls = adapterBoundary.adapterCounter.calls;
+    await expectCode(
+      adapterBoundary.launchRun(b, claimed.generation),
+      'WORKTREE_NOT_CLEAN'
+    );
+    assert.equal(adapterBoundary.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(adapterBoundary, b.runId), []);
+  } finally {
+    await adapterBoundary.cleanup();
+  }
+
+  const dual = await createWorktreeFixture({
+    name: 'third-h04-dual-predecessor',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B'),
+      workstream(current, 'C', { depends_on: ['A', 'B'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const a = await dual.executeRun(dual.taskByKey('A'));
+    await dual.executeRun(dual.taskByKey('B'));
+    const managedA = managedByRun(dual, a.created.runId);
+    const c = await dual.createRun(dual.taskByKey('C'));
+    const prepared = await dual.prepareRun(c);
+    assert.equal(one(dual, `SELECT count(*) n FROM integration_commits
+      WHERE integration_id=(SELECT baseline_integration_id
+        FROM managed_worktrees WHERE run_id=?)`, c.runId).n, 2);
+    writeFileSync(path.join(managedA.path, 'dual-drift.txt'), 'late\n');
+    const calls = dual.adapterCounter.calls;
+    await expectCode(
+      dual.enqueueRun(c, prepared.version), 'WORKTREE_NOT_CLEAN'
+    );
+    assert.equal(dual.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(dual, c.runId), []);
+  } finally {
+    await dual.cleanup();
+  }
+
+  const linked = await createWorktreeFixture({
+    name: 'third-h04-link-revalidation',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    await linked.executeRun(linked.taskByKey('A'));
+    const b = await linked.createRun(linked.taskByKey('B'));
+    const prepared = await linked.prepareRun(b);
+    const original = managedByRun(linked, b.runId);
+    const originalCommit = original.baseCommit;
+    const replacementStep = [check(
+      'third-step', 'test', 'process.exit(0);'
+    )];
+    const revalidating = integrationManager(linked, {
+      stepChecks: replacementStep
+    });
+    const revalidated = await preparePredecessor(
+      linked, revalidating, 'equivalent-revalidation'
+    );
+    assert.equal(revalidated.verified, true);
+    assert.ok(revalidated.integrationId !== original.baselineIntegrationId);
+    assert.equal(one(linked, `SELECT state FROM integration_bindings
+      WHERE id=?`, original.baselineIntegrationId).state, 'superseded');
+
+    const restartedIntegration = integrationManager(linked, {
+      stepChecks: replacementStep
+    });
+    const proof = await restartedIntegration.assertRunBaselineCurrent({
+      projectId: linked.projectId,
+      missionId: linked.missionId,
+      runId: b.runId,
+      stage: 'restart'
+    });
+    assert.equal(proof.evidenceLinked, true);
+    assert.equal(
+      proof.originalIntegrationId, original.baselineIntegrationId
+    );
+    assert.equal(proof.originalCommit, originalCommit);
+    assert.ok(proof.commit !== originalCommit);
+    const restarted = restartedExecutionServices(
+      linked, restartedIntegration
+    );
+    const calls = linked.adapterCounter.calls;
+    await restarted.enqueue(b.runId, prepared.version, 'restart-enqueue');
+    const claimed = await restarted.claim(b.runId, 'restart-claim');
+    const launched = await restarted.launch(
+      b.runId, claimed.generation, 'restart-launch'
+    );
+    assert.equal(launched.runState, 'blocked');
+    assert.equal(linked.adapterCounter.calls, calls + 1);
+    assert.ok(launchEventTypes(linked, b.runId).includes('run.started'));
+    const finalManaged = managedByRun(linked, b.runId);
+    assert.equal(finalManaged.baseCommit, originalCommit);
+    assert.equal(finalManaged.baselineIntegrationId, original.baselineIntegrationId);
+  } finally {
+    await linked.cleanup();
+  }
+
+  console.log('ok: R4-H04 current predecessor proofs gate successor writes and launch');
+}
+
 const cases = [
   ['H01', caseH01],
   ['H02', caseH02],
   ['H03', caseH03],
+  ['H04', caseH04],
   ['H06', caseH06]
 ];
 

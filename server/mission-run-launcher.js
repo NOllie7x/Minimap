@@ -141,6 +141,7 @@ export function createMissionRunLauncher({
   adapters = [],
   credentialStore = null,
   worktreeManager = null,
+  integrationManager = null,
   authorize = null,
   currentTime = () => new Date().toISOString()
 }) {
@@ -155,6 +156,16 @@ export function createMissionRunLauncher({
     adapterMap.set(key, adapter);
   }
   const active = new Map();
+
+  async function assertRunBaselineCurrent(trusted, run, stage) {
+    if (!integrationManager || !run) return;
+    await integrationManager.assertRunBaselineCurrent({
+      projectId: trusted.projectId,
+      missionId: trusted.missionId,
+      runId: run.id,
+      stage
+    });
+  }
 
   async function preflight(trusted, request) {
     const ids = {
@@ -211,6 +222,7 @@ export function createMissionRunLauncher({
         requireActive:run.workspaceMode !== 'read_only'
       });
     }
+    await assertRunBaselineCurrent(trusted, run, 'pre-adapter');
 
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
@@ -463,6 +475,9 @@ export function createMissionRunLauncher({
           });
       }
     }
+    await assertRunBaselineCurrent(
+      trusted, run, 'post-adapter-preflight'
+    );
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
@@ -671,6 +686,9 @@ export function createMissionRunLauncher({
           details: { reason: 'RUN_ROOT_CHANGED_DURING_PREFLIGHT' }
         });
     }
+    await assertRunBaselineCurrent(
+      trusted, plan.run, 'pre-permit'
+    );
 
     const permit = repository.beginRunLaunch(launchInput);
     if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
@@ -750,6 +768,9 @@ export function createMissionRunLauncher({
     };
 
     try {
+      await assertRunBaselineCurrent(
+        trusted, plan.run, 'post-permit'
+      );
       if (plan.credentialRef) {
         credential = await credentialStore.resolve({
           ref: plan.credentialRef,
@@ -783,6 +804,9 @@ export function createMissionRunLauncher({
           }, plan, error, null, false);
         }
       }
+      await assertRunBaselineCurrent(
+        trusted, plan.run, 'post-permit-workspace'
+      );
       const subagentController = plan.subagents.mode === 'native'
         ? createSubagentBudgetController({
           evaluation: plan.subagents,

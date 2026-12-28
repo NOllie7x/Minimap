@@ -548,6 +548,7 @@ async function loadState() {
     runtimeMatrix,
     adapters: productionAdapters,
     worktreeManager,
+    integrationManager,
     credentialStore: createCredentialStore({
       directory: path.join(DATA_DIR, 'credentials'),
       namespace: 'production'

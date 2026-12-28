@@ -423,13 +423,21 @@ export function createMissionRunLifecycleService({
           throw lifecycleError('DEPENDENCY_BASELINE_REQUIRED',
             '后继 Workstream 需要受信前驱集成基线服务，当前服务实例未配置');
         }
-        predecessorBaseline = await integrationManager.preparePredecessorBaseline({
+        const historicalBaseline =
+          await integrationManager.preparePredecessorBaseline({
           projectId:trusted.projectId,
           missionId,
           taskId:run.taskId,
           actor:trusted.actor,
           idempotencyKey:`run-baseline:${idempotencyKey}`
         });
+        predecessorBaseline =
+          await integrationManager.assertPredecessorBaselineCurrent({
+            ...historicalBaseline,
+            projectId:trusted.projectId,
+            missionId,
+            taskId:run.taskId
+          });
       }
       return worktreeManager.prepareRunWorkspace({
         projectId:trusted.projectId, missionId, runId,
@@ -514,13 +522,21 @@ export function createMissionRunLifecycleService({
         throw lifecycleError('DEPENDENCY_BASELINE_REQUIRED',
           '后继 Workstream 需要受信前驱集成基线服务，当前服务实例未配置');
       }
-      predecessorBaseline = await integrationManager.preparePredecessorBaseline({
+      const historicalBaseline =
+        await integrationManager.preparePredecessorBaseline({
         projectId:trusted.projectId,
         missionId,
         taskId:run.taskId,
         actor:trusted.actor,
         idempotencyKey:`run-baseline:${idempotencyKey}`
       });
+      predecessorBaseline =
+        await integrationManager.assertPredecessorBaselineCurrent({
+          ...historicalBaseline,
+          projectId:trusted.projectId,
+          missionId,
+          taskId:run.taskId
+        });
     }
     return worktreeManager.prepareRunWorkspace({
       projectId:trusted.projectId, missionId, runId,
@@ -561,6 +577,14 @@ export function createMissionRunLifecycleService({
         expectedHead:run?.baseCommit ?? null,
         requireActive:run?.workspaceMode !== 'read_only'
       });
+      if (integrationManager) {
+        await integrationManager.assertRunBaselineCurrent({
+          projectId:trusted.projectId,
+          missionId,
+          runId,
+          stage:'enqueue'
+        });
+      }
       return dispatch();
     })();
   }
@@ -597,6 +621,14 @@ export function createMissionRunLifecycleService({
         expectedHead:run?.baseCommit ?? null,
         requireActive:run?.workspaceMode !== 'read_only'
       });
+      if (integrationManager) {
+        await integrationManager.assertRunBaselineCurrent({
+          projectId:trusted.projectId,
+          missionId,
+          runId,
+          stage:'claim'
+        });
+      }
       return claim();
     })();
   }

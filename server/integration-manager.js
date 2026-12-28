@@ -933,11 +933,15 @@ export function createIntegrationManager({
       'rev-parse', '--verify', `${integration.currentCommit}^{tree}`
     ], { cwd: binding.repositoryRealPath });
     const treeOid = tree.stdout.toString('utf8').trim().toLowerCase();
-    if (treeOid !== integration.evidence.finalTree) {
+    const mappings = getMappings(integration.id);
+    const expectedFinalTree = integration.evidence.finalTree
+      ?? mappings.filter(mapping => mapping.status === 'applied')
+        .at(-1)?.treeOid;
+    if (!HASH_PATTERN.test(expectedFinalTree || '')
+        || treeOid !== expectedFinalTree) {
       throw integrationError('INTEGRATION_INPUT_INVALID',
         'Integration 当前提交树与持久化证据不一致');
     }
-    const mappings = getMappings(integration.id);
     if (snapshotIds && (mappings.length !== snapshotIds.length
         || mappings.some((mapping, index) =>
           mapping.status !== 'applied'
@@ -946,6 +950,256 @@ export function createIntegrationManager({
         '前驱 Integration 的 commit mapping 不完整');
     }
     return { managed, binding, live, treeOid, mappings };
+  }
+
+  async function verifyPredecessorProofStructure({
+    context, integration, inputSet
+  }) {
+    if (integration.scope !== 'predecessors'
+        || integration.planId !== context.approvedPlan.id
+        || integration.baseCommit !== context.missionBinding.baseCommit
+        || !isJsonObject(integration.evidence)
+        || integration.inputDigest !== inputSet.digest
+        || integration.evidence.inputDigest !== inputSet.digest
+        || integration.evidence.plan?.id !== context.approvedPlan.id
+        || integration.evidence.plan?.version !== context.approvedPlan.version
+        || integration.evidence.plan?.hash !== context.approvedPlan.planHash
+        || !arraysEqual(
+          integration.evidence.plan?.topologyOrder, context.order
+        )
+        || !arraysEqual(
+          integration.evidence.requestedKeys,
+          inputSet.evidence.approvedOrder
+        )) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 证据没有绑定当前批准图与完整输入');
+    }
+    const frozenInputs = integration.evidence.inputs;
+    if (!Array.isArray(frozenInputs)
+        || frozenInputs.length !== inputSet.inputs.length
+        || frozenInputs.some((frozen, index) => {
+          const input = inputSet.inputs[index];
+          return !frozen
+            || frozen.workstreamKey !== input.workstreamKey
+            || frozen.taskId !== input.taskId
+            || frozen.runId !== input.runId
+            || frozen.snapshotId !== input.snapshotId
+            || frozen.baseCommit !== input.baseCommit
+            || frozen.headCommit !== input.headCommit
+            || frozen.evidenceDigest !== input.snapshot.evidenceDigest;
+        })) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 冻结的 Run、Attempt、Snapshot 或来源证据不一致');
+    }
+    const frozenSequence = integration.evidence.sourceSequence;
+    if (!Array.isArray(frozenSequence)
+        || frozenSequence.length !== inputSet.commits.length
+        || frozenSequence.some((frozen, index) => {
+          const source = inputSet.commits[index];
+          return !frozen
+            || frozen.sequence !== source.sequence
+            || frozen.workstreamKey !== source.workstreamKey
+            || frozen.runId !== source.runId
+            || frozen.sourceCommit !== source.oid
+            || frozen.patchId !== source.patchId;
+        })) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 的源提交顺序或 patch 来源不一致');
+    }
+    const mappings = getMappings(integration.id);
+    if (mappings.length !== inputSet.commits.length) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 的 commit mapping 数量与批准来源不一致');
+    }
+    let expectedParent = integration.baseCommit;
+    for (let index = 0; index < mappings.length; index += 1) {
+      const mapping = mappings[index];
+      const source = inputSet.commits[index];
+      if (mapping.status !== 'applied'
+          || mapping.sequence !== source.sequence
+          || mapping.workstreamKey !== source.workstreamKey
+          || mapping.taskId !== source.taskId
+          || mapping.runId !== source.runId
+          || mapping.snapshotId !== source.snapshotId
+          || mapping.sourceCommit !== source.oid
+          || mapping.beforeCommit !== expectedParent
+          || !HASH_PATTERN.test(mapping.integrationCommit || '')
+          || !HASH_PATTERN.test(mapping.treeOid || '')) {
+        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+          '前驱 Integration 的 mapping 顺序、来源或父提交关系不一致', {
+            sequence: index + 1
+          });
+      }
+      const integrationCommit = await inspectCommitObject(
+        context.missionBinding.repositoryRealPath,
+        mapping.integrationCommit
+      );
+      if (!arraysEqual(integrationCommit.parents, [expectedParent])
+          || integrationCommit.tree !== mapping.treeOid) {
+        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+          '前驱 Integration commit 的父链或树与 mapping 不一致', {
+            sequence: index + 1,
+            integrationCommit: mapping.integrationCommit
+          });
+      }
+      expectedParent = mapping.integrationCommit;
+    }
+    const recordedFinalTree = integration.evidence.finalTree
+      ?? mappings.at(-1)?.treeOid;
+    if (expectedParent !== integration.currentCommit
+        || recordedFinalTree !== mappings.at(-1)?.treeOid) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 最终提交与映射树不一致');
+    }
+    return mappings;
+  }
+
+  function integrationMappingSignature(integrationId) {
+    return getMappings(integrationId).map(mapping => ({
+      sequence: mapping.sequence,
+      workstreamKey: mapping.workstreamKey,
+      taskId: mapping.taskId,
+      runId: mapping.runId,
+      snapshotId: mapping.snapshotId,
+      sourceCommit: mapping.sourceCommit,
+      status: mapping.status,
+      treeOid: mapping.treeOid,
+      changedFiles: mapping.changedFiles
+    }));
+  }
+
+  function originalIntegrationEvidenceDigest(integration) {
+    const {
+      supersededByRevalidation: _revalidation,
+      ...originalEvidence
+    } = integration.evidence || {};
+    return digest(originalEvidence);
+  }
+
+  async function resolveCurrentPredecessorBaseline({
+    context, targetTaskId, originalIntegrationId, inputSet,
+    expectedOriginalEvidenceDigest = null,
+    expectedOriginalCommit = null
+  }) {
+    const targetTask = [...context.tasksByKey.values()]
+      .find(task => task.id === targetTaskId) || null;
+    if (!targetTask) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继 Task 不在当前批准 Plan 中');
+    }
+    const original = getIntegration(
+      context.project.id, context.mission.id, originalIntegrationId
+    );
+    if (!original
+        || original.scope !== 'predecessors'
+        || original.planId !== context.approvedPlan.id
+        || original.targetTaskId !== targetTaskId
+        || original.baseCommit !== context.missionBinding.baseCommit
+        || original.inputDigest !== inputSet.digest
+        || (expectedOriginalCommit !== null
+          && original.currentCommit !== expectedOriginalCommit)
+        || (expectedOriginalEvidenceDigest !== null
+          && originalIntegrationEvidenceDigest(original)
+            !== expectedOriginalEvidenceDigest)) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继冻结的前驱基线不是当前批准图的有效来源');
+    }
+    const originalMappings = await verifyPredecessorProofStructure({
+      context, integration: original, inputSet
+    });
+
+    let current = original;
+    const visited = new Set([current.id]);
+    while (current.state === 'superseded') {
+      const link = current.evidence?.supersededByRevalidation;
+      if (!isJsonObject(link)
+          || link.reason !== 'CHECK_REQUIREMENTS_CHANGED'
+          || typeof link.integrationId !== 'string'
+          || !Number.isSafeInteger(link.generation)
+          || visited.has(link.integrationId)) {
+        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+          '前驱 Integration 的替代历史缺少可信的重验关联', {
+            integrationId: current.id
+          });
+      }
+      const next = getIntegration(
+        context.project.id, context.mission.id, link.integrationId
+      );
+      if (!next
+          || next.planId !== original.planId
+          || next.scope !== 'predecessors'
+          || next.targetTaskId !== targetTaskId
+          || next.baseCommit !== original.baseCommit
+          || next.inputDigest !== original.inputDigest
+          || next.generation !== link.generation
+          || next.evidence?.revalidatesIntegrationId !== current.id) {
+        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+          '前驱 Integration 重验代次的批准图、来源或父级关联不一致', {
+            integrationId: current.id,
+            revalidationId: link.integrationId
+          });
+      }
+      visited.add(next.id);
+      current = next;
+    }
+    if (current.state !== 'completed'
+        || !integrationProofMatches(current)
+        || current.inputDigest !== inputSet.digest) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 当前代次未完成或检查证据无效', {
+          integrationId: current.id,
+          state: current.state
+        });
+    }
+    const latest = mapIntegration(db.prepare(`SELECT * FROM integration_bindings
+      WHERE project_id=? AND mission_id=? AND plan_id=? AND scope='predecessors'
+        AND target_task_id=?
+      ORDER BY generation DESC,created_at DESC LIMIT 1`).get(
+      context.project.id, context.mission.id,
+      context.approvedPlan.id, targetTaskId
+    ));
+    if (!latest || latest.id !== current.id) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 存在未被显式替代链覆盖的新代次');
+    }
+
+    const currentMappings = await verifyPredecessorProofStructure({
+      context, integration: current, inputSet
+    });
+    if (current.id !== original.id) {
+      const originalFinalTree = original.evidence.finalTree
+        ?? originalMappings.at(-1)?.treeOid;
+      if (current.evidence.finalTree !== originalFinalTree
+          || canonicalJson(integrationMappingSignature(current.id))
+            !== canonicalJson(integrationMappingSignature(original.id))) {
+        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+          '前驱 Integration 重验结果与不可变 base 不等价');
+      }
+      await verifyIntegrationTree(
+        original,
+        inputSet.commits.map(commit => commit.snapshotId)
+      );
+    }
+    await verifyIntegrationTree(
+      current,
+      inputSet.commits.map(commit => commit.snapshotId)
+    );
+    if (expectedOriginalCommit !== null
+        && original.currentCommit !== expectedOriginalCommit) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继不可变 base 与前驱原始提交不再一致');
+    }
+    return {
+      original,
+      current,
+      mappings: currentMappings,
+      originalMappings,
+      evidenceDigest: current.evidenceDigest,
+      inputDigest: inputSet.digest,
+      mappingCount: currentMappings.length,
+      reused: current.id === original.id,
+      evidenceLinked: current.id !== original.id
+    };
   }
 
   async function assertInputSetCurrent(context, inputSet, stage) {
@@ -1174,37 +1428,25 @@ export function createIntegrationManager({
       for (const key of predecessorKeys) {
         predecessorInputs.push(await resolveDeliverable(context, key, memo));
       }
-      const expectedBaselineDigest = digest({
-        schemaVersion: 1,
-        approvedPlanId: context.approvedPlan.id,
-        approvedPlanVersion: context.approvedPlan.version,
-        approvedPlanHash: context.approvedPlan.planHash,
-        approvedOrder: predecessorKeys,
-        inputs: predecessorInputs.map(item => item.digestEvidence)
-      });
+      const predecessorInputSet = composeInputSet(
+        context, predecessorKeys, predecessorInputs
+      );
       if (managed.baselineKind !== 'dependency_integration'
-          || !managed.baselineIntegrationId) {
+          || !managed.baselineIntegrationId
+          || managed.baselineEvidence?.commit !== snapshot.baseCommit
+          || managed.baselineEvidence?.sourceDigest !== predecessorInputSet.digest) {
         throw integrationError('INTEGRATION_INPUT_INVALID',
           '后继 Run 缺少受管前驱 Integration 基线', { workstreamKey });
       }
-      const baseline = getIntegration(
-        context.project.id, context.mission.id, managed.baselineIntegrationId
-      );
-      if (!baseline || baseline.scope !== 'predecessors'
-          || baseline.targetTaskId !== task.id
-          || baseline.planId !== context.approvedPlan.id
-          || baseline.state !== 'completed'
-          || baseline.currentCommit !== snapshot.baseCommit
-          || baseline.inputDigest !== expectedBaselineDigest) {
-        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
-          '后继 Run 的前驱集成基线不完整、已失效或不属于当前批准图', {
-            workstreamKey, baselineIntegrationId: managed.baselineIntegrationId
-          });
-      }
-      await verifyIntegrationTree(
-        baseline, predecessorInputs.flatMap(item =>
-          item.commits.map(commit => commit.snapshotId))
-      );
+      await resolveCurrentPredecessorBaseline({
+        context,
+        targetTaskId: task.id,
+        originalIntegrationId: managed.baselineIntegrationId,
+        inputSet: predecessorInputSet,
+        expectedOriginalCommit: snapshot.baseCommit,
+        expectedOriginalEvidenceDigest:
+          managed.baselineEvidence?.evidenceDigest ?? null
+      });
     }
     const evidenceCommits = Array.isArray(snapshot.evidence.commits)
       ? snapshot.evidence.commits : [];
@@ -1333,12 +1575,7 @@ export function createIntegrationManager({
     return managed.baselineKind !== expected;
   }
 
-  async function resolveInputSet(context, keys) {
-    const memo = new Map();
-    const inputs = [];
-    for (const key of keys) {
-      inputs.push(await resolveDeliverable(context, key, memo));
-    }
+  function composeInputSet(context, keys, inputs) {
     const flattened = [];
     const seen = new Map();
     for (const input of inputs) {
@@ -1384,6 +1621,15 @@ export function createIntegrationManager({
       digest: digest(inputEvidence),
       evidence: inputEvidence
     };
+  }
+
+  async function resolveInputSet(context, keys) {
+    const memo = new Map();
+    const inputs = [];
+    for (const key of keys) {
+      inputs.push(await resolveDeliverable(context, key, memo));
+    }
+    return composeInputSet(context, keys, inputs);
   }
 
   function deriveIntegrationWorkspace(binding, missionId, integrationId, generation, scope, taskId) {
@@ -2480,6 +2726,8 @@ export function createIntegrationManager({
       checkRequirementScope: integration.scope,
       checkRequirements: effectiveCheckRequirements,
       checkRequirementDigest: effectiveCheckRequirementDigest,
+      revalidatesIntegrationId:
+        integration.evidence?.revalidatesIntegrationId ?? null,
       retainedProofs: Array.isArray(integration.evidence?.retainedProofs)
         ? integration.evidence.retainedProofs : [],
       rollbackOf: integration.evidence?.rollbackOf ?? null,
@@ -4214,6 +4462,231 @@ export function createIntegrationManager({
     };
   }
 
+  async function assertPredecessorBaselineCurrent(input) {
+    if (!isJsonObject(input)) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '当前前驱基线校验输入无效');
+    }
+    const projectId = text(input.projectId, 'projectId', 256);
+    const missionId = text(input.missionId, 'missionId', 256);
+    const taskId = text(input.taskId, 'taskId', 256);
+    const integrationId = text(
+      input.integrationId, 'integrationId', 256
+    );
+    const commit = text(input.commit, 'commit', 128).toLowerCase();
+    const evidenceDigest = text(
+      input.evidenceDigest, 'evidenceDigest', 128
+    );
+    if (!HASH_PATTERN.test(commit) || !/^[a-f0-9]{64}$/.test(evidenceDigest)) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '历史前驱基线回执的提交或证据摘要无效');
+    }
+    await worktreeManager.assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'verify-predecessor-baseline-current'
+    });
+    const context = validateApprovedPlan(projectId, missionId);
+    const targetTask = [...context.tasksByKey.values()]
+      .find(task => task.id === taskId) || null;
+    if (!targetTask) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继 Task 不属于当前批准 Plan');
+    }
+    const predecessorKeys = transitivePredecessors(
+      context, targetTask.workstreamKey
+    );
+    if (!predecessorKeys.length) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '目标 Task 没有可验证的前驱批准图');
+    }
+    const inputSet = await resolveInputSet(context, predecessorKeys);
+    if (input.inputDigest !== undefined
+        && input.inputDigest !== inputSet.digest) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '历史前驱基线回执的输入摘要与当前批准图不一致');
+    }
+    const proof = await resolveCurrentPredecessorBaseline({
+      context,
+      targetTaskId: taskId,
+      originalIntegrationId: integrationId,
+      inputSet,
+      expectedOriginalEvidenceDigest: evidenceDigest,
+      expectedOriginalCommit: commit
+    });
+    const latest = mapIntegration(db.prepare(`SELECT * FROM integration_bindings
+      WHERE project_id=? AND mission_id=? AND plan_id=? AND scope='predecessors'
+        AND target_task_id=?
+      ORDER BY generation DESC,created_at DESC LIMIT 1`).get(
+      projectId, missionId, context.approvedPlan.id, taskId
+    ));
+    if (!latest || latest.id !== proof.current.id
+        || latest.state !== 'completed'
+        || latest.evidenceDigest !== proof.current.evidenceDigest) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '前驱 Integration 当前证明在异步校验后已失效');
+    }
+    return {
+      integrationId: proof.current.id,
+      originalIntegrationId: proof.original.id,
+      commit: proof.current.currentCommit,
+      originalCommit: proof.original.currentCommit,
+      evidenceDigest: proof.current.evidenceDigest,
+      inputDigest: inputSet.digest,
+      state: 'completed',
+      verified: true,
+      mappingCount: proof.mappingCount,
+      reused: proof.reused,
+      evidenceLinked: proof.evidenceLinked
+    };
+  }
+
+  async function assertRunBaselineCurrent({
+    projectId: rawProjectId, missionId: rawMissionId, runId: rawRunId,
+    stage = 'run'
+  }) {
+    const projectId = text(rawProjectId, 'projectId', 256);
+    const missionId = text(rawMissionId, 'missionId', 256);
+    const runId = text(rawRunId, 'runId', 256);
+    const stageText = text(stage, 'stage', 128);
+    await worktreeManager.assertMissionRepositoryAuthorized({
+      projectId, missionId,
+      action: `verify-run-baseline-${stageText}`
+    });
+    const initialRun = db.prepare(`SELECT id,project_id,mission_id,plan_id,
+      task_id,run_type,workspace_mode,attempt,lease_generation,base_commit,
+      worktree_path,branch,state
+      FROM agent_runs WHERE project_id=? AND mission_id=? AND id=?`).get(
+      projectId, missionId, runId
+    );
+    if (!initialRun) {
+      throw integrationError('RUN_NOT_FOUND', 'Run 不存在', {}, 404);
+    }
+    if (initialRun.run_type !== 'execution'
+        || initialRun.workspace_mode === 'read_only') {
+      return { required: false, verified: true };
+    }
+    const initialManaged = worktreeManager.getManagedByRun(
+      projectId, missionId, runId
+    );
+    if (!initialManaged) {
+      throw integrationError('WORKTREE_BINDING_MISSING',
+        '后继写 Run 缺少受管 Worktree 绑定');
+    }
+    const mission = repository.getMission(projectId, missionId);
+    if (!mission || mission.state !== 'running') {
+      throw integrationError('MISSION_NOT_READY',
+        'Mission 不在 running，不能推进后继 Run');
+    }
+    const dependencies = repository.listMissionTaskDependencies(
+      projectId, missionId, initialRun.plan_id
+    ).filter(edge => edge.taskId === initialRun.task_id);
+    if (!dependencies.length) {
+      const missionBinding = worktreeManager.getBinding(projectId, missionId);
+      if (initialManaged.baselineKind !== 'mission_base'
+          || initialManaged.baselineIntegrationId !== null
+          || !missionBinding
+          || initialRun.base_commit !== missionBinding.baseCommit) {
+        throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+          '无前驱后继 Run 的不可变 base 已偏离冻结 Mission base');
+      }
+      return {
+        required: false,
+        verified: true,
+        baselineKind: 'mission_base',
+        commit: initialRun.base_commit
+      };
+    }
+    const frozen = initialManaged.baselineEvidence || {};
+    if (initialManaged.baselineKind !== 'dependency_integration'
+        || !initialManaged.baselineIntegrationId
+        || frozen.integrationId !== initialManaged.baselineIntegrationId
+        || frozen.commit !== initialRun.base_commit
+        || initialManaged.baseCommit !== initialRun.base_commit
+        || !/^[a-f0-9]{64}$/.test(frozen.evidenceDigest || '')
+        || !/^[a-f0-9]{64}$/.test(frozen.sourceDigest || '')) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继 Run 未冻结完整且可追溯的前驱 Integration 基线');
+    }
+    const context = validateApprovedPlan(
+      projectId, missionId, initialRun.plan_id
+    );
+    const targetTask = [...context.tasksByKey.values()]
+      .find(task => task.id === initialRun.task_id) || null;
+    if (!targetTask) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继 Run 的目标 Task 不属于当前批准 Plan');
+    }
+    const predecessorKeys = transitivePredecessors(
+      context, targetTask.workstreamKey
+    );
+    if (!predecessorKeys.length) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继 Run 缺少当前批准图中的传递前驱');
+    }
+    const inputSet = await resolveInputSet(context, predecessorKeys);
+    if (inputSet.digest !== frozen.sourceDigest) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '当前前驱来源、批准图或快照已经偏离后继冻结基线');
+    }
+    const proof = await resolveCurrentPredecessorBaseline({
+      context,
+      targetTaskId: initialRun.task_id,
+      originalIntegrationId: initialManaged.baselineIntegrationId,
+      inputSet,
+      expectedOriginalEvidenceDigest: frozen.evidenceDigest,
+      expectedOriginalCommit: initialRun.base_commit
+    });
+    const currentRun = db.prepare(`SELECT attempt,lease_generation,base_commit,
+      worktree_path,branch,state
+      FROM agent_runs WHERE project_id=? AND mission_id=? AND id=?`).get(
+      projectId, missionId, runId
+    );
+    const currentManaged = worktreeManager.getManagedByRun(
+      projectId, missionId, runId
+    );
+    const currentLatest = mapIntegration(db.prepare(`SELECT * FROM integration_bindings
+      WHERE project_id=? AND mission_id=? AND plan_id=? AND scope='predecessors'
+        AND target_task_id=?
+      ORDER BY generation DESC,created_at DESC LIMIT 1`).get(
+      projectId, missionId, context.approvedPlan.id, initialRun.task_id
+    ));
+    if (!currentRun
+        || currentRun.attempt !== initialRun.attempt
+        || currentRun.lease_generation !== initialRun.lease_generation
+        || currentRun.base_commit !== initialRun.base_commit
+        || currentRun.worktree_path !== initialRun.worktree_path
+        || currentRun.branch !== initialRun.branch
+        || !currentManaged
+        || currentManaged.id !== initialManaged.id
+        || currentManaged.baselineKind !== 'dependency_integration'
+        || currentManaged.baselineIntegrationId
+          !== initialManaged.baselineIntegrationId
+        || currentManaged.baselineEvidence?.commit !== initialRun.base_commit
+        || currentManaged.baselineEvidence?.sourceDigest !== inputSet.digest
+        || !currentLatest
+        || currentLatest.id !== proof.current.id
+        || currentLatest.state !== 'completed'
+        || currentLatest.evidenceDigest !== proof.current.evidenceDigest) {
+      throw integrationError('DEPENDENCY_BASELINE_REQUIRED',
+        '后继 Run 绑定、代次或有效前驱证明在异步校验后发生变化', {
+          stage: stageText
+        });
+    }
+    return {
+      required: true,
+      verified: true,
+      integrationId: proof.current.id,
+      originalIntegrationId: proof.original.id,
+      commit: proof.current.currentCommit,
+      originalCommit: proof.original.currentCommit,
+      inputDigest: inputSet.digest,
+      evidenceDigest: proof.current.evidenceDigest,
+      mappingCount: proof.mappingCount,
+      reused: proof.reused,
+      evidenceLinked: proof.evidenceLinked,
+      stage: stageText
+    };
+  }
+
   async function rollbackIntegration(input) {
     if (!isJsonObject(input)
         || Object.keys(input).some(key =>
@@ -4626,6 +5099,8 @@ export function createIntegrationManager({
     resolveInputSet: context=>context,
     prepareFullIntegration,
     preparePredecessorBaseline,
+    assertPredecessorBaselineCurrent,
+    assertRunBaselineCurrent,
     rollbackIntegration,
     getStatus,
     recoverOnStartup

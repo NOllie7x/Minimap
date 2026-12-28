@@ -640,6 +640,7 @@ export async function createWorktreeFixture({
     runtimeMatrix,
     adapters: [local.adapter],
     worktreeManager: manager,
+    integrationManager: integration,
     currentTime: () => FIXTURE_NOW
   });
   const lifecycle = createMissionRunLifecycleService({
