@@ -87,9 +87,9 @@ Mission 开始规划和批准转 running 前会校验主仓库顶层、真实目
 
 确认停止后的 Run 会形成不可变快照，记录 base/HEAD/branch、逐提交改动、diff stat、索引/工作树状态、未跟踪文件、dirty、脱敏事件日志、范围和敏感路径检查及 Plan/Task/Run/Attempt/Profile/repository provenance。快照不执行 add、commit、stash 或 clean；未确认停止只写 observation，不释放 uncertain 名额。提交为空、merge/分叉、越出批准范围、含敏感路径或在快照后继续修改的工作树都不能进入 Synthesis。
 
-依赖 Workstream 的后续 Run 使用冻结的“前驱集成点”基线。服务端从当前批准 Plan 求全部传递前驱，按批准拓扑序在独立目录准备并运行受信步级检查；前驱未齐、快照过期或检查缺失时后继保持 waiting。完整 Integration 消费时重验当前批准 Plan、hash、完整图、validator 证据和三处拓扑顺序，按批准顺序逐提交 cherry-pick 每条 Run 自身基线的线性提交，记录源→集成 commit/tree mapping。每次应用和最终检查前后都复核授权、租约、源快照、源目录、主区与 Integration 目录；结果树须等于受控父树和源增量独立计算出的期望树。完整集成要求所有已应用提交的步级检查以及最终 test、build、lint 均通过，配置变化不能复用旧检查；回滚保留原代次和逐 mapping 证明，历史树无法复用证明时在隔离目录补查。冲突、检查失败和数据库提交失败保留现场，不 reset、clean 或删除用户文件。
+依赖 Workstream 的后续 Run 使用冻结的“前驱集成点”基线。服务端从当前批准 Plan 求全部传递前驱，按批准拓扑序在独立目录准备并运行受信步级检查；前驱未齐、快照过期或检查缺失时后继保持 waiting。检查要求按 Integration 作用域计算：前驱基线只绑定步级配置，完整集成再叠加 test、build、lint 最终要求；配置补齐或变化时旧记录保留为历史，新消费创建新代次重新取证。后继建树、入队、领取、Adapter preflight、发许可前后和实际执行前均消费当前有效前驱证明；等价重验必须沿显式代次关联证明 tree、来源、父链和批准图一致，不静默改写后继的不可变 base。完整 Integration 消费时重验当前批准 Plan、hash、完整图、validator 证据和三处拓扑顺序，按批准顺序逐提交 cherry-pick 每条 Run 自身基线的线性提交，记录源→集成 commit/tree mapping。每次应用和最终检查前后都复核授权、租约、源快照、源目录、主区与 Integration 目录；结果树须等于受控父树和源增量独立计算出的期望树。完整集成要求所有已应用提交的步级检查以及最终 test、build、lint 均通过，配置变化不能复用旧检查；回滚保留原代次和逐 mapping 证明，历史树无法复用证明时在隔离目录补查。隔离补查只在原操作仍掌握租约、目录与 Git 管理身份、双向登记和预期提交树，且包含 ignored 文件在内完全干净时无 `--force` 定向移除；任何异常、新文件、替换或身份不明均保留现场。冲突、检查失败和数据库提交失败保留现场，不 reset、clean 或删除用户文件。
 
-清理默认保留全部 Worktree，只有当前 Mission 已批准的验收或处置 Decision 才可显式清理；Decision 在批准事务中冻结每个目标当时存在的版本与唯一通过快照，执行时不得改用最新版本，也不以时间相等或回拨代替因果。活动租约、恢复、Integration 引用、dirty 或 ignored 文件都会阻止清理，且不使用 `--force`。同一 Run/Attempt/代际只有一个权威 final，后续诊断只能写 observation。生产 Integration 检查注册当前为空，因此 Git 集成成功也只保持 `pending_verification`，不会推导产品通过，不会合并主分支、Push 或改写 Mission 验收状态。
+清理默认保留全部 Worktree，只有当前 Mission 已批准的验收或处置 Decision 才可显式清理；Decision 在批准事务中冻结每个目标当时存在的版本与唯一通过快照。实际删除前必须验证整个批准目标集合的身份、状态、目录、版本和唯一 final；已删除的同一目标只能凭原回执和同一决定复用，单次物理清理仍只作用于明确请求的目标。活动租约、恢复、Integration 引用、dirty 或 ignored 文件都会阻止清理，且不使用 `--force`。同一 Run/Attempt/代际只有一个权威 final，后续诊断只能写 observation。成功的完成、前驱、回滚和清理复用会为新的逻辑请求键持久绑定 actor、作用域、外部命令、完整指纹与原回执；同键同参可在源变脏或服务重开后无 Git 重放，异参或跨操作返回 `IDEMPOTENCY_KEY_CONFLICT`。Integration 边界会把普通部分暂存按外来变更拒绝，只把真实 unmerged 记录归为冲突，并在 Git 应用前拒绝会被覆盖的 ignored 文件。生产 Integration 检查注册当前为空，因此 Git 集成成功也只保持 `pending_verification`，不会推导产品通过，不会合并主分支、Push 或改写 Mission 验收状态。
 
 ```powershell
 npm run worktree:preflight:test
@@ -99,6 +99,7 @@ npm run worktree:integration:test
 npm run worktree:joint:test
 npm run worktree:remediation:test
 npm run worktree:second-remediation:test
+npm run worktree:third-remediation:test
 ```
 
 详见 [阶段 4 实施报告](docs/worktree-manager-report.md)和 [ADR-0007](docs/adr/0007-worktree-manager.md)。阶段 4 结果仍为实施者自测，等待下一次原生 Codex 独立复验与产品最终验收。

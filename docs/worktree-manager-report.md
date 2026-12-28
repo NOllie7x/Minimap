@@ -305,3 +305,65 @@ v11 已能记录 `agent_runs` 的单一路径、分支、基线、HEAD 和 `work
 - 生产 Integration 检查注册保持为空，因此生产完整集成仍只能 `pending_verification`；阶段 8 前不得把测试注册注入结果当作产品通过。
 - 真实 Provider、凭证、远端、外部 MCP、原生 Subagent 和阶段 5 常驻调度均未运行；生产 Adapter、verifier 与集成检查门禁保持 fail-closed。
 - 本节仅是 DeepSeek Flash CLI 实施者自测。第二次独立复验的未通过历史保留，第三次独立复验和产品最终验收仍由对应角色分别完成。
+
+## 15. 第三次独立复验 R4-H01～H06 定向返修（2026-12-28）
+
+### 15.1 起点、结论和范围
+
+- 返修起点：`a17cd125a6f5ab710eb399a32394f66f08f6b447`；前批代码提交为 `5c20edd09a3e5df72d5235b2a188383269904bd0`。起点工作区仅保留用户侧未提交清单、`AGENTS.md`、开发指令和既有讨论材料；本批未暂存、读取或提交这些材料。
+- 本轮代码与测试提交：`86460a2`（H01 清理集合）、`2269907`（H06 ignored/状态分类）、`ec26a19`（H02 隔离补查）、`c69bcca`（H03 作用域检查）、`f5e5ff2`（H04 有效前驱门禁）、`a8c0480`（H05 复用键）、`b110d3e`（许可后边界与组合回归）、`4f4e838`（旧摘要升级夹具修正）。最终代码与测试受测版本为 `4f4e838a1e70e02ed0ab1eef9e5161900e7535d0`；工程文档在独立本地提交中续写，不再改变受测代码、测试注册或配置。
+- 架构师第三次独立复验的 23 个新增场景原为 10 通过、13 失败，归并为 R4-H01～H06；本轮按 `H01 → H06 → H02 → H03 → H04 → H05` 实施，只有 H04/H05 依赖 H03。最终第三轮外部脚本 23/23 通过。
+- 新增 `tools/worktree-third-remediation-test.mjs` 并注册 `worktree:third-remediation:test`，包含 H01～H06 和一个未列出的 H03/H04/H05 组合反例；完整回归由 38 套增至 39 套。原 38 套、原有断言和历史验收场景均保留。
+- 范围终点仍为清单 §5.4。生产 Adapter 保持为空、verifier 保持 `null`、生产 Integration 检查注册保持为空；未启动 §6.0 测试效率改造、前端 A、阶段 5、真实模型、真实凭证、外部 MCP、远端或原生 Subagent，未 Push。
+
+### 15.2 逐项返修证据
+
+| 任务 | 状态 | 实现与仓内回归 | 修前复现与修后实测 |
+| --- | --- | --- | --- |
+| R4-H01 P0 | 实施者自测通过 | `server/repository.js:1658`；`server/worktree-manager.js:3736,4062,4301`；`tools/worktree-third-remediation-test.mjs:554`（H01） | 修前 #48 混合 pending、#49 第二目标显式版本错误、#69 同目标矛盾声明均仍删除 A，正常 #50 也通过。修后在删除意图前校验整个批准集合的身份、状态、目录/ref、冻结版本、唯一通过 final 和所有显式版本映射；顺序对换、同目标矛盾、先清 A 后清 B 并重开、批准后才出现 final、集合内脏目标均有回归。最终 `48/49/50/67/68/69` 为 6/6，失败组保留目录、ref、零成功事件；顺序清理仍只删除明确请求目标。 |
+| R4-H06 P0 | 实施者自测通过 | `server/git-runtime.js:262`；`server/integration-manager.js:2438`；`tools/worktree-third-remediation-test.mjs:144`（H06） | 修前 #62 将普通 `1 AM` 误写成 conflict mapping，#63 在 Git 覆盖 ignored 文件后才完成。修后只有真实 unmerged 记录标记冲突；Integration 初始、回调后、后续和恢复边界都检查包含 ignored 的现场，在 Git 应用前按 `WORKTREE_NOT_CLEAN` 拒绝。新增回归覆盖 `AM`/`UU` 分类、忽略同名文件、嵌套忽略目录、前一提交新增忽略规则、正常应用和故障重开；最终 `61～64` 为 4/4，原文件字节、索引与 HEAD 不变，真实 cherry-pick 冲突仍保留。 |
+| R4-H02 P0 | 实施者自测通过 | `server/integration-manager.js:2120`；`tools/worktree-third-remediation-test.mjs:829`（H02） | 修前 #54 的 `finally` 无条件 `worktree remove --force`，在检查写入 `keep.txt` 后仍删除现场；#55 干净补查通过。修后先记录自建临时树的目录身份、Git 管理目录身份、双向登记、预期 commit/tree，只有原操作租约仍有效、身份/登记/提交树一致且包含 ignored 在内完全干净时才无 `--force` 定向移除；任何异常、tracked/ignored 新文件、同路径重建或移除失败都保留现场并把恢复依据写入操作证据。新增回归覆盖 dirty、ignored、同址重建、回执 COMMIT 失败后重开、正常只读与干净退出 7；最终 `54/55` 为 2/2。 |
+| R4-H03 P1 | 实施者自测通过 | `server/integration-manager.js:679,1079`；`tools/worktree-third-remediation-test.mjs:1133`（H03） | 修前 #51 补齐缺省步级检查后仍复用 pending 前驱；#52 只改完整集成 final lint 就使已完成前驱基线失效。修后按 `predecessors/full` 作用域分别计算有效配置与摘要；前驱只要求步级检查，旧合并摘要仅在其 step 配置与当前完全等价且自校验成立时使用；配置变化后旧记录保留、新键创建新代次重新取证。回归覆盖缺 step 后补齐、缺检查仍拒绝、失败命令不放行、只改 final、真正改 step 再失败、无 final 的两步正例、重开及同键历史。最终 `51/52/59/65/66` 为 5/5。 |
+| R4-H04 P0 | 实施者自测通过 | `server/integration-manager.js:1079,4515,4592`；`server/mission-run-lifecycle-service.js:435,534,581,625`；`server/mission-run-launcher.js:160,225,478,689,772,814`；`tools/worktree-third-remediation-test.mjs:1398`（H04） | 修前 #56 源 A 变脏、#57 前驱已 superseded 且重验失败、#60 历史回执在 A 变脏后重试时仍能发许可/新建 B；#58 正常。修后统一解析当前前驱证明：核对批准图、全部传递前驱、Run/Attempt/代际、快照、源目录、冻结 mapping 的父链/tree/来源和等价重验链；建树、入队、领取、Adapter preflight、发许可前与执行前分别复核。历史同键回执仍可查看，但不能授权新写；许可后才失效时走 uncertain 停机语义且不调用执行器。回归覆盖 stale、superseded、正常对照、回执 COMMIT 失败、入队后、领取后、preflight、双前驱、post-permit、等价重验后继续使用原不可变 base；最终 `56/57/58/60` 为 4/4。 |
+| R4-H05 P1 | 实施者自测通过 | `server/worktree-manager.js:1716,4301`；`server/integration-manager.js:3948,4740`；`tools/worktree-third-remediation-test.mjs:1746`（H05） | 修前 #53 新复用键没有 `worktree_operations` 记录，换 `planId` 仍复用；#70 新键复用后源变脏，历史复用键无法无 Git 重放。修后成功复用先确认当前权限与有效消费资格，再用短事务持久化 actor、作用域、外部命令、完整请求指纹、参数和原回执；覆盖完成集成、前驱、清理和已回滚快捷分支。同键同参可重放，异参/跨操作拒绝，双连接同键竞争收敛为一条 committed 记录，回执 COMMIT 失败回滚后可补记。源变脏后原键和复用键均无 Git 重放，新键仍拒绝。最终 `53/70` 为 2/2。 |
+
+H01～H06 之外另补 `COMBINED`（`tools/worktree-third-remediation-test.mjs:2114`）：前驱复用键先持久化，再改变检查配置令前驱生成等价新代次；源变脏时历史复用键无 Git 回放，源恢复后现有后继通过显式重验链继续启动，冻结 base 与 `baselineIntegrationId` 不被静默改写。
+
+### 15.3 分组验证、完整回归与交付检查
+
+以下记录均为实施者在 Windows 本机实跑。环境：Windows NT 10.0.26300.0、PowerShell 7.7.0、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1；全部使用临时 Git 仓库、临时 SQLite、本地回环 HTTP 和本机子进程。外部原始日志位于仓库外 `C:\Users\olive\.codex\visualizations\2026\12\28\01a2bb94-8f5d-7461-afde-d0636061efb9\R4-third\cli-delivery\`；复现日志在 `repro/`，不纳入工程提交。
+
+| 记录 | 命令 | 退出码 | 实测与证据 |
+| --- | --- | --- | --- |
+| C32 | 修前 `R4-third/replay.ps1 -Revision a17cd12 -Cases 48,49,50,67,68,69` | 1 | 复现 #48/#49/#69 失败、#50/#67/#68 正常对照通过；原始日志 `cli-delivery/repro/H01-mixed.log`、`H01-cross.log`。 |
+| C33 | 修前 `R4-third/replay.ps1 -Revision a17cd12 -Cases 61,62,63,64` | 1 | #62/#63 失败，#61/#64 对照通过；日志 `repro/H06-boundary.log`。 |
+| C34 | 修前 `R4-third/replay.ps1 -Revision a17cd12 -Cases 54,55` | 1 | #54 脏补查现场被强删，#55 干净补查通过；日志 `repro/H02-historical.log`。 |
+| C35 | 修前 `R4-third/replay.ps1 -Revision a17cd12 -Cases 51,52,59,65,66` | 1 | #51/#52 失败，#59/#65/#66 对照通过；日志 `repro/H03-mixed.log`、`H03-gates.log`、`H03-boundary.log`。 |
+| C36 | 修前 `R4-third/replay.ps1 -Revision a17cd12 -Cases 56,57,58,60` | 1 | #56/#57/#60 失败，#58 正常执行对照通过；日志 `repro/H04-gates.log`。 |
+| C37 | 修前 `R4-third/replay.ps1 -Revision a17cd12 -Cases 53,70` | 1 | 两例均失败；日志 `repro/H05-mixed.log`、`H05-cross.log`。 |
+| C38 | 分组仓内专项 `node tools/worktree-third-remediation-test.mjs H01/H02/H03/H04/H05/H06/COMBINED` | 0 | 逐项自测通过；最终版本在同一次完整回归中再次执行 H01～H06 与 COMBINED，不重复累计专项。 |
+| C39 | 完整回归首次执行 `npm.cmd test`（`b110d3e`） | 1 | 运行 2,420,444 ms 后在 H03 旧摘要回归夹具停止：夹具只改写 integration binding，未同步旧化 `managed_worktrees.baseline_evidence_json`，新校验器正确拒绝不一致。失败日志保留为 `cli-delivery/npm-test.log`；未将本次失败记为通过。 |
+| C40 | H03 受影响专项复核 | 0 | `node tools/worktree-third-remediation-test.mjs H03`：`executed=1, failed=0`。随后只修改测试夹具提交 `4f4e838`，未改动生产语义；该先行结果未另存独立日志，同版本最终结果见 C41 完整日志中的 H03。 |
+| C41 | 最终完整回归 `npm.cmd test`（`4f4e838`） | 0 | 耗时 2,956,558 ms；注册并完成 39/39，最后一套 `executed=7, failed=0`，无超时、跳过、断言失败或夹具清理告警。P/W/S/I、A01/A02、J01～J05、F 10/10、G 5/5、H01～H06/COMBINED 及治理、生命周期、恢复、Runtime 均在同一日志中完成；日志 `cli-delivery/npm-test-rerun.log`。 |
+| C42 | `npm.cmd run verify:persistence`（`4f4e838`） | 0 | 1,604 ms；v11→v11 恢复摘要一致、完整性 ok、外键违规 0；v11→v12 新增 7 表/18 守卫、重复迁移幂等、恢复 27 表摘要一致；日志 `cli-delivery/verify-persistence.log`。 |
+| C43 | `npm.cmd run runtime:matrix -- --json`（`4f4e838`） | 0 | 448 ms；3 行 × 16 项，两条 Codex 行的 `mcp_config` 为唯一 `supported`，其余保持 unknown/unverified；生产 Adapter 仍空、verifier 仍 `null`；日志 `cli-delivery/runtime-matrix.log`。 |
+| C44 | `R4-third/replay.ps1 -Revision 4f4e838` | 0 | 928,647 ms；23/23：`mixed` 6/6、`historical` 2/2、`gates` 5/5、`boundary` 6/6、`cross` 4/4；日志 `cli-delivery/third-replay.log`。 |
+| C45 | 第二轮 `round2-cf56a73/replay.ps1 -Revision 4f4e838` | 0 | 829,738 ms；26/26：authorized 7/7、checks 6/6、inputs 5/5、rollback 3/3、lifetime 5/5；日志 `cli-delivery/round2-replay.log`。 |
+| C46 | 首轮 `round1-230c99c/replay.ps1 -Revision 4f4e838` | 1 | 772,781 ms；原样 26/29，仍为授权边界提前阻断 #03/#07/#15，其余 `audit` 6/8、`more` 6/7、`edges` 6/6、`gates` 4/4、`controls` 4/4 通过；未修改脚本或扩大授权，日志 `cli-delivery/round1-replay.log`。 |
+| C47 | 四份 V/W/X/Y 外部脚本（`4f4e838`） | 0/0/0/0 | 四个 SHA-256 与记录一致；V 17/17、W 15/15、X 13/13、Y 9/9，共 54/54；耗时分别 15,527/1,095/1,514/6,520 ms，日志 `cli-delivery/V-*.log`、`W-*.log`、`X-*.log`、`Y-*.log`。 |
+| C48 | Git 工作区、暂存区、区间 `a17cd12..4f4e838` 的 `git diff --check` | 0 / 0 / 0 | 三项均无空白错误；工作区仅保留用户清单修改、`AGENTS.md`、开发指令和既有未跟踪讨论材料，未暂存、未 Push。 |
+
+两轮自审与 J05：
+
+- 第一轮核对 H01～H06 实现差异，发现并补强两个内部边界：许可后前驱校验异常必须转入既有 `blocked/uncertain` 停机语义，不得直接冒泡；隔离补查的 `git worktree add` 也纳入统一异常保留路径，避免创建失败时绕过现场记录。
+- 第二轮复核共享表结构、操作指纹、事务边界、重入/重开、跨操作冲突和外部脚本契约，新增真实双连接同键竞争、清理/集成/回滚/前驱复用回执 COMMIT 故障、许可后漂移及 `COMBINED` 跨组组合。J05 两轮原有外部入口自审也在完整回归中再次通过。
+- 最终完整回归没有失败的业务断言；日志中仅测试名称包含 “failure/fail”，不是失败结果。最终代码版本与外部脚本版本一致，审查记录可从上表与 `cli-delivery/commands-summary.txt` 交叉核对。
+
+### 15.4 残余风险与交付边界
+
+- SQLite、Git 和文件系统仍不是单一事务。本批已将批准目标集合、当前前驱证明、等价重验链、逻辑复用回执、ignored 现场及隔离补查所有权纳入多层复核，但最后一个受信异步观察到外部命令之间仍保留宿主机 TOCTOU 窗口，不能据此宣称完全消除并发物理竞态。
+- 隔离补查现场及无法证明等价的前驱/后继保留原目录和证据，不自动 `git worktree prune`、不强制删除、不改写历史；需要人工核查时由现有恢复诊断给出位置和原因。
+- 成功的逻辑复用会为每个不同 actor+请求键保留一条 committed `worktree_operations` 回执记录；本批未引入自动淘汰或清理策略，避免在阶段 4 无依据删除幂等审计证据，后续容量治理留在后续运维/性能阶段。
+- 首轮原脚本的 #03/#07/#15 仍由新的项目仓库授权边界提前阻断；第二轮授权场景已覆盖目标分支，最终 `round2` 26/26，未通过扩大默认授权让旧脚本表面变绿。
+- 生产 Integration 检查注册为空，因此生产完整集成仍只能 `pending_verification`；§6.0 测试效率、前端 A、阶段 5、真实 Provider/模型/凭证/远端/外部 MCP/原生 Subagent 均未启动或验证。M06 正向继续留阶段 8。
+- 本节仅是 DeepSeek Flash CLI 实施者自测。第三次独立复验未通过的历史保留；等待架构师在固定新提交执行第四次独立复验，阶段 4 验收和产品最终验收均未自行宣布通过。
