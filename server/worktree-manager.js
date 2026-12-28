@@ -1713,6 +1713,73 @@ export function createWorktreeManager({
     });
   }
 
+  function commitReusedOperation({
+    projectId, missionId, runId = null, kind, actor, idempotencyKey,
+    requestHash, parameters, receipt, guard = null
+  }) {
+    if (typeof requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(requestHash)
+        || !isJsonObject(parameters) || !isJsonObject(receipt)) {
+      throw managerError('INVALID_WORKTREE_INPUT',
+        '复用回执必须绑定合法参数、请求指纹与结构化结果');
+    }
+    return transaction(() => {
+      const existing = getOperationByKey(
+        projectId, missionId, kind, actor, idempotencyKey
+      );
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw managerError('IDEMPOTENCY_KEY_CONFLICT',
+            '相同 Worktree 操作键已用于不同请求');
+        }
+        if (existing.state !== 'committed') {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '相同复用请求键存在未提交操作，不能覆盖其现场', {
+              operationId: existing.id,
+              state: existing.state
+            });
+        }
+        const stored = existing.evidence?.receipt;
+        if (!isJsonObject(stored)) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '已提交复用操作缺少可核查回执', {
+              operationId: existing.id
+            });
+        }
+        return {
+          operation: existing,
+          replayed: true,
+          receipt: stored
+        };
+      }
+      if (guard !== null) {
+        if (typeof guard !== 'function') {
+          throw managerError('INVALID_WORKTREE_INPUT',
+            'Worktree 复用仲裁回调无效', {}, 400);
+        }
+        const checked = guard();
+        if (checked && typeof checked.then === 'function') {
+          throw managerError('INVALID_WORKTREE_INPUT',
+            'Worktree 复用仲裁回调必须在事务内同步完成', {}, 400);
+        }
+      }
+      const operationId = `wtop_${randomUUID().replaceAll('-', '')}`;
+      const now = nowIso(clock);
+      db.prepare(`INSERT INTO worktree_operations (
+        id,project_id,mission_id,run_id,operation_kind,idempotency_key,request_hash,
+        parameters_json,resource_key,state,evidence_json,created_by,created_at,updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,NULL,'committed',?,?,?,?)`).run(
+        operationId, projectId, missionId, runId, kind, idempotencyKey,
+        requestHash, canonicalJson(parameters), canonicalJson({ receipt }),
+        actor, now, now
+      );
+      return {
+        operation: getOperationById(operationId),
+        replayed: false,
+        receipt
+      };
+    });
+  }
+
   function claimOperation(operationId, leaseOwner) {
     return transaction(() => {
       const now = nowIso(clock);
@@ -4364,10 +4431,32 @@ export function createWorktreeManager({
         throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
           'Worktree 已按另一份决策或版本清理，不能用新请求覆盖历史');
       }
-      return {
+      const receipt = {
         ...existing,
         cleanupOperationId: managed.cleanupOperationId,
-        replayed: false,
+        reused: true
+      };
+      const persisted = commitReusedOperation({
+        projectId,
+        missionId,
+        runId: managed.runId,
+        kind: 'cleanup',
+        actor: owner,
+        idempotencyKey: key,
+        requestHash,
+        parameters,
+        receipt,
+        guard: () => {
+          assertMissionRepositoryAuthorizationSync({
+            projectId, missionId, action: 'cleanup-workspace-reuse-commit'
+          });
+          assertCleanupActorAuthorized(projectId, owner);
+        }
+      });
+      return {
+        ...persisted.receipt,
+        cleanupOperationId: managed.cleanupOperationId,
+        replayed: persisted.replayed,
         reused: true
       };
     }
@@ -5011,6 +5100,7 @@ export function createWorktreeManager({
     transaction,
     appendRunEvent,
     reserveOperation,
+    commitReusedOperation,
     claimOperation,
     releaseOperation,
     inspectStatus,

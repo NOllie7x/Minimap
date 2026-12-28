@@ -517,6 +517,23 @@ function reopenFixture(setup) {
   return setup;
 }
 
+function openSecondWorktreeConnection(setup) {
+  const database = new DatabaseSync(setup.databaseFile);
+  database.exec(
+    'PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;'
+  );
+  const repository = createRepository({
+    database, clock: setup.clock, runtimeMatrix: setup.runtimeMatrix
+  });
+  const manager = createWorktreeManager(
+    managerOptions(setup, database, repository)
+  );
+  const integration = integrationManager(setup, {
+    database, repository, worktreeManager: manager
+  });
+  return { database, repository, manager, integration };
+}
+
 async function finishPreparedRun(setup, created, prepared) {
   await setup.enqueueRun({ runId: created.runId }, prepared.version);
   const claimed = await setup.claimRun(created);
@@ -1722,11 +1739,380 @@ async function caseH04() {
   console.log('ok: R4-H04 current predecessor proofs gate successor writes and launch');
 }
 
+async function caseH05() {
+  const integration = await createWorktreeFixture({
+    name: 'third-h05-integration-reuse',
+    workstreams: current => [workstream(current, 'A')],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const executed = await integration.executeRun(integration.taskByKey('A'));
+    const managed = managedByRun(integration, executed.created.runId);
+    const first = await prepareFull(
+      integration, integration.integration, 'first'
+    );
+    assert.equal(first.verified, true);
+    const alias = await prepareFull(
+      integration, integration.integration, 'integration-reuse'
+    );
+    assert.equal(alias.reused, true);
+    assert.equal(alias.integrationId, first.integrationId);
+    const aliasOperation = one(integration, `SELECT * FROM worktree_operations
+      WHERE idempotency_key='integration-reuse'`);
+    assert.ok(aliasOperation);
+    assert.equal(aliasOperation.operation_kind, 'integration');
+    assert.equal(aliasOperation.state, 'committed');
+    assert.equal(aliasOperation.created_by, 'owner');
+    const aliasParameters = JSON.parse(aliasOperation.parameters_json);
+    assert.equal(aliasParameters.logicalOperation, 'integration-reuse');
+    assert.equal(aliasParameters.scope, 'full');
+    assert.equal(
+      aliasParameters.externalCommand.operation, 'integration'
+    );
+    assert.equal(
+      JSON.parse(aliasOperation.evidence_json).receipt.integrationId,
+      first.integrationId
+    );
+    await expectCode(
+      integration.integration.prepareFullIntegration({
+        ...params(integration, 'integration-reuse'),
+        planId: integration.plan.id
+      }),
+      'IDEMPOTENCY_KEY_CONFLICT'
+    );
+    assert.equal(one(integration, `SELECT count(*) n FROM worktree_operations
+      WHERE idempotency_key='integration-reuse'`).n, 1);
+
+    integration.database.exec(`
+      CREATE TABLE third_h05_fk(x INTEGER PRIMARY KEY);
+      CREATE TABLE third_h05_child(
+        x INTEGER REFERENCES third_h05_fk(x) DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER third_h05_receipt_failure
+        AFTER INSERT ON worktree_operations
+        WHEN NEW.operation_kind='integration'
+          AND NEW.idempotency_key='integration-reuse-fault'
+      BEGIN
+        INSERT INTO third_h05_child VALUES (1);
+      END;
+    `);
+    const faulted = await attempt(() => prepareFull(
+      integration, integration.integration, 'integration-reuse-fault'
+    ));
+    assert.ok(faulted.error);
+    assert.equal(one(integration, `SELECT count(*) n FROM worktree_operations
+      WHERE idempotency_key='integration-reuse-fault'`).n, 0);
+    integration.database.exec(`
+      DROP TRIGGER third_h05_receipt_failure;
+      DROP TABLE third_h05_child;
+      DROP TABLE third_h05_fk;
+    `);
+    const faultRetry = await prepareFull(
+      integration, integration.integration, 'integration-reuse-fault'
+    );
+    assert.equal(faultRetry.reused, true);
+    assert.equal(one(integration, `SELECT count(*) n FROM worktree_operations
+      WHERE idempotency_key='integration-reuse-fault'`).n, 1);
+
+    const second = openSecondWorktreeConnection(integration);
+    try {
+      const results = await Promise.all([
+        prepareFull(integration, integration.integration, 'integration-race'),
+        prepareFull(integration, second.integration, 'integration-race')
+      ]);
+      assert.ok(results.every(result =>
+        result.integrationId === first.integrationId && result.reused === true
+      ));
+      assert.equal(one(integration, `SELECT count(*) n FROM worktree_operations
+        WHERE idempotency_key='integration-race'`).n, 1);
+    } finally {
+      second.database.close();
+    }
+    assert.equal(one(integration, `SELECT count(*) n FROM integration_commits`).n, 1);
+    assert.equal(one(integration, `SELECT count(*) n FROM integration_checks`).n, 4);
+    const eventCount = one(integration, `SELECT count(*) n FROM run_events
+      WHERE type LIKE 'integration.%'`).n;
+    assert.equal(one(integration, `SELECT count(*) n FROM run_events
+      WHERE type='integration.checked'`).n, 0);
+
+    reopenFixture(integration);
+    const reopened = integrationManager(integration);
+    await expectCode(
+      reopened.prepareFullIntegration({
+        ...params(integration, 'integration-reuse'),
+        planId: integration.plan.id
+      }),
+      'IDEMPOTENCY_KEY_CONFLICT'
+    );
+    writeFileSync(path.join(managed.path, 'late.txt'), 'late\n');
+    const firstReplay = await prepareFull(
+      integration, reopened, 'first'
+    );
+    assert.equal(firstReplay.replayed, true);
+    assert.equal(firstReplay.integrationId, first.integrationId);
+    const aliasReplay = await reopened.prepareFullIntegration(
+      params(integration, 'integration-reuse')
+    );
+    assert.equal(aliasReplay.replayed, true);
+    assert.equal(aliasReplay.historical, true);
+    assert.equal(aliasReplay.integrationId, first.integrationId);
+    await expectCode(
+      prepareFull(integration, reopened, 'integration-fresh'),
+      'WORKTREE_NOT_CLEAN'
+    );
+    assert.equal(one(integration, `SELECT count(*) n FROM integration_commits`).n, 1);
+    assert.equal(one(integration, `SELECT count(*) n FROM integration_checks`).n, 4);
+    assert.equal(one(integration, `SELECT count(*) n FROM run_events
+      WHERE type LIKE 'integration.%'`).n, eventCount);
+  } finally {
+    await integration.cleanup();
+  }
+
+  const predecessor = await createWorktreeFixture({
+    name: 'third-h05-predecessor-reuse',
+    workstreams: current => [
+      workstream(current, 'A'),
+      workstream(current, 'B', { depends_on: ['A'] })
+    ],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const a = await predecessor.executeRun(predecessor.taskByKey('A'));
+    const managedA = managedByRun(predecessor, a.created.runId);
+    const first = await preparePredecessor(
+      predecessor, predecessor.integration, 'pred-first'
+    );
+    const alias = await preparePredecessor(
+      predecessor, predecessor.integration, 'pred-reuse'
+    );
+    assert.equal(alias.reused, true);
+    assert.equal(alias.integrationId, first.integrationId);
+    const aliasOperation = one(predecessor, `SELECT * FROM worktree_operations
+      WHERE idempotency_key='pred-reuse'`);
+    assert.ok(aliasOperation);
+    const aliasParameters = JSON.parse(aliasOperation.parameters_json);
+    assert.equal(aliasParameters.scope, 'predecessors');
+    assert.equal(aliasParameters.targetTaskId, predecessor.taskByKey('B').id);
+    assert.equal(aliasParameters.externalCommand.operation, 'integration');
+    const commitCount = one(predecessor,
+      `SELECT count(*) n FROM integration_commits`).n;
+    const checkCount = one(predecessor,
+      `SELECT count(*) n FROM integration_checks`).n;
+
+    reopenFixture(predecessor);
+    const reopened = integrationManager(predecessor);
+    writeFileSync(path.join(managedA.path, 'late.txt'), 'late\n');
+    const replay = await reopened.preparePredecessorBaseline({
+      ...params(predecessor, 'pred-reuse'),
+      taskId: predecessor.taskByKey('B').id
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.verified, true);
+    assert.equal(replay.integrationId, first.integrationId);
+    await expectCode(
+      reopened.preparePredecessorBaseline({
+        ...params(predecessor, 'pred-reuse'),
+        taskId: predecessor.taskByKey('A').id
+      }),
+      'IDEMPOTENCY_KEY_CONFLICT'
+    );
+    await expectCode(
+      reopened.preparePredecessorBaseline({
+        ...params(predecessor, 'pred-fresh'),
+        taskId: predecessor.taskByKey('B').id
+      }),
+      'WORKTREE_NOT_CLEAN'
+    );
+    assert.equal(one(predecessor,
+      `SELECT count(*) n FROM integration_commits`).n, commitCount);
+    assert.equal(one(predecessor,
+      `SELECT count(*) n FROM integration_checks`).n, checkCount);
+  } finally {
+    await predecessor.cleanup();
+  }
+
+  const cleanup = await createWorktreeFixture({
+    name: 'third-h05-cleanup-reuse',
+    workstreams: current => [workstream(current, 'A')]
+  });
+  try {
+    const executed = await cleanup.executeRun(cleanup.taskByKey('A'));
+    const managed = managedByRun(cleanup, executed.created.runId);
+    const decisionId = approveDecision(cleanup, 'final_acceptance', {
+      workspaceIds: [managed.id],
+      deleteBranches: false,
+      reason: 'verify cleanup logical replay'
+    }, 'h05-cleanup');
+    const clean = (manager, key, decision = decisionId) =>
+      manager.cleanupWorkspace({
+        ...params(cleanup, key),
+        workspaceId: managed.id,
+        decisionId: decision
+      });
+    const first = await clean(cleanup.manager, 'clean-first');
+    assert.equal(first.pathRemoved, true);
+    const alias = await clean(cleanup.manager, 'clean-reuse');
+    assert.equal(alias.reused, true);
+    assert.equal(alias.replayed, false);
+    assertTargetEffectCount(cleanup, 1);
+    const aliasOperation = one(cleanup, `SELECT * FROM worktree_operations
+      WHERE idempotency_key='clean-reuse'`);
+    assert.ok(aliasOperation);
+    assert.equal(aliasOperation.operation_kind, 'cleanup');
+    assert.equal(aliasOperation.state, 'committed');
+    const aliasParameters = JSON.parse(aliasOperation.parameters_json);
+    assert.equal(aliasParameters.workspaceId, managed.id);
+    assert.equal(aliasParameters.decisionId, decisionId);
+
+    cleanup.database.exec(`
+      CREATE TABLE third_h05_cleanup_fk(x INTEGER PRIMARY KEY);
+      CREATE TABLE third_h05_cleanup_child(
+        x INTEGER REFERENCES third_h05_cleanup_fk(x)
+          DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER third_h05_cleanup_receipt_failure
+        AFTER INSERT ON worktree_operations
+        WHEN NEW.operation_kind='cleanup'
+          AND NEW.idempotency_key='clean-reuse-fault'
+      BEGIN
+        INSERT INTO third_h05_cleanup_child VALUES (1);
+      END;
+    `);
+    const faulted = await attempt(() =>
+      clean(cleanup.manager, 'clean-reuse-fault')
+    );
+    assert.ok(faulted.error);
+    assert.equal(one(cleanup, `SELECT count(*) n FROM worktree_operations
+      WHERE idempotency_key='clean-reuse-fault'`).n, 0);
+    cleanup.database.exec(`
+      DROP TRIGGER third_h05_cleanup_receipt_failure;
+      DROP TABLE third_h05_cleanup_child;
+      DROP TABLE third_h05_cleanup_fk;
+    `);
+    const recovered = await clean(cleanup.manager, 'clean-reuse-fault');
+    assert.equal(recovered.reused, true);
+    assertTargetEffectCount(cleanup, 1);
+
+    const second = openSecondWorktreeConnection(cleanup);
+    try {
+      const results = await Promise.all([
+        clean(cleanup.manager, 'clean-race'),
+        clean(second.manager, 'clean-race')
+      ]);
+      assert.ok(results.every(result => result.reused === true));
+      assert.equal(one(cleanup, `SELECT count(*) n FROM worktree_operations
+        WHERE idempotency_key='clean-race'`).n, 1);
+    } finally {
+      second.database.close();
+    }
+    const otherDecision = approveDecision(cleanup, 'synthesis_exception', {
+      workspaceIds: [managed.id],
+      deleteBranches: true,
+      allowWorkspaceCleanup: true,
+      reason: 'different cleanup decision'
+    }, 'h05-other');
+    await expectCode(
+      clean(cleanup.manager, 'clean-reuse', otherDecision),
+      'IDEMPOTENCY_KEY_CONFLICT'
+    );
+    await expectCode(
+      integrationManager(cleanup).prepareFullIntegration(
+        params(cleanup, 'clean-reuse')
+      ),
+      'IDEMPOTENCY_KEY_CONFLICT'
+    );
+
+    reopenFixture(cleanup);
+    writeFileSync(
+      path.join(cleanup.mission.workspaceRoot, 'main-after-clean.txt'), 'late\n'
+    );
+    const replay = await clean(
+      cleanup.manager, 'clean-reuse', decisionId
+    );
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.cleanupOperationId, first.cleanupOperationId);
+    assertTargetEffectCount(cleanup, 1);
+  } finally {
+    await cleanup.cleanup();
+  }
+
+  const rollback = await createWorktreeFixture({
+    name: 'third-h05-rollback-reuse',
+    workstreams: current => [workstream(current, 'A')],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks
+  });
+  try {
+    const executed = await rollback.executeRun(rollback.taskByKey('A'));
+    const managed = managedByRun(rollback, executed.created.runId);
+    const failingFinal = [
+      completeFinalChecks[0],
+      completeFinalChecks[1],
+      check('third-lint', 'lint', 'process.exit(8)')
+    ];
+    const failedManager = integrationManager(rollback, {
+      finalChecks: failingFinal
+    });
+    const failed = await prepareFull(
+      rollback, failedManager, 'rollback-start'
+    );
+    assert.equal(failed.state, 'checks_failed');
+    const old = one(rollback, `SELECT * FROM integration_bindings
+      WHERE id=?`, failed.integrationId);
+    const first = await failedManager.rollbackIntegration({
+      ...params(rollback, 'rollback-first'),
+      integrationId: old.id
+    });
+    assert.ok(first.integrationId);
+    const alias = await failedManager.rollbackIntegration({
+      ...params(rollback, 'rollback-reuse'),
+      integrationId: old.id
+    });
+    assert.equal(alias.reused, true);
+    assert.equal(alias.integrationId, first.integrationId);
+    const aliasOperation = one(rollback, `SELECT * FROM worktree_operations
+      WHERE idempotency_key='rollback-reuse'`);
+    assert.ok(aliasOperation);
+    assert.equal(aliasOperation.operation_kind, 'rollback');
+    assert.equal(aliasOperation.state, 'committed');
+    const aliasParameters = JSON.parse(aliasOperation.parameters_json);
+    assert.equal(aliasParameters.integrationId, old.id);
+    assert.equal(aliasParameters.rollbackIntegrationId, first.integrationId);
+    assert.equal(aliasParameters.externalCommand.operation, 'rollback');
+    await expectCode(
+      failedManager.prepareFullIntegration(
+        params(rollback, 'rollback-reuse')
+      ),
+      'IDEMPOTENCY_KEY_CONFLICT'
+    );
+    const bindingCount = one(rollback,
+      `SELECT count(*) n FROM integration_bindings`).n;
+
+    reopenFixture(rollback);
+    writeFileSync(path.join(managed.path, 'late.txt'), 'late\n');
+    const replay = await integrationManager(rollback).rollbackIntegration({
+      ...params(rollback, 'rollback-reuse'),
+      integrationId: old.id
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.integrationId, first.integrationId);
+    assert.equal(one(rollback, `SELECT count(*) n FROM integration_bindings
+      `).n, bindingCount);
+  } finally {
+    await rollback.cleanup();
+  }
+
+  console.log('ok: R4-H05 successful reuse persists actor-bound request keys');
+}
+
 const cases = [
   ['H01', caseH01],
   ['H02', caseH02],
   ['H03', caseH03],
   ['H04', caseH04],
+  ['H05', caseH05],
   ['H06', caseH06]
 ];
 

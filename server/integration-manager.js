@@ -3945,6 +3945,56 @@ export function createIntegrationManager({
     assertMissionRunning(projectId, missionId);
     const scopedCheckRequirements = requirementsForScope(scope);
     const scopedCheckRequirementDigest = checkRequirementDigestForScope(scope);
+    const persistSuccessReuse = (binding, result) => {
+      const externalCommand = {
+        operation: 'integration',
+        scope,
+        targetTaskId: targetTaskId ?? null,
+        requestFingerprint
+      };
+      const parameters = {
+        projectId,
+        missionId,
+        logicalOperation: 'integration-reuse',
+        scope,
+        targetTaskId: targetTaskId ?? null,
+        requestFingerprint,
+        inputDigest: binding.inputDigest,
+        checkRequirementDigest: scopedCheckRequirementDigest,
+        integrationId: binding.id,
+        generation: binding.generation,
+        externalCommand
+      };
+      const persisted = worktreeManager.commitReusedOperation({
+        projectId,
+        missionId,
+        runId: null,
+        kind: 'integration',
+        actor,
+        idempotencyKey,
+        requestHash: digest({
+          operation: 'integration',
+          requestFingerprint,
+          parameters
+        }),
+        parameters,
+        receipt: result,
+        guard: () => worktreeManager.assertMissionRepositoryAuthorizationSync({
+          projectId,
+          missionId,
+          action: 'integration-reuse-commit'
+        })
+      });
+      if (!persisted.replayed) {
+        return { ...result, reused: true, replayed: false };
+      }
+      return {
+        ...persisted.receipt,
+        reused: true,
+        replayed: true,
+        historical: true
+      };
+    };
     let supersededExisting = null;
     const existing = mapIntegration(db.prepare(`SELECT * FROM integration_bindings
       WHERE project_id=? AND mission_id=? AND plan_id=? AND scope=?
@@ -3970,7 +4020,7 @@ export function createIntegrationManager({
           const proof = await verifyIntegrationTree(
             existing, inputSet.commits.map(item => item.snapshotId)
           );
-          return {
+          return persistSuccessReuse(existing, {
             integrationId:existing.id,
             scope:existing.scope,
             targetTaskId:existing.targetTaskId,
@@ -3982,7 +4032,7 @@ export function createIntegrationManager({
             mappingCount:proof.mappings.length,
             finalTree:proof.treeOid,
             reused:true
-          };
+          });
         }
         supersededExisting = existing;
       }
@@ -4075,7 +4125,7 @@ export function createIntegrationManager({
         });
       }
       if (!supersededExisting) {
-        return {
+        return persistSuccessReuse(existing, {
           integrationId:existing.id,
           scope:existing.scope,
           targetTaskId:existing.targetTaskId,
@@ -4086,7 +4136,7 @@ export function createIntegrationManager({
           evidenceDigest:existing.evidenceDigest,
           mappingCount:getMappings(existing.id).length,
           reused:true
-        };
+        });
       }
     }
     const maxGeneration = Number(db.prepare(`SELECT COALESCE(MAX(generation),0) n
@@ -4733,12 +4783,48 @@ export function createIntegrationManager({
       const managed = worktreeManager.getManagedById(
         existing.workspaceId,projectId,missionId
       );
-      return {
+      const receipt = {
         integrationId:existing.id,workspaceId:existing.workspaceId,
         branch:managed?.branch ?? null,commit:existing.currentCommit,
         lastSuccessCommit:existing.lastSuccessCommit,state:existing.state,
         rollbackOf:old.id,reused:true,replayed:false
       };
+      if (!keyedOperation) {
+        const parameters = {
+          projectId,
+          missionId,
+          logicalOperation: 'rollback-reuse',
+          integrationId: old.id,
+          rollbackIntegrationId: existing.id,
+          targetCommit: old.lastSuccessCommit,
+          externalCommand: {
+            operation: 'rollback',
+            integrationId: old.id
+          }
+        };
+        const persisted = worktreeManager.commitReusedOperation({
+          projectId,
+          missionId,
+          runId: null,
+          kind: 'rollback',
+          actor: owner,
+          idempotencyKey: key,
+          requestHash: digest({ operation: 'rollback', parameters }),
+          parameters,
+          receipt,
+          guard: () => worktreeManager.assertMissionRepositoryAuthorizationSync({
+            projectId,
+            missionId,
+            action: 'rollback-integration-reuse-commit'
+          })
+        });
+        return {
+          ...persisted.receipt,
+          replayed: persisted.replayed,
+          reused: true
+        };
+      }
+      return receipt;
     }
     if (!['conflict','checks_failed','failed','manual'].includes(old.state)) {
       throw integrationError('INTEGRATION_NOT_READY',
