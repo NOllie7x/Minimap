@@ -768,9 +768,15 @@ export function createMissionRunLauncher({
     };
 
     try {
-      await assertRunBaselineCurrent(
-        trusted, plan.run, 'post-permit'
-      );
+      try {
+        await assertRunBaselineCurrent(
+          trusted, plan.run, 'post-permit'
+        );
+      } catch (error) {
+        return await markUncertain({
+          ...ids, actor:trusted.actor, generation:request.expectedGeneration
+        }, plan, error, null, false);
+      }
       if (plan.credentialRef) {
         credential = await credentialStore.resolve({
           ref: plan.credentialRef,
@@ -804,9 +810,15 @@ export function createMissionRunLauncher({
           }, plan, error, null, false);
         }
       }
-      await assertRunBaselineCurrent(
-        trusted, plan.run, 'post-permit-workspace'
-      );
+      try {
+        await assertRunBaselineCurrent(
+          trusted, plan.run, 'post-permit-workspace'
+        );
+      } catch (error) {
+        return await markUncertain({
+          ...ids, actor:trusted.actor, generation:request.expectedGeneration
+        }, plan, error, null, false);
+      }
       const subagentController = plan.subagents.mode === 'native'
         ? createSubagentBudgetController({
           evaluation: plan.subagents,

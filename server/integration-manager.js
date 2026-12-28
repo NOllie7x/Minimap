@@ -2138,16 +2138,16 @@ export function createIntegrationManager({
       throw integrationError('WORKTREE_PATH_CONFLICT',
         '隔离检查目录超过主机安全长度边界');
     }
-    await git.run([
-      'worktree', 'add', '--detach', directory, commitOid
-    ], {
-      cwd: binding.repositoryRealPath,
-      commandTimeoutMs: 30000
-    });
     let runResult;
     let operationError = null;
     let baseline = null;
     try {
+      await git.run([
+        'worktree', 'add', '--detach', directory, commitOid
+      ], {
+        cwd: binding.repositoryRealPath,
+        commandTimeoutMs: 30000
+      });
       baseline = await inspectIsolatedVerificationWorkspace({
         binding,
         verificationRoot,

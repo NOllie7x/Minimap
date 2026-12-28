@@ -425,12 +425,12 @@ export function createMissionRunLifecycleService({
         }
         const historicalBaseline =
           await integrationManager.preparePredecessorBaseline({
-          projectId:trusted.projectId,
-          missionId,
-          taskId:run.taskId,
-          actor:trusted.actor,
-          idempotencyKey:`run-baseline:${idempotencyKey}`
-        });
+            projectId:trusted.projectId,
+            missionId,
+            taskId:run.taskId,
+            actor:trusted.actor,
+            idempotencyKey:`run-baseline:${idempotencyKey}`
+          });
         predecessorBaseline =
           await integrationManager.assertPredecessorBaselineCurrent({
             ...historicalBaseline,
@@ -524,12 +524,12 @@ export function createMissionRunLifecycleService({
       }
       const historicalBaseline =
         await integrationManager.preparePredecessorBaseline({
-        projectId:trusted.projectId,
-        missionId,
-        taskId:run.taskId,
-        actor:trusted.actor,
-        idempotencyKey:`run-baseline:${idempotencyKey}`
-      });
+          projectId:trusted.projectId,
+          missionId,
+          taskId:run.taskId,
+          actor:trusted.actor,
+          idempotencyKey:`run-baseline:${idempotencyKey}`
+        });
       predecessorBaseline =
         await integrationManager.assertPredecessorBaselineCurrent({
           ...historicalBaseline,
