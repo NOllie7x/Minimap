@@ -1921,7 +1921,9 @@ export function createIntegrationManager({
       throw integrationError('WORKTREE_IDENTITY_MISMATCH',
         'Git worktree 登记与 Integration 绑定不一致');
     }
-    const status = await worktreeManager.inspectStatus(managed.path);
+    const status = await worktreeManager.inspectStatus(
+      managed.path, { includeIgnored: true }
+    );
     return {
       directoryIdentity, adminIdentity,
       gitAdminPath: gitDir, head, branch, status

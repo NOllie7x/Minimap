@@ -327,7 +327,6 @@ export function parsePorcelainV2Status(buffer) {
       untracked: entry.kind === 'untracked',
       conflict: entry.kind === 'unmerged'
         || /[U]/.test(entry.xy)
-        || (entry.xy[0] !== '.' && entry.xy[1] !== '.' && entry.xy[0] !== entry.xy[1])
     };
   });
   return { malformed: false, entries: normalized, truncated };
