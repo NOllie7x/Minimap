@@ -36,16 +36,17 @@ const tests = [
   ['Worktree manager', 'tools/worktree-manager-test.mjs'],
   ['Worktree snapshot and cleanup', 'tools/worktree-snapshot-test.mjs'],
   ['Worktree integration', 'tools/worktree-integration-test.mjs'],
-  ['Worktree joint acceptance', 'tools/worktree-joint-test.mjs']
+  ['Worktree joint acceptance', 'tools/worktree-joint-test.mjs'],
+  ['Worktree remediation', 'tools/worktree-remediation-test.mjs', 900000]
 ];
 
-for (const [name, script] of tests) {
+for (const [name, script, timeout = 300000] of tests) {
   console.log(`\n=== ${name} ===`);
   const result = spawnSync(process.execPath, [script], {
     cwd: process.cwd(),
     env: process.env,
     stdio: 'inherit',
-    timeout: 300000
+    timeout
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {

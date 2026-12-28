@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, rmSync, writeFileSync
+  readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -82,13 +82,13 @@ export function removeTemporaryTree(directory) {
   const links = [];
   while (stack.length) {
     const current = stack.pop();
-    entries.push(current);
     let info;
     try { info = lstatSync(current); } catch { continue; }
     if (info.isSymbolicLink()) {
       links.push(current);
       continue;
     }
+    entries.push(current);
     if (!info.isDirectory()) continue;
     for (const name of readdirSync(current)) stack.push(path.join(current, name));
   }
@@ -96,10 +96,28 @@ export function removeTemporaryTree(directory) {
     try { chmodSync(entry, 0o777); } catch { /* temporary test data only */ }
   }
   for (const link of links.reverse()) {
-    try { rmSync(link, { recursive: false, force: true }); } catch { /* already gone */ }
+    let targetIsDirectory = false;
+    try { targetIsDirectory = readdirSync(link) !== null; }
+    catch { targetIsDirectory = false; }
+    let removed = false;
+    for (let attempt = 0; attempt < 10 && !removed; attempt += 1) {
+      try {
+        if (targetIsDirectory) rmdirSync(link);
+        else unlinkSync(link);
+        removed = true;
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          removed = true;
+          break;
+        }
+        if (!['EBUSY','EPERM','ENOTEMPTY'].includes(error?.code)
+            || attempt === 9) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
   }
   rmSync(directory, {
-    recursive: true, force: true, maxRetries: 10, retryDelay: 100
+    recursive: true, force: true, maxRetries: 20, retryDelay: 100
   });
 }
 
@@ -531,12 +549,32 @@ export async function createWorktreeFixture({
     createdBy: 'owner'
   });
 
+  const projectRepositoryAuthorizer = ({
+    projectId: requestedProjectId, repositoryPath
+  }) => ({
+    allowed: requestedProjectId === projectId
+      && typeof repositoryPath === 'string'
+      && path.relative(
+        process.platform === 'win32' ? path.resolve(tempRoot).toLowerCase()
+          : path.resolve(tempRoot),
+        process.platform === 'win32' ? path.resolve(repositoryPath).toLowerCase()
+          : path.resolve(repositoryPath)
+      ) !== '..'
+      && !path.relative(
+        process.platform === 'win32' ? path.resolve(tempRoot).toLowerCase()
+          : path.resolve(tempRoot),
+        process.platform === 'win32' ? path.resolve(repositoryPath).toLowerCase()
+          : path.resolve(repositoryPath)
+      ).startsWith(`..${path.sep}`),
+    configuredPath: path.resolve(repositoryPath)
+  });
   const manager = createWorktreeManager({
     database,
     repository,
     gitExecutable,
     dataDir,
     worktreeRoot,
+    projectRepositoryAuthorizer,
     reservedPaths: [
       databaseFile,
       path.join(dataDir, 'credentials'),
@@ -593,6 +631,7 @@ export async function createWorktreeFixture({
     dataDir, worktreeRoot, databaseFile, database, repository,
     projectId, prefix, missionId, mission, planner, worker,
     runtimeMatrix, identity, clock, gitExecutable,
+    projectRepositoryAuthorizer,
     manager, integration, governance, missionContext,
     adapter: local.adapter, adapterCounter: local.counter
   };
@@ -742,11 +781,22 @@ export async function createWorktreeFixture({
     }
     return { created, prepared, queued, claimed, launched, verified };
   };
-  setup.cleanup = () => {
-    try { database.close(); } catch { /* already closed */ }
+  setup.cleanup = async () => {
+    for (const connection of new Set([database, setup.database])) {
+      try { connection?.close(); } catch { /* already closed */ }
+    }
     if (setup.owned) {
-      try { removeTemporaryTree(tempRoot); }
-      catch (error) { console.error(`fixture cleanup warning: ${error.message}`); }
+      // Let pending child-process and SQLite close completions release their
+      // Windows directory handles before removing this fixture-owned tree.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      try {
+        removeTemporaryTree(tempRoot);
+        if (existsSync(tempRoot)) {
+          throw new Error(`fixture directory remains after cleanup: ${tempRoot}`);
+        }
+      } catch (error) {
+        console.error(`fixture cleanup warning: ${error.message}`);
+      }
     }
   };
   return setup;

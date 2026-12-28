@@ -319,6 +319,68 @@ export function createMissionRunLifecycleService({
     return repository.createPreparedExecutionRun(repositoryInput);
   }
 
+  function preparationReplay({
+    projectId, missionId, runId, expectedVersion, actor, idempotencyKey
+  }) {
+    const previous = repository.getExecutionCommandReceipt({
+      projectId, missionId, actor, idempotencyKey
+    });
+    if (!previous) return null;
+    const receipt = previous.receipt;
+    if (!['prepare-workspace', 'prepare-read-only'].includes(previous.operation)
+        || receipt?.runId !== runId
+        || (previous.operation === 'prepare-workspace'
+          && receipt?.version !== expectedVersion + 1)
+        || (previous.operation === 'prepare-read-only'
+          && receipt?.expectedVersion !== undefined
+          && receipt.expectedVersion !== expectedVersion)) {
+      throw lifecycleError('IDEMPOTENCY_KEY_CONFLICT',
+        '相同请求键已用于其他 Run 工作区操作或内容');
+    }
+    return { ...receipt, replayed: true };
+  }
+
+  function assertRunReadyForPreparation({
+    projectId, missionId, run, expectedVersion
+  }) {
+    if (!run || !['pending', 'dispatching'].includes(run.state)
+        || run.worktreePath !== null
+        || Number(run.version) !== expectedVersion) {
+      throw lifecycleError('RUN_VERSION_CONFLICT',
+        'Run 状态、版本或工作区绑定已变化');
+    }
+    const task = repository.getMissionTask({
+      projectId, missionId, taskId: run.taskId
+    });
+    if (!task || task.sourcePlanId !== run.planId) {
+      throw lifecycleError('RUN_VERSION_CONFLICT',
+        'Run 当前 Task 或 Plan 归属已变化');
+    }
+    const unresolvedDependencies = repository.listMissionTaskDependencies(
+      projectId, missionId, run.planId
+    ).filter(edge => edge.taskId === task.id && !edge.resolvedAt);
+    if (unresolvedDependencies.length) {
+      throw lifecycleError('DEPENDENCY_BASELINE_REQUIRED',
+        'Task 依赖尚未经当前验证事实解除，不能开始前驱基线或 Worktree 创建', {
+          taskId: task.id,
+          dependencyCount: unresolvedDependencies.length
+        });
+    }
+    if (!['ready','in_progress'].includes(task.state)) {
+      throw lifecycleError('RUN_VERSION_CONFLICT',
+        'Task 当前状态不允许准备写 Run', { taskState: task.state });
+    }
+    const newer = repository.listRunAttempts({
+      projectId, missionId, logicalRunKey: run.logicalRunKey,
+      afterAttempt: run.attempt, limit: 1
+    });
+    if (newer.length) {
+      throw lifecycleError('RUN_VERSION_CONFLICT',
+        '当前 Attempt 已被后续 Retry Attempt 取代');
+    }
+    return task;
+  }
+
   async function bindWorkspace(trustedInput, rawInput) {
     const trusted = requireTrustedMissionRunContext(trustedInput,'bind-workspace',MANAGERS);
     if (worktreeManager) {
@@ -333,17 +395,28 @@ export function createMissionRunLifecycleService({
         projectId:trusted.projectId,missionId,id:runId
       });
       if (!run) throw lifecycleError('RUN_NOT_FOUND','Run 不存在',{},404);
+      await worktreeManager.assertMissionRepositoryAuthorized({
+        projectId:trusted.projectId, missionId, action:'prepare-workspace'
+      });
+      const replay = preparationReplay({
+        projectId:trusted.projectId, missionId, runId, expectedVersion,
+        actor:trusted.actor, idempotencyKey
+      });
+      if (replay) return replay;
       if (run.workspaceMode === 'read_only') {
         return worktreeManager.recordReadOnlyAccess({
           projectId:trusted.projectId, missionId, runId,
           expectedVersion, actor:trusted.actor, idempotencyKey
         });
       }
+      const task = assertRunReadyForPreparation({
+        projectId:trusted.projectId, missionId, run, expectedVersion
+      });
       let predecessorBaseline = null;
-      const dependencyCount = run.taskId
+      const dependencyCount = task.id
         ? repository.listMissionTaskDependencies(
           trusted.projectId,missionId,run.planId
-        ).filter(edge => edge.taskId === run.taskId).length
+        ).filter(edge => edge.taskId === task.id).length
         : 0;
       if (dependencyCount > 0) {
         if (!integrationManager) {
@@ -413,17 +486,28 @@ export function createMissionRunLifecycleService({
       projectId:trusted.projectId,missionId,id:runId
     });
     if (!run) throw lifecycleError('RUN_NOT_FOUND','Run 不存在',{},404);
+    await worktreeManager.assertMissionRepositoryAuthorized({
+      projectId:trusted.projectId, missionId, action:'prepare-workspace'
+    });
+    const replay = preparationReplay({
+      projectId:trusted.projectId, missionId, runId, expectedVersion,
+      actor:trusted.actor, idempotencyKey
+    });
+    if (replay) return replay;
     if (run.workspaceMode === 'read_only') {
       return worktreeManager.recordReadOnlyAccess({
         projectId:trusted.projectId, missionId, runId,
         expectedVersion, actor:trusted.actor, idempotencyKey
       });
     }
+    const task = assertRunReadyForPreparation({
+      projectId:trusted.projectId, missionId, run, expectedVersion
+    });
     let predecessorBaseline = null;
-    const dependencyCount = run.taskId
+    const dependencyCount = task.id
       ? repository.listMissionTaskDependencies(
         trusted.projectId,missionId,run.planId
-      ).filter(edge => edge.taskId === run.taskId).length
+      ).filter(edge => edge.taskId === task.id).length
       : 0;
     if (dependencyCount > 0) {
       if (!integrationManager) {
@@ -583,6 +667,13 @@ export function createMissionRunLifecycleService({
     const expectedGeneration = positiveInteger(input.expectedGeneration,'expectedGeneration',0);
     const expectedAttempt = positiveInteger(input.expectedAttempt,'expectedAttempt');
     const verificationId = text(input.verificationId,'verificationId',256);
+    if (worktreeManager) {
+      await worktreeManager.assertMissionRepositoryAuthorized({
+        projectId: trusted.projectId,
+        missionId,
+        action: 'verify-run'
+      });
+    }
     const previous = repository.getExecutionCommandReceipt({
       projectId:trusted.projectId,missionId,actor:trusted.actor,idempotencyKey:input.idempotencyKey
     });
@@ -658,24 +749,27 @@ export function createMissionRunLifecycleService({
         purpose:'pre-verification',
         requireClean:false
       });
-      const snapshotReceipt = await worktreeManager.recordRunSnapshot({
+      finalSnapshot = worktreeManager.getFinalSnapshot({
         projectId:trusted.projectId,
         missionId,
         runId,
-        phase:'final',
-        actor:trusted.actor,
-        idempotencyKey:`verification-snapshot:${verificationId}`,
-        requestId:input.requestId ?? null
-      });
-      finalSnapshot = worktreeManager.getSnapshot({
-        projectId:trusted.projectId,
-        missionId,
-        snapshotId:snapshotReceipt.snapshotId
+        attempt:run.attempt,
+        generation:run.leaseGeneration
       });
       if (!finalSnapshot) {
         throw lifecycleError('SNAPSHOT_INVALID',
-          '独立验证前无法读取 Run 最终快照');
+          '当前 Attempt 缺少原退出事实绑定的最终快照；现场已保留，需人工核查后重试');
       }
+      if (finalSnapshot.verificationStatus !== 'pending') {
+        throw lifecycleError('RUN_VERIFICATION_EVIDENCE_INVALID',
+          '当前最终快照已有不可变验证结果');
+      }
+      await worktreeManager.verifySnapshotFresh({
+        projectId:trusted.projectId,
+        missionId,
+        snapshotId:finalSnapshot.id,
+        requireClean:false
+      });
     }
     const preparedWorkspace = await prepareVerificationWorkspace({
       mission, run, artifacts, permissionScope,
@@ -711,6 +805,14 @@ export function createMissionRunLifecycleService({
       })),
       exit:{ eventId:exitEvent.id, exitCode:exitEvent.payload.exitCode ?? null,
         createdAt:exitEvent.createdAt ?? null },
+      snapshot: finalSnapshot ? {
+        id:finalSnapshot.id,
+        evidenceDigest:finalSnapshot.evidenceDigest,
+        baseCommit:finalSnapshot.baseCommit,
+        headCommit:finalSnapshot.headCommit,
+        branch:finalSnapshot.branch,
+        deliveryState:finalSnapshot.deliveryState
+      } : null,
       workspacePath,
       requiredAcceptance:[...(workstream.acceptance_tests || [])]
     });
@@ -724,24 +826,24 @@ export function createMissionRunLifecycleService({
     const normalized = normalizeVerifierResult(rawResult,verifierSpec.id,{
       run,exitEvent,requiredAcceptance:verifierContext.requiredAcceptance
     });
-    if (normalized.outcome === 'passed') {
-      if (worktreeManager) {
-        const currentWorkspace = await worktreeManager.verifyRunWorkspace({
-          projectId:trusted.projectId,
-          missionId,
-          runId,
-          purpose:'verification-callback-post',
-          requireClean:false
-        });
-        if (managedWorkspace
-            && (!currentWorkspace.valid
-              || currentWorkspace.path !== managedWorkspace.path
-              || JSON.stringify(currentWorkspace.identity)
-                !== JSON.stringify(managedWorkspace.identity))) {
-          throw lifecycleError('RUN_VERIFICATION_WORKSPACE_INVALID',
-            '独立验证回调期间 Run 工作区路径或身份发生变化');
-        }
+    if (worktreeManager) {
+      const currentWorkspace = await worktreeManager.verifyRunWorkspace({
+        projectId:trusted.projectId,
+        missionId,
+        runId,
+        purpose:'verification-callback-post',
+        requireClean:false
+      });
+      if (managedWorkspace
+          && (!currentWorkspace.valid
+            || currentWorkspace.path !== managedWorkspace.path
+            || JSON.stringify(currentWorkspace.identity)
+              !== JSON.stringify(managedWorkspace.identity))) {
+        throw lifecycleError('RUN_VERIFICATION_WORKSPACE_INVALID',
+          '独立验证回调期间 Run 工作区路径或身份发生变化');
       }
+    }
+    if (normalized.outcome === 'passed') {
       await reconfirmPassedVerificationWorkspace({
         baseline: preparedWorkspace.baseline,
         mission, run, artifacts, permissionScope, managedWorkspace

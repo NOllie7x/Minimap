@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
-  rmSync, symlinkSync, writeFileSync
+  rmdirSync, rmSync, symlinkSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -84,7 +84,7 @@ function replaceWithJunction(target, external) {
   renameSync(target, saved);
   symlinkSync(external, target, 'junction');
   return () => {
-    rmSync(target, { recursive: true, force: true });
+    rmdirSync(target);
     renameSync(saved, target);
   };
 }
@@ -213,7 +213,7 @@ try {
       item('J01', 'three concurrent Runs -> independent snapshots -> trusted checks -> integration',
         `barrier=${arrivals}; unique worktrees=3; mappings=A,B,C; tree=${integration.finalTree}`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -355,7 +355,7 @@ try {
       item('J02', 'predecessor missing -> B,A ready -> reuse -> stale reject -> B,B,A,C full tree',
         `baseline=${baselineRows[0].id}; C base=${cPrepared.baseCommit}; mappings=4`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -448,7 +448,7 @@ try {
       item('J02', 'real conflict -> preserve -> rollback A point -> retry completes',
         `old=${old.workspaceId} preserved; new=${rollback.workspaceId}; mapping=2`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -486,7 +486,7 @@ try {
       item('J03', 'same Integration key replay races to one binding/mapping',
         `fulfilled=${sameKey.filter(item => item.status === 'fulfilled').length}; bindings=1`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
 
     const different = await createWorktreeFixture({
@@ -522,7 +522,7 @@ try {
       item('J03', 'different keys racing one resource create one effect',
         `loser=${raced.find(item => item.status === 'rejected')?.reason?.code}`);
     } finally {
-      different.cleanup();
+      await different.cleanup();
     }
 
     const cleanupFixture = await createWorktreeFixture({
@@ -569,7 +569,7 @@ try {
       item('J03', 'concurrent cleanup keys preserve one effect and idempotent outcome',
         `fulfilled=${results.filter(item => item.status === 'fulfilled').length}; one committed cleanup`);
     } finally {
-      cleanupFixture.cleanup();
+      await cleanupFixture.cleanup();
     }
 
     const fault = await createWorktreeFixture({
@@ -621,6 +621,14 @@ try {
         gitExecutable: GIT,
         dataDir: fault.dataDir,
         worktreeRoot: fault.worktreeRoot,
+        projectRepositoryAuthorizer: ({
+          projectId, repositoryPath
+        }) => ({
+          allowed: projectId === fault.projectId
+            && path.resolve(repositoryPath).toLowerCase()
+              === path.resolve(fault.mission.workspaceRoot).toLowerCase(),
+          configuredPath: fault.mission.workspaceRoot
+        }),
         reservedPaths: [
           fault.databaseFile,
           path.join(fault.dataDir, 'credentials'),
@@ -656,7 +664,7 @@ try {
         `Git ahead=${gitAhead.slice(0, 8)}; recovered mapping=1; completed`);
     } finally {
       try { reopened?.close(); } catch { /* already closed */ }
-      fault.cleanup();
+      await fault.cleanup();
     }
   }
 
@@ -726,7 +734,7 @@ try {
       item('J04', 'claimed pre-permit rejection preserved original Run and lease',
         `run=${run.runId} dispatching; no launch event`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
 
     // Verifier callback replacement on a separate clean fixture.
@@ -783,7 +791,7 @@ try {
       item('J04', 'verifier callback path replacement rejected after callback',
         `callback calls=1; Run remains blocked/exited; verified events=0`);
     } finally {
-      verifyFixture.cleanup();
+      await verifyFixture.cleanup();
     }
 
     // Integration boundary replacement after initial live check.
@@ -822,39 +830,50 @@ try {
       replaceIntegration = false;
       item('J04', 'integration workspace replaced after live check rejected before mapping',
         'mapping=0; external target preserved; main unchanged');
+    } finally {
+      await integrationFixture.cleanup();
+    }
 
-      const managedRun = integrationFixture.manager.getManagedByRun(
-        integrationFixture.projectId,
-        integrationFixture.missionId,
+    const cleanupFixture = await createWorktreeFixture({
+      name: 'joint-cleanup-replace',
+      workstreams: current => [workstream(current, 'A')]
+    });
+    try {
+      const executed = await cleanupFixture.executeRun(
+        cleanupFixture.taskByKey('A')
+      );
+      const managedRun = cleanupFixture.manager.getManagedByRun(
+        cleanupFixture.projectId,
+        cleanupFixture.missionId,
         executed.created.runId
       );
       const cleanupExternal = path.join(ROOT, 'j04-cleanup-target');
       mkdirSync(cleanupExternal, { recursive: true });
       writeFileSync(path.join(cleanupExternal, 'keep.txt'), 'keep\n', 'utf8');
-      const cleanupDecision = approvedDecision(integrationFixture, {
+      const cleanupDecision = approvedDecision(cleanupFixture, {
         reason: 'fixture accepted for cleanup replacement counterexample',
         workspaceIds: [managedRun.id]
       }, 'j04-cleanup');
       const restoreCleanup = replaceWithJunction(
         managedRun.path, cleanupExternal
       );
-      await expectCode(integrationFixture.manager.cleanupWorkspace({
-        projectId: integrationFixture.projectId,
-        missionId: integrationFixture.missionId,
+      await expectCode(cleanupFixture.manager.cleanupWorkspace({
+        projectId: cleanupFixture.projectId,
+        missionId: cleanupFixture.missionId,
         workspaceId: managedRun.id,
         decisionId: cleanupDecision.id,
         actor: 'owner',
         idempotencyKey: 'j04-cleanup-replaced'
       }), 'WORKTREE_IDENTITY_MISMATCH');
       assert.equal(existsSync(path.join(cleanupExternal, 'keep.txt')), true);
-      assert.equal(integrationFixture.manager.getManagedById(
-        managedRun.id, integrationFixture.projectId, integrationFixture.missionId
+      assert.equal(cleanupFixture.manager.getManagedById(
+        managedRun.id, cleanupFixture.projectId, cleanupFixture.missionId
       ).state, 'snapshot_ready');
       restoreCleanup();
       item('J04', 'cleanup path replacement rejected before removal',
         'Worktree state remains snapshot_ready; external file preserved');
     } finally {
-      integrationFixture.cleanup();
+      await cleanupFixture.cleanup();
     }
   }
 
@@ -936,7 +955,7 @@ try {
       item('J05', 'round 2 unlisted combination regression: cross-operation key reuse cannot delete',
         'IDEMPOTENCY_KEY_CONFLICT; source Worktree preserved');
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 } finally {

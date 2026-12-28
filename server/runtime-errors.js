@@ -37,6 +37,7 @@ const TAXONOMY = Object.freeze({
   GIT_COMMAND_FAILED: { category: 'git', retryable: false, status: 500 },
   GIT_COMMAND_INVALID: { category: 'git', retryable: false, status: 400 },
   NOT_GIT_REPOSITORY: { category: 'git', retryable: false, status: 409 },
+  PROJECT_REPOSITORY_NOT_AUTHORIZED: { category: 'permission_denied', retryable: false, status: 403 },
   WORKSPACE_NOT_REPOSITORY_ROOT: { category: 'workspace', retryable: false, status: 409 },
   WORKSPACE_UNSAFE: { category: 'workspace', retryable: false, status: 409 },
   WORKSPACE_NOT_CLEAN: { category: 'workspace', retryable: false, status: 409 },

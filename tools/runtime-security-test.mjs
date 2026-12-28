@@ -597,6 +597,14 @@ async function mcpMissionAuthorizationCases() {
     gitExecutable,
     dataDir: directory,
     worktreeRoot,
+    projectRepositoryAuthorizer: ({
+      projectId, repositoryPath: requestedPath
+    }) => ({
+      allowed: projectId === 'p'
+        && path.resolve(requestedPath).toLowerCase()
+          === path.resolve(mainRepository).toLowerCase(),
+      configuredPath: mainRepository
+    }),
     reservedPaths: [
       dbFile,
       path.join(directory, 'credentials'),
@@ -695,6 +703,9 @@ async function mcpMissionAuthorizationCases() {
       MINIMAP_DATA_DIR: directory,
       MINIMAP_WORKTREE_ROOT: worktreeRoot,
       MINIMAP_GIT_EXECUTABLE: gitExecutable,
+      MINIMAP_PROJECT_REPOSITORIES: JSON.stringify({
+        p: [mainRepository]
+      }),
       MINIMAP_DATA_FILE: path.join(directory, 'no-legacy.json'),
       MINIMAP_AUTH_MODE: 'local'
     },

@@ -4020,7 +4020,7 @@ export function createRepository({
     });
   }
 
-  function resumeMission(input, validate = null) {
+  function resumeMission(input, validate = null, guard = null) {
     requireInputObject(input);
     const actor = requireNonEmptyString(input.actor, 'actor', 'INVALID_MISSION_COMMAND');
     const reason = requireNonEmptyString(input.reason, 'reason', 'INVALID_MISSION_COMMAND');
@@ -4190,6 +4190,16 @@ export function createRepository({
           pendingDecisionIds: stillPending.map(item => item.id)
         });
       }
+      if (guard !== null) {
+        if (typeof guard !== 'function') {
+          throw invalidArgument('INVALID_MISSION_COMMAND', 'Mission 恢复复核回调无效');
+        }
+        const checked = guard();
+        if (checked && typeof checked.then === 'function') {
+          throw invalidArgument('ASYNC_MISSION_TRANSACTION_FORBIDDEN',
+            'Mission 恢复事务内复核必须同步完成');
+        }
+      }
       uow.add(
         `UPDATE missions SET state = ?, updated_at = ?
          WHERE project_id = ? AND id = ? AND state = 'blocked'`,
@@ -4225,6 +4235,17 @@ export function createRepository({
         eventIds: [event.id]
       };
     });
+  }
+
+  function getMissionResumeBlocker(projectId, missionId) {
+    const row = database.prepare(`
+      SELECT payload_json FROM run_events
+      WHERE project_id = ? AND mission_id = ? AND type = 'mission.blocked'
+      ORDER BY sequence DESC LIMIT 1
+    `).get(projectId, missionId);
+    if (!row) return null;
+    try { return JSON.parse(row.payload_json); }
+    catch { return null; }
   }
 
   function cancelMission(input) {
@@ -4638,6 +4659,7 @@ export function createRepository({
     runPlanReview,
     requestPlanApproval,
     resolvePlanApprovalAndMaterialize,
+    getMissionResumeBlocker,
 
     ...createExecutionRepository({
       database, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId,

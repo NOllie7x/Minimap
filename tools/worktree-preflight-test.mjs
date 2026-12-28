@@ -168,6 +168,14 @@ function createSetup({
     concurrencyLimit: 3,
     createdBy: 'owner'
   });
+  const projectRepositoryAuthorizer = ({
+    projectId: requestedProjectId, repositoryPath: requestedPath
+  }) => ({
+    allowed: requestedProjectId === projectId
+      && path.resolve(requestedPath).toLowerCase()
+        === path.resolve(repositoryPath).toLowerCase(),
+    configuredPath: repositoryPath
+  });
   const manager = createWorktreeManager({
     database,
     repository,
@@ -182,6 +190,7 @@ function createSetup({
     minFreeBytes: 1n,
     minFreePercent: 0,
     clock,
+    projectRepositoryAuthorizer,
     ...managerOptions
   });
   const governance = createMissionGovernanceService({
@@ -193,6 +202,7 @@ function createSetup({
   return {
     database, repository, manager, governance, context,
     projectId, missionId, mission, planner, clock,
+    projectRepositoryAuthorizer,
     counts: () => ({
       missions: database.prepare('SELECT count(*) n FROM missions').get().n,
       plans: database.prepare('SELECT count(*) n FROM mission_plans').get().n,
@@ -337,7 +347,8 @@ try {
       const missingManager = createWorktreeManager({
         database: setup.database, repository: setup.repository,
         dataDir: DATA, worktreeRoot: WORKTREE_ROOT, minFreeBytes: 1n,
-        minFreePercent: 0, runtime: missingRuntime
+        minFreePercent: 0, runtime: missingRuntime,
+        projectRepositoryAuthorizer: setup.projectRepositoryAuthorizer
       });
       await expectCode(missingManager.inspectRepository({ mission: setup.mission }),
         'GIT_CAPABILITY_UNAVAILABLE', 409);
@@ -353,7 +364,8 @@ try {
       const timeoutManager = createWorktreeManager({
         database: setup.database, repository: setup.repository,
         dataDir: DATA, worktreeRoot: WORKTREE_ROOT, minFreeBytes: 1n,
-        minFreePercent: 0, runtime: timeoutRuntime
+        minFreePercent: 0, runtime: timeoutRuntime,
+        projectRepositoryAuthorizer: setup.projectRepositoryAuthorizer
       });
       await expectCode(timeoutManager.inspectRepository({ mission: setup.mission }),
         'GIT_TIMEOUT', 504);
@@ -362,7 +374,8 @@ try {
         database: setup.database, repository: setup.repository,
         gitExecutable: path.join(ROOT, 'missing-git.exe'),
         dataDir: DATA, worktreeRoot: WORKTREE_ROOT, minFreeBytes: 1n,
-        minFreePercent: 0
+        minFreePercent: 0,
+        projectRepositoryAuthorizer: setup.projectRepositoryAuthorizer
       });
       await expectCode(badExecutableManager.inspectRepository({ mission: setup.mission }),
         'GIT_EXECUTABLE_UNAVAILABLE', 503);
@@ -647,6 +660,7 @@ try {
         database: setup.database, repository: setup.repository,
         gitExecutable: GIT, dataDir: DATA, worktreeRoot: WORKTREE_ROOT,
         minFreeBytes: 1000n, minFreePercent: 0,
+        projectRepositoryAuthorizer: setup.projectRepositoryAuthorizer,
         diskSpaceProbe: () => ({ freeBytes: 999n, totalBytes: 10000n })
       });
       const low = await expectCode(lowManager.inspectRepository({
@@ -657,6 +671,7 @@ try {
         database: setup.database, repository: setup.repository,
         gitExecutable: GIT, dataDir: DATA, worktreeRoot: WORKTREE_ROOT,
         minFreeBytes: 1n, minFreePercent: 0,
+        projectRepositoryAuthorizer: setup.projectRepositoryAuthorizer,
         writableProbe: () => false
       });
       await expectCode(deniedManager.inspectRepository({ mission: setup.mission }),

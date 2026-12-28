@@ -5,6 +5,7 @@ import { requireTrustedMissionRunContext } from './mission-run-launcher.js';
 import { digestJson } from './run-lifecycle-policy.js';
 import { createRuntimeError } from './runtime-errors.js';
 import { resolveContainedPath } from './security-policy.js';
+import { encodeWorktreeIdSegment } from './worktree-manager.js';
 
 const TERMINAL_RUN_STATES = new Set(['completed','failed','cancelled']);
 
@@ -653,11 +654,13 @@ export function createMissionRunRecoveryService({
       }
     }
     const knownWorkspaces = new Map();
+    const referencedWorkspacePaths = new Set();
     for (const observation of records) {
       const raw = repository.getAgentRun({
         projectId:trusted.projectId,missionId,id:observation.runId
       })?.worktreePath;
       if (raw) {
+        referencedWorkspacePaths.add(path.resolve(raw));
         if (worktreeManager) {
           try {
             await worktreeManager.inspectRunForRecovery({
@@ -705,6 +708,7 @@ export function createMissionRunRecoveryService({
           continue;
         }
         knownWorkspaces.set(path.resolve(contained).toLowerCase(),observation.runId);
+        referencedWorkspacePaths.add(path.resolve(contained));
         if (observation.workspace?.available !== false) {
           try { await lstat(contained); }
           catch (error) {
@@ -724,6 +728,25 @@ export function createMissionRunRecoveryService({
         }
       }
     }
+    if (worktreeManager) {
+      try {
+        const managed = await worktreeManager.listManagedForMission({
+          projectId: trusted.projectId, missionId
+        });
+        for (const item of managed) {
+          referencedWorkspacePaths.add(path.resolve(item.path));
+        }
+      } catch (error) {
+        await add({
+          kind:'managed_ownership_unavailable',
+          runId:null,
+          confidence:'managed_identity_check',
+          recommendedAction:'inspect_worktree_authorization',
+          autoHandlingAllowed:false,
+          reason:error?.code || 'MANAGED_OWNERSHIP_UNAVAILABLE'
+        });
+      }
+    }
     for (const root of managedRoots) {
       let realRoot;
       try { realRoot = await realpath(root); }
@@ -738,6 +761,26 @@ export function createMissionRunRecoveryService({
         });
         continue;
       }
+      const keyOf = value => path.resolve(value).toLowerCase();
+      const ownedLayout = new Set();
+      const terminalWorkspaces = new Set();
+      const partition = path.join(
+        realRoot, encodeWorktreeIdSegment('m', missionId)
+      );
+      ownedLayout.add(keyOf(partition));
+      ownedLayout.add(keyOf(path.join(partition, 'integration')));
+      for (const referenced of referencedWorkspacePaths) {
+        const relative = path.relative(realRoot, referenced);
+        if (relative === '..' || relative.startsWith('..' + path.sep)
+            || path.isAbsolute(relative)) continue;
+        terminalWorkspaces.add(keyOf(referenced));
+        let cursor = path.dirname(referenced);
+        while (keyOf(cursor) !== keyOf(realRoot)
+            && keyOf(cursor).startsWith(keyOf(realRoot) + path.sep)) {
+          ownedLayout.add(keyOf(cursor));
+          cursor = path.dirname(cursor);
+        }
+      }
       let entries;
       try { entries = await readdir(realRoot,{withFileTypes:true}); }
       catch (error) {
@@ -751,9 +794,28 @@ export function createMissionRunRecoveryService({
         });
         continue;
       }
-      for (const entry of entries.slice(0,256)) {
+      const queue = [];
+      for (const entry of entries) {
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-        const child = path.join(realRoot,entry.name);
+        queue.push({
+          child: path.join(realRoot,entry.name),
+          entry, depth: 0
+        });
+      }
+      let traversed = 0;
+      while (queue.length) {
+        if (++traversed > 4096) {
+          await add({
+            kind:'managed_scan_limit',
+            runId:null,resourceRef:pathRef(realRoot),
+            confidence:'managed_root_scan',
+            recommendedAction:'manual_review',
+            autoHandlingAllowed:false,
+            reason:'DIRECTORY_SCAN_LIMIT'
+          });
+          break;
+        }
+        const { child, entry, depth } = queue.shift();
         let realChild;
         try { realChild = await realpath(child); }
         catch (error) {
@@ -768,7 +830,8 @@ export function createMissionRunRecoveryService({
           continue;
         }
         const inside = path.relative(realRoot,realChild);
-        if (inside.startsWith('..' + path.sep) || inside === '..' || path.isAbsolute(inside)) {
+        if (inside.startsWith('..' + path.sep) || inside === '..'
+            || path.isAbsolute(inside)) {
           await add({
             kind:'managed_entry_escape',
             runId:null,resourceRef:pathRef(child),
@@ -779,8 +842,15 @@ export function createMissionRunRecoveryService({
           });
           continue;
         }
-        if (!knownWorkspaces.has(realChild.toLowerCase())
-            && (await lstat(realChild)).isDirectory()) {
+        const realKey = keyOf(realChild);
+        if (terminalWorkspaces.has(realKey)) continue;
+        if (depth === 0 && /^m-/i.test(entry.name)
+            && !ownedLayout.has(realKey)) {
+          // A sibling Mission partition is outside this Mission instance's
+          // diagnostic scope; do not expose or delete it here.
+          continue;
+        }
+        if (!ownedLayout.has(realKey)) {
           await add({
             kind:'orphan_workspace',
             runId:null,resourceRef:pathRef(realChild),
@@ -788,6 +858,29 @@ export function createMissionRunRecoveryService({
             recommendedAction:'manual_review_and_cleanup_decisions_only',
             autoHandlingAllowed:false,
             reason:'directory_has_no_run_reference'
+          });
+          continue;
+        }
+        if (entry.isSymbolicLink() || depth >= 6) continue;
+        let children;
+        try { children = await readdir(realChild,{withFileTypes:true}); }
+        catch (error) {
+          await add({
+            kind:'managed_entry_inaccessible',
+            runId:null,resourceRef:pathRef(realChild),
+            confidence:'path_exists_check',
+            recommendedAction:'inspect_host_permissions',
+            autoHandlingAllowed:false,
+            reason:error?.code || 'ENTRY_UNREADABLE'
+          });
+          continue;
+        }
+        for (const nested of children) {
+          if (!nested.isDirectory() && !nested.isSymbolicLink()) continue;
+          queue.push({
+            child: path.join(realChild,nested.name),
+            entry: nested,
+            depth: depth + 1
           });
         }
       }

@@ -261,7 +261,7 @@ try {
       item('R4-A02', 'C binds verified B+A predecessor integration commit',
         `C base=${c.prepared.baseCommit}; final tree matches integrated C`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -378,7 +378,7 @@ try {
       item('I07', 'rollback creates new base directory, keeps conflict, resumes once',
         `old=${oldWorkspace.id} preserved; new=${rolledBack.workspaceId} completed`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -495,7 +495,7 @@ try {
       item('I07', 'conflict rollback preserves original workspace and switches active pointer',
         `old=${conflictWorkspace.id}; new=${rolledBack.workspaceId}`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 } finally {

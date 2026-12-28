@@ -166,7 +166,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S09', 'accepted-less completed Run and integration preserve source Worktree',
       `sourceWorktreeExists=true; integration=${integrated.state}`);
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 
@@ -231,7 +231,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S05', 'untracked/staged/unstaged all non-deliverable; no clean/stash/delete',
       '3 DIRTY_WORKTREE snapshots; integration rejected before Worktree creation');
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 
@@ -277,7 +277,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S05', 'real conflict retained and marked non-synthesizable',
       `conflicts=${snapshot.evidence.worktreeStatus.categories.conflicts}; delivery=${snapshot.deliveryState}`);
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 
@@ -339,7 +339,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S07', 'sensitive path blocked and credential content absent from SQLite',
       '.env rejected before delivery; fake secret scan absent');
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 
@@ -391,7 +391,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S02', 'detached branch and unrelated rewritten history cannot deliver',
       `detached rejected; rewritten snapshot=${unrelated.reasonCode}`);
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 
@@ -503,7 +503,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S10', 'acceptance-gated idempotent cleanup refuses ignored/active resources',
       'ignored and active lease preserved; clean path removed; branch policy CAS verified');
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 
@@ -546,7 +546,7 @@ function approvedDecision(setup, resolution, suffix) {
     item('S03', 'no-commit stopped Run gets diagnostic snapshot only',
       `reason=${snapshot.reasonCode}; HEAD unchanged`);
   } finally {
-    setup.cleanup();
+    await setup.cleanup();
   }
 }
 

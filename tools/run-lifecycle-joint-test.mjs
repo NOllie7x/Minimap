@@ -77,6 +77,14 @@ async function seedJointHttpBinding(setup, directory, repositoryPath, head) {
     gitExecutable: JOINT_GIT,
     dataDir: directory,
     worktreeRoot: path.join(directory, 'worktrees'),
+    projectRepositoryAuthorizer: ({
+      projectId, repositoryPath: requestedPath
+    }) => ({
+      allowed: projectId === setup.projectId
+        && path.resolve(requestedPath).toLowerCase()
+          === path.resolve(repositoryPath).toLowerCase(),
+      configuredPath: repositoryPath
+    }),
     reservedPaths: [
       path.join(directory, 'minimap.db'),
       path.join(directory, 'credentials'),
@@ -3704,7 +3712,9 @@ async function waitingRestartAndExactExpiryCase() {
   console.log('ok: J04/J08 lost input session, exact expiry and late worker result stay conservative');
 }
 
-async function startLocalServer(databaseFile,dataDirectory) {
+async function startLocalServer(
+  databaseFile, dataDirectory, projectRepositories = null
+) {
   const port = 35000 + Math.floor(Math.random() * 4000);
   const server = spawn(process.execPath,['server/index.js'],{
     cwd:process.cwd(),
@@ -3716,6 +3726,9 @@ async function startLocalServer(databaseFile,dataDirectory) {
       MINIMAP_DATA_DIR:dataDirectory,
       MINIMAP_WORKTREE_ROOT:path.join(dataDirectory,'worktrees'),
       MINIMAP_GIT_EXECUTABLE:JOINT_GIT,
+      ...(projectRepositories ? {
+        MINIMAP_PROJECT_REPOSITORIES:JSON.stringify(projectRepositories)
+      } : {}),
       MINIMAP_DATA_FILE:path.join(dataDirectory,'no-legacy.json'),
       MINIMAP_AUTH_MODE:'local'
     },
@@ -3793,7 +3806,9 @@ async function httpLifecycleAndLegacyIsolationCase() {
     `${setup.projectId}_other`,`${setup.projectId}`,'other','writer','active',FIXTURE_NOW
   );
   setup.database.close();
-  const local = await startLocalServer(file,directory);
+  const local = await startLocalServer(file,directory,{
+    [setup.projectId]:[repositoryFixture.repositoryPath]
+  });
   let assertionsPassed = false;
   try {
     const base = `http://127.0.0.1:${local.port}/api/v1/projects/${prefix}/missions/${missionId}`;
@@ -4030,7 +4045,9 @@ async function httpArtifactNarrowedPolicyCase() {
     const allowedFile = writeArtifactFixture(
       prepared.worktree,'src/a/output.txt','http allowed artifact','never-written'
     );
-    local = await startLocalServer(file,directory);
+    local = await startLocalServer(file,directory,{
+      [setup.projectId]:[repositoryFixture.repositoryPath]
+    });
     const base = `http://127.0.0.1:${local.port}/api/v1/projects/${setup.prefix}` +
       `/missions/${setup.mission.id}/runs/${prepared.runId}/artifacts`;
     const allowed = await httpJson(base,'POST',{

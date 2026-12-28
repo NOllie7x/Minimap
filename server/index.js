@@ -22,6 +22,7 @@ import { createMissionRunRecoveryService } from './mission-run-recovery.js';
 import { createGitWorkspaceObserver } from './git-workspace-observer.js';
 import { createWorktreeManager } from './worktree-manager.js';
 import { createIntegrationManager } from './integration-manager.js';
+import { createProjectRepositoryAuthorizer } from './project-repository-authorization.js';
 import { createCredentialStore } from './credential-store.js';
 import { runtimeMatrix } from './runtime-catalog.js';
 import { productionAdapters } from './runtime-adapter-registry.js';
@@ -32,11 +33,19 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = path.resolve(process.env.MINIMAP_DATA_DIR || path.join(ROOT, 'var'));
 const DB_FILE = path.resolve(process.env.MINIMAP_DB_FILE || path.join(DATA_DIR, 'minimap.db'));
+if (process.env.MINIMAP_WORKTREE_ROOT !== undefined
+    && process.env.MINIMAP_WORKTREE_ROOT !== ''
+    && !path.isAbsolute(process.env.MINIMAP_WORKTREE_ROOT)) {
+  throw new Error('MINIMAP_WORKTREE_ROOT 必须是绝对路径');
+}
 const WORKTREE_ROOT = path.resolve(
   process.env.MINIMAP_WORKTREE_ROOT || path.join(DATA_DIR, 'worktrees')
 );
 const GIT_EXECUTABLE = process.env.MINIMAP_GIT_EXECUTABLE
   ? path.resolve(process.env.MINIMAP_GIT_EXECUTABLE) : null;
+const projectRepositoryAuthorizer = createProjectRepositoryAuthorizer({
+  environment: process.env
+});
 const LEGACY_DATA_FILE = path.resolve(process.env.MINIMAP_DATA_FILE || path.join(DATA_DIR, 'minimap.json'));
 const PUBLIC_DIR = path.join(ROOT, 'web');
 const PORT = Number(process.env.PORT || 8765);
@@ -511,6 +520,7 @@ async function loadState() {
     gitExecutable: GIT_EXECUTABLE,
     dataDir: DATA_DIR,
     worktreeRoot: WORKTREE_ROOT,
+    projectRepositoryAuthorizer,
     reservedPaths: [
       DB_FILE,
       path.join(DATA_DIR, 'credentials'),

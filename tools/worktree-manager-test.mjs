@@ -191,7 +191,7 @@ try {
         `root=${readOnlyAccess.root}; tools=${readOnlyAccess.tools.join(',')}; write=0`);
 
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -252,7 +252,7 @@ try {
       item('W10', 'Junction, same-path directory rebuild and Git admin pointer mismatch',
         `all rejected by real directory/common-dir identity; pointer=${pointerError.code}`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -278,6 +278,7 @@ try {
         gitExecutable: GIT,
         dataDir: setup.dataDir,
         worktreeRoot: setup.worktreeRoot,
+        projectRepositoryAuthorizer: setup.projectRepositoryAuthorizer,
         reservedPaths: [
           setup.databaseFile,
           path.join(setup.dataDir, 'credentials'),
@@ -328,7 +329,7 @@ try {
         `winner=${winners[0].value.workspaceId}; loser=${losers[0].reason.code}`);
     } finally {
       try { secondDatabase?.close(); } catch { /* already closed */ }
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -395,7 +396,7 @@ try {
       item('W07', 'Git-success/DB-failure leaves intent; same key reconciles once',
         `operation ${operationBefore.state} -> committed; one physical worktree`);
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -498,7 +499,7 @@ try {
       item('W08', 'existing path, existing branch, Git lock and partial registration',
         'path/branch preserved; lock=GIT_LOCKED; partial registration retained');
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 
@@ -519,7 +520,7 @@ try {
       item('W09', 'real space/Unicode managed root and Worktree creation',
         `path=${prepared.worktreePath}`);
     } finally {
-      unicodeSetup.cleanup();
+      await unicodeSetup.cleanup();
     }
 
     const longBase = path.join(
@@ -547,7 +548,7 @@ try {
       item('W09', 'Windows path-length boundary rejected before Git effect',
         `derived length=${error.details.length}, limit=${error.details.limit}`);
     } finally {
-      longSetup.cleanup();
+      await longSetup.cleanup();
     }
   }
 
@@ -576,7 +577,7 @@ try {
       item('W10', 'repository-external objects/info/alternates rejected before Worktree effect',
         'managed Worktree count remains 0');
     } finally {
-      setup.cleanup();
+      await setup.cleanup();
     }
   }
 

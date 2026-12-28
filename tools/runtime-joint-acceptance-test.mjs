@@ -669,6 +669,9 @@ async function productionEntryFailsClosedCase() {
       HOST: '127.0.0.1',
       MINIMAP_DB_FILE: dbFile,
       MINIMAP_DATA_DIR: directory,
+      MINIMAP_PROJECT_REPOSITORIES: JSON.stringify({
+        p: [path.join(directory, 'workspace')]
+      }),
       MINIMAP_DATA_FILE: path.join(directory, 'no-legacy.json'),
       MINIMAP_AUTH_MODE: 'local'
     },

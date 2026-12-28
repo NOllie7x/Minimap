@@ -36,6 +36,61 @@ function normalizeScopes(values, label) {
   return normalized;
 }
 
+function globSegmentMatches(pattern, value) {
+  let source = '^';
+  for (const char of pattern) {
+    if (char === '*') source += '.*';
+    else if (char === '?') source += '.';
+    else source += char.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&');
+  }
+  return new RegExp(source + '$', 'i').test(value);
+}
+
+function globPatternCovers(superPattern, subPattern) {
+  const sup = superPattern.replaceAll('\\', '/').split('/');
+  const sub = subPattern.replaceAll('\\', '/').split('/');
+  function visit(superIndex, subIndex) {
+    if (superIndex === sup.length) return subIndex === sub.length;
+    if (sup[superIndex] === '**') {
+      if (superIndex === sup.length - 1) return true;
+      for (let cursor = subIndex; cursor <= sub.length; cursor += 1) {
+        if (visit(superIndex + 1, cursor)) return true;
+      }
+      return false;
+    }
+    if (subIndex === sub.length || sub[subIndex] === '**') return false;
+    const superSegment = sup[superIndex];
+    const subSegment = sub[subIndex];
+    if (superSegment.includes('*') || superSegment.includes('?')) {
+      if (subSegment.includes('*') || subSegment.includes('?')) {
+        return superSegment === subSegment;
+      }
+      if (!globSegmentMatches(superSegment, subSegment)) return false;
+    } else if (superSegment !== subSegment) {
+      return false;
+    }
+    return visit(superIndex + 1, subIndex + 1);
+  }
+  return visit(0, 0);
+}
+
+// The schema stores an OR-list of glob patterns and cannot represent an
+// arbitrary conjunction inline. Return only intersections that one side can
+// prove it contains; an incomparable overlap is conservatively removed.
+function intersectScopes(left, right) {
+  const result = [];
+  for (const leftPattern of left) {
+    for (const rightPattern of right) {
+      if (globPatternCovers(leftPattern, rightPattern)) {
+        result.push(rightPattern);
+      } else if (globPatternCovers(rightPattern, leftPattern)) {
+        result.push(leftPattern);
+      }
+    }
+  }
+  return [...new Set(result)];
+}
+
 export function digestJson(value) {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 }
@@ -298,11 +353,21 @@ export function buildBoundExecutionPolicy({ profile, profileSnapshot, mission, p
     });
   }
   const basePermission = normalizeStrictPermissionScope(profileSnapshot.permission_scope);
-  const tools = boundedUniqueStrings(workstream.tools || [], 'workstream.tools');
-  const writeScope = normalizeScopes(workstream.write_scope || [], 'workstream.write_scope');
-  const readScope = normalizeScopes([
+  const requestedTools = boundedUniqueStrings(workstream.tools || [], 'workstream.tools');
+  const tools = requestedTools.filter(tool => basePermission.tools.includes(tool));
+  const requestedWriteScope = normalizeScopes(
+    workstream.write_scope || [], 'workstream.write_scope'
+  );
+  const writeScope = intersectScopes(
+    requestedWriteScope, basePermission.write
+  );
+  const requestedReadScope = normalizeScopes([
     ...(workstream.read_only_scope || []), ...(workstream.write_scope || [])
   ], 'workstream.read_only_scope');
+  const readScope = intersectScopes(
+    requestedReadScope,
+    [...new Set([...basePermission.read, ...basePermission.write])]
+  );
   const permissionScope = normalizeStrictPermissionScope({
     ...basePermission,
     tools,

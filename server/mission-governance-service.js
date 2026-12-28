@@ -206,14 +206,19 @@ export function createMissionGovernanceService({
       projectId: trusted.projectId,
       actor: trusted.actor
     };
-    const prior = repository.peekMissionCommand({
-      operation: 'startPlanning',
-      input: repositoryInput,
-      actor: trusted.actor
-    });
-    if (prior) return prior;
     return (async () => {
       try {
+        await worktreeManager.assertMissionRepositoryAuthorized({
+          projectId: trusted.projectId,
+          missionId: repositoryInput.missionId,
+          action: 'start-planning'
+        });
+        const prior = repository.peekMissionCommand({
+          operation: 'startPlanning',
+          input: repositoryInput,
+          actor: trusted.actor
+        });
+        if (prior) return prior;
         const preflight = await worktreeManager.preflightMission({
           projectId: trusted.projectId,
           missionId: repositoryInput.missionId,
@@ -321,14 +326,19 @@ export function createMissionGovernanceService({
       projectId: trusted.projectId,
       actor: trusted.actor
     };
-    const prior = repository.peekMissionCommand({
-      operation: 'resolvePlanApproval',
-      input: repositoryInput,
-      actor: trusted.actor
-    });
-    if (prior) return prior;
     return (async () => {
       try {
+        await worktreeManager.assertMissionRepositoryAuthorized({
+          projectId: trusted.projectId,
+          missionId: repositoryInput.missionId,
+          action: 'resolve-plan-approval'
+        });
+        const prior = repository.peekMissionCommand({
+          operation: 'resolvePlanApproval',
+          input: repositoryInput,
+          actor: trusted.actor
+        });
+        if (prior) return prior;
         const preflight = await worktreeManager.preflightMission({
           projectId: trusted.projectId,
           missionId: repositoryInput.missionId,
@@ -367,9 +377,67 @@ export function createMissionGovernanceService({
   }
 
   function resumeMission(trusted, input) {
-    return command(trusted, input, MANAGEMENT_ROLES,
-      commandFields(['reason', 'evidence']),
-      value => repository.resumeMission(value, validate));
+    if (!worktreeManager) {
+      return command(trusted, input, MANAGEMENT_ROLES,
+        commandFields(['reason', 'evidence']),
+        value => repository.resumeMission(value, validate));
+    }
+    requireTrusted(trusted, MANAGEMENT_ROLES);
+    const picked = pick(input, commandFields(['reason', 'evidence']));
+    if (typeof picked.missionId !== 'string' || !picked.missionId) {
+      throw serviceError('INVALID_MISSION_COMMAND', 400, 'missionId 为必填参数');
+    }
+    const repositoryInput = {
+      ...picked,
+      projectId: trusted.projectId,
+      actor: trusted.actor
+    };
+    return (async () => {
+      try {
+        await worktreeManager.assertMissionRepositoryAuthorized({
+          projectId: trusted.projectId,
+          missionId: repositoryInput.missionId,
+          action: 'resume-mission'
+        });
+        const prior = repository.peekMissionCommand({
+          operation: 'resumeMission',
+          input: repositoryInput,
+          actor: trusted.actor
+        });
+        if (prior) return prior;
+        const blocker = repository.getMissionResumeBlocker(
+          trusted.projectId, repositoryInput.missionId
+        );
+        if (blocker?.blockedFrom === 'running') {
+          await worktreeManager.preflightMission({
+            projectId: trusted.projectId,
+            missionId: repositoryInput.missionId,
+            phase: 'resume'
+          });
+        }
+        return repository.resumeMission(repositoryInput, validate, () => {
+          worktreeManager.assertMissionRepositoryAuthorizationSync({
+            projectId: trusted.projectId,
+            missionId: repositoryInput.missionId,
+            action: 'resume-mission-commit'
+          });
+        });
+      } catch (error) {
+        try {
+          worktreeManager.recordPreflightRejection({
+            projectId: trusted.projectId,
+            missionId: repositoryInput.missionId,
+            phase: 'resume',
+            actor: trusted.actor,
+            idempotencyKey: repositoryInput.idempotencyKey,
+            error
+          });
+        } catch {
+          // Preflight failure remains authoritative; audit is best effort.
+        }
+        throw error;
+      }
+    })();
   }
 
   function cancelMission(trusted, input) {

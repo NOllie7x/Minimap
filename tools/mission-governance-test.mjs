@@ -74,6 +74,14 @@ async function seedHttpGitBinding(setup, directory, repositoryPath, head) {
     gitExecutable: TEST_GIT,
     dataDir: directory,
     worktreeRoot: path.join(directory, 'worktrees'),
+    projectRepositoryAuthorizer: ({
+      projectId, repositoryPath: requestedPath
+    }) => ({
+      allowed: projectId === setup.projectId
+        && path.resolve(requestedPath).toLowerCase()
+          === path.resolve(repositoryPath).toLowerCase(),
+      configuredPath: repositoryPath
+    }),
     reservedPaths: [
       path.join(directory, 'minimap.db'),
       path.join(directory, 'credentials'),
@@ -3696,7 +3704,7 @@ async function concurrencyCases() {
   console.log('ok: independent connections synchronize Mission slot, approvals, expiry and replay');
 }
 
-async function startLocalServer(databaseFile, dataDir) {
+async function startLocalServer(databaseFile, dataDir, projectRepositories = null) {
   const port = 34000 + Math.floor(Math.random() * 4000);
   const server = spawn(process.execPath, ['server/index.js'], {
     cwd: process.cwd(),
@@ -3709,6 +3717,9 @@ async function startLocalServer(databaseFile, dataDir) {
       MINIMAP_DATA_DIR: dataDir,
       MINIMAP_WORKTREE_ROOT: path.join(dataDir, 'worktrees'),
       MINIMAP_GIT_EXECUTABLE: TEST_GIT,
+      ...(projectRepositories ? {
+        MINIMAP_PROJECT_REPOSITORIES: JSON.stringify(projectRepositories)
+      } : {}),
       MINIMAP_DATA_FILE: path.join(dataDir, 'no-legacy.json'),
       MINIMAP_AUTH_MODE: 'local'
     },
@@ -3788,7 +3799,10 @@ async function httpServiceAndRestartCase() {
     workstream(setup, 'C', { depends_on: ['A', 'B'] })
   ]);
   setup.database.close();
-  let local = await startLocalServer(file, directory);
+  const projectRepositories = {
+    [projectId]: [repositoryFixture.repositoryPath]
+  };
+  let local = await startLocalServer(file, directory, projectRepositories);
   try {
     const missionUrl = `${local.baseUrl}/api/v1/projects/${prefix}/missions/${missionId}`;
     const command = (name, value, actor = 'owner') =>
@@ -3905,7 +3919,7 @@ async function httpServiceAndRestartCase() {
     await local.stop();
   }
 
-  local = await startLocalServer(file, directory);
+  local = await startLocalServer(file, directory, projectRepositories);
   try {
     const restarted = await httpJson(
       `${local.baseUrl}/api/v1/projects/${prefix}/missions/${missionId}`
@@ -3944,7 +3958,9 @@ async function httpMalformedToolsCase() {
   const missionId = setup.mission.id;
   const plan = planV2(setup, [workstream(setup, 'A', { tools: {} })]);
   setup.database.close();
-  const local = await startLocalServer(file, directory);
+  const local = await startLocalServer(file, directory, {
+    [projectId]: [repositoryFixture.repositoryPath]
+  });
   try {
     const missionUrl = `${local.baseUrl}/api/v1/projects/${prefix}/missions/${missionId}`;
     const started = await httpJson(`${missionUrl}/commands/start-planning`, 'POST', {

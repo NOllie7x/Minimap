@@ -21,17 +21,20 @@ const DEFAULT_OPERATION_LEASE_SECONDS = 15;
 const MAX_SNAPSHOT_FILES = 10000;
 const MAX_COMMITS = 512;
 const MAX_EVENT_LOG_ROWS = 128;
+const MAX_ATTRIBUTE_FILES = 512;
 const HASH_PATTERN = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const SHORT_HASH_PATTERN = /^[a-f0-9]{7,64}$/i;
 const DEFAULT_SENSITIVE_PATTERNS = Object.freeze([
   '.env', '.env.*', '**/.env', '**/.env.*',
   '*.pem', '*.key', '*.p12', '*.pfx', '*.kdbx',
+  '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.kdbx',
   '**/id_rsa', '**/id_ed25519', '**/credentials', '**/credentials.*',
   '**/secrets', '**/secrets.*', '.npmrc', '.pypirc', '.netrc',
   '**/.aws/credentials', '**/.ssh/**'
 ]);
 const DEFAULT_FORBIDDEN_PATTERNS = Object.freeze([
   '.git', '.git/**', '.minimap', '.minimap/**',
+  '.gitmodules', '.gitmodules/**',
   'minimap.db', 'minimap.db-*', 'minimap.db/**'
 ]);
 
@@ -198,7 +201,7 @@ function globToCaseSensitiveRegExp(pattern) {
     else if (char === '?') source += '[^/]';
     else source += char.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&');
   }
-  return new RegExp(source + '$');
+  return new RegExp(source + '$', process.platform === 'win32' ? 'i' : '');
 }
 
 function matchesPattern(relative, pattern) {
@@ -369,6 +372,7 @@ export function createWorktreeManager({
   sensitivePatterns = DEFAULT_SENSITIVE_PATTERNS,
   forbiddenPatterns = DEFAULT_FORBIDDEN_PATTERNS,
   operationLeaseSeconds = DEFAULT_OPERATION_LEASE_SECONDS,
+  projectRepositoryAuthorizer = null,
   clock = () => new Date(),
   runtime = null
 }) {
@@ -383,7 +387,12 @@ export function createWorktreeManager({
     throw new Error('minFreePercent 必须在 0..50 之间');
   }
   const minimumFree = BigInt(minFreeBytes);
-  const configuredRootInput = worktreeRoot
+  if (worktreeRoot !== null && worktreeRoot !== undefined
+      && (typeof worktreeRoot !== 'string' || !path.isAbsolute(worktreeRoot)
+        || worktreeRoot.includes('\0') || !worktreeRoot.isWellFormed())) {
+    throw new Error('Worktree root 显式配置必须是绝对路径');
+  }
+  const configuredRootInput = worktreeRoot !== null && worktreeRoot !== undefined
     ? path.resolve(worktreeRoot)
     : path.join(path.resolve(dataDir), 'worktrees');
   if (path.parse(configuredRootInput).root === configuredRootInput) {
@@ -434,6 +443,86 @@ export function createWorktreeManager({
     }
   }
 
+  function requireRepositoryAuthorization({
+    projectId, missionId, repositoryPath, action
+  }) {
+    if (typeof projectRepositoryAuthorizer !== 'function') {
+      throw managerError('PROJECT_REPOSITORY_NOT_AUTHORIZED',
+        '项目没有可用的受信仓库授权配置', {}, 403);
+    }
+    let grant;
+    try {
+      grant = projectRepositoryAuthorizer({
+        projectId, missionId: missionId || null,
+        repositoryPath, action
+      });
+    } catch {
+      throw managerError('PROJECT_REPOSITORY_NOT_AUTHORIZED',
+        '项目仓库授权配置不可用', {}, 403);
+    }
+    if (grant && typeof grant.then === 'function') {
+      throw managerError('PROJECT_REPOSITORY_NOT_AUTHORIZED',
+        '项目仓库授权检查必须同步完成', {}, 403);
+    }
+    if (grant !== true && grant?.allowed !== true) {
+      throw managerError('PROJECT_REPOSITORY_NOT_AUTHORIZED',
+        '当前项目没有访问该仓库的独立授权', {}, 403);
+    }
+    if (grant && grant !== true && grant.configuredPath !== undefined
+        && (typeof grant.configuredPath !== 'string'
+          || !path.isAbsolute(grant.configuredPath)
+          || !samePath(grant.configuredPath, repositoryPath))) {
+      throw managerError('PROJECT_REPOSITORY_NOT_AUTHORIZED',
+        '项目仓库授权与声明路径不一致', {}, 403);
+    }
+    return grant === true ? {
+      allowed: true,
+      configuredPath: path.resolve(repositoryPath)
+    } : grant;
+  }
+
+  async function assertMissionRepositoryAuthorized({
+    projectId, missionId, action = 'access'
+  }) {
+    const mission = repository.getMission(projectId, missionId);
+    if (!mission) {
+      throw managerError('MISSION_NOT_FOUND', 'Mission 不存在', {}, 404);
+    }
+    const repositoryPath = mission.workspaceRoot ?? mission.workspace_root;
+    if (typeof repositoryPath !== 'string' || !path.isAbsolute(repositoryPath)
+        || repositoryPath.includes('\0') || !repositoryPath.isWellFormed()) {
+      throw managerError('WORKSPACE_UNSAFE', '主工作区必须是有效的绝对路径');
+    }
+    const grant = requireRepositoryAuthorization({
+      projectId, missionId, repositoryPath, action
+    });
+    const binding = getBinding(projectId, missionId);
+    if (binding) {
+      const current = await normalizeRepositoryRoot(binding.repositoryRealPath);
+      if (!samePath(current.realPath, binding.repositoryRealPath)
+          || !sameIdentity(current.identity, binding.repositoryIdentity)) {
+        throw managerError('WORKTREE_IDENTITY_MISMATCH',
+          '主仓库路径或目录身份与 Mission 的不可变 Git 绑定不一致');
+      }
+    }
+    return grant;
+  }
+
+  function assertMissionRepositoryAuthorizationSync({
+    projectId, missionId, action = 'access'
+  }) {
+    const mission = repository.getMission(projectId, missionId);
+    if (!mission) {
+      throw managerError('MISSION_NOT_FOUND', 'Mission 不存在', {}, 404);
+    }
+    const binding = getBinding(projectId, missionId);
+    const repositoryPath = binding?.repositoryRealPath
+      ?? mission.workspaceRoot ?? mission.workspace_root;
+    return requireRepositoryAuthorization({
+      projectId, missionId, repositoryPath, action
+    });
+  }
+
   function getBinding(projectId, missionId) {
     return mapBinding(db.prepare(`SELECT * FROM mission_git_bindings
       WHERE project_id=? AND mission_id=?`).get(projectId, missionId));
@@ -456,6 +545,15 @@ export function createWorktreeManager({
   function getManagedByIntegration(integrationId) {
     return mapManaged(db.prepare(`SELECT * FROM managed_worktrees
       WHERE integration_id=? ORDER BY created_at DESC,id DESC LIMIT 1`).get(integrationId));
+  }
+
+  async function listManagedForMission({ projectId, missionId }) {
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'list-managed-worktrees'
+    });
+    return db.prepare(`SELECT * FROM managed_worktrees
+      WHERE project_id=? AND mission_id=?
+      ORDER BY created_at,id`).all(projectId, missionId).map(mapManaged);
   }
 
   function getOperationById(id) {
@@ -530,7 +628,7 @@ export function createWorktreeManager({
     return { id: eventId, sequence: row.sequence, createdAt: row.created_at };
   }
 
-  async function ensureAuthorizedDirectory(rootInput) {
+  async function ensureAuthorizedDirectory(rootInput, { create = false } = {}) {
     if (typeof rootInput !== 'string' || !path.isAbsolute(rootInput)
         || rootInput.includes('\0') || !rootInput.isWellFormed()) {
       throw managerError('WORKTREE_ROOT_UNAVAILABLE', '受管根必须是有效的绝对路径');
@@ -552,6 +650,9 @@ export function createWorktreeManager({
           throw managerError('WORKTREE_ROOT_UNAVAILABLE', '受管根路径无法安全检查', {
             reason: error?.code || 'LSTAT_FAILED'
           });
+        }
+        if (!create) {
+          throw managerError('WORKTREE_ROOT_UNAVAILABLE', '受管根不存在');
         }
         try {
           await mkdir(current);
@@ -594,8 +695,10 @@ export function createWorktreeManager({
     return { path: root, identity: directoryIdentity(info) };
   }
 
-  async function probeWorktreeRoot(root, identity, projectId, missionId) {
-    if (writableProbe) {
+  async function probeWorktreeRoot(
+    root, identity, projectId, missionId, { writeProbe = true } = {}
+  ) {
+    if (writeProbe && writableProbe) {
       let result;
       try {
         result = await writableProbe({ path: root.path, projectId, missionId });
@@ -607,7 +710,7 @@ export function createWorktreeManager({
       if (result !== true && result?.writable !== true) {
         throw managerError('WORKTREE_ROOT_WRITE_DENIED', '受管根不可写');
       }
-    } else {
+    } else if (writeProbe) {
       const probePath = path.join(
         root.path, `.minimap-write-probe-${randomUUID().replaceAll('-', '')}`
       );
@@ -738,9 +841,32 @@ export function createWorktreeManager({
     }
   }
 
-  async function inspectUnsupportedContent(repositoryPath) {
+  function inspectAttributeText(rawText, origin, unsupported) {
+    for (const rawLine of String(rawText).split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const tokens = line.split(/\s+/).slice(1);
+      if (tokens.some(token => /^[-!]?filter(?:=|$)/i.test(token))) {
+        unsupported.push({
+          reason: 'GIT_FILTER_UNSUPPORTED',
+          origin: origin.kind,
+          pathDigest: hash(origin.path).slice(0, 16)
+        });
+      }
+      if (tokens.some(token =>
+        /^[-!]?working-tree-encoding(?:=|$)/i.test(token))) {
+        unsupported.push({
+          reason: 'WORKING_TREE_ENCODING_UNSUPPORTED',
+          origin: origin.kind,
+          pathDigest: hash(origin.path).slice(0, 16)
+        });
+      }
+    }
+  }
+
+  async function inspectUnsupportedContent(repositoryPath, commitOid, commonDirPath) {
     const listed = await gitRuntime.run([
-      'ls-tree', '-r', '-z', 'HEAD'
+      'ls-tree', '-r', '-z', commitOid
     ], { cwd: repositoryPath });
     const parsed = parseLsTree(listed.stdout);
     if (parsed.malformed) {
@@ -766,26 +892,51 @@ export function createWorktreeManager({
         attributes.push(entry);
       }
     }
-    for (const entry of attributes.slice(0, 64)) {
+    if (attributes.length > MAX_ATTRIBUTE_FILES) {
+      unsupported.push({
+        reason: 'GIT_ATTRIBUTES_LIMIT_EXCEEDED',
+        count: attributes.length,
+        limit: MAX_ATTRIBUTE_FILES
+      });
+    }
+    for (const entry of attributes.slice(0, MAX_ATTRIBUTE_FILES)) {
       if (entry.type !== 'blob') continue;
       const blob = await gitRuntime.run(['cat-file', 'blob', entry.oid], {
         cwd: repositoryPath, maxBytes: 2 * 1024 * 1024
       });
-      const lines = blob.stdout.toString('utf8').split(/\r?\n/);
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const tokens = line.split(/\s+/).slice(1);
-        if (tokens.some(token => /^filter(?:=|$)/i.test(token))) {
+      inspectAttributeText(
+        blob.stdout.toString('utf8'), { kind: 'tree', path: entry.path }, unsupported
+      );
+    }
+    if (commonDirPath) {
+      const infoAttributes = path.join(commonDirPath, 'info', 'attributes');
+      try {
+        const info = await lstat(infoAttributes);
+        if (info.isSymbolicLink() || !info.isFile()) {
           unsupported.push({
-            reason: 'GIT_FILTER_UNSUPPORTED',
-            pathDigest: hash(entry.path).slice(0, 16)
+            reason: 'GIT_INFO_ATTRIBUTES_UNSAFE',
+            pathDigest: hash(infoAttributes).slice(0, 16)
           });
+        } else {
+          const metadata = await stat(infoAttributes, { bigint: true });
+          if (metadata.size > 2n * 1024n * 1024n) {
+            unsupported.push({
+              reason: 'GIT_ATTRIBUTES_LIMIT_EXCEEDED',
+              origin: 'info'
+            });
+          } else {
+            inspectAttributeText(
+              await readFile(infoAttributes, 'utf8'),
+              { kind: 'info', path: infoAttributes },
+              unsupported
+            );
+          }
         }
-        if (tokens.some(token => /^working-tree-encoding(?:=|$)/i.test(token))) {
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
           unsupported.push({
-            reason: 'WORKING_TREE_ENCODING_UNSUPPORTED',
-            pathDigest: hash(entry.path).slice(0, 16)
+            reason: 'GIT_INFO_ATTRIBUTES_UNREADABLE',
+            pathDigest: hash(infoAttributes).slice(0, 16)
           });
         }
       }
@@ -793,7 +944,7 @@ export function createWorktreeManager({
     const lfsPointers = await gitRuntime.run([
       'grep', '-I', '-z', '-l',
       '-e', 'version https://git-lfs.github.com/spec/v1',
-      'HEAD', '--'
+      commitOid, '--'
     ], { cwd: repositoryPath, allowNonZero: true });
     if (lfsPointers.ok || lfsPointers.exitCode === 0) {
       unsupported.push({ reason: 'GIT_LFS_POINTER_UNSUPPORTED', matchCount: 1 });
@@ -885,7 +1036,8 @@ export function createWorktreeManager({
   }
 
   async function inspectGitIdentityAndRepository(rawWorkspaceRoot, {
-    forcedBaseCommit = null, requireClean = false
+    forcedBaseCommit = null, requireClean = false,
+    createWorktreeRoot = true, writeProbe = true
   } = {}) {
     const repositoryRoot = await normalizeRepositoryRoot(rawWorkspaceRoot);
     const rootPath = repositoryRoot.realPath;
@@ -1036,16 +1188,18 @@ export function createWorktreeManager({
         '无法从可验证的默认引用确定基线；请为 Mission 设置精确 baseCommit');
     }
     const base = await resolveCommit(rootPath, baseInput || defaultBranchCommit);
-    await inspectUnsupportedContent(rootPath);
+    await inspectUnsupportedContent(rootPath, base.oid, commonDirPath);
 
     const status = await inspectStatus(rootPath);
-    const worktreeRoot = await ensureAuthorizedDirectory(configuredRootInput);
+    const worktreeRoot = await ensureAuthorizedDirectory(configuredRootInput, {
+      create: createWorktreeRoot
+    });
     if (overlaps(worktreeRoot.path, rootPath)) {
       throw managerError('WORKTREE_ROOT_OVERLAP',
         '受管根与主仓库不得互相包含；请将 MINIMAP_WORKTREE_ROOT 配到仓库外');
     }
     const space = await probeWorktreeRoot(
-      worktreeRoot, worktreeRoot.identity, null, null
+      worktreeRoot, worktreeRoot.identity, null, null, { writeProbe }
     );
     if (requireClean && !status.clean) {
       throw managerError('WORKSPACE_NOT_CLEAN',
@@ -1086,7 +1240,17 @@ export function createWorktreeManager({
 
   async function inspectRepository({ mission, forcedBaseCommit = null } = {}) {
     if (!mission) throw managerError('MISSION_NOT_FOUND', 'Mission 不存在', {}, 404);
+    const projectId = mission.projectId ?? mission.project_id;
+    const missionId = mission.id ?? mission.missionId ?? mission.mission_id;
     const workspaceRoot = mission.workspaceRoot ?? mission.workspace_root;
+    if (typeof workspaceRoot !== 'string' || !path.isAbsolute(workspaceRoot)
+        || workspaceRoot.includes('\0') || !workspaceRoot.isWellFormed()) {
+      throw managerError('WORKSPACE_UNSAFE', '主工作区必须是有效的绝对路径');
+    }
+    requireRepositoryAuthorization({
+      projectId, missionId, repositoryPath: workspaceRoot,
+      action: 'inspect-repository'
+    });
     const baseCommitInput = forcedBaseCommit
       ?? mission.baseCommit ?? mission.base_commit ?? null;
     const rawBase = baseCommitInput === null || baseCommitInput === undefined
@@ -1139,7 +1303,13 @@ export function createWorktreeManager({
   }
 
   async function verifyExistingBinding(binding, mission) {
+    const projectId = binding.projectId ?? binding.project_id;
+    const missionId = binding.missionId ?? binding.mission_id;
     const rawWorkspaceRoot = mission.workspaceRoot ?? mission.workspace_root;
+    requireRepositoryAuthorization({
+      projectId, missionId, repositoryPath: rawWorkspaceRoot,
+      action: 'verify-binding'
+    });
     const normalized = await normalizeRepositoryRoot(rawWorkspaceRoot);
     if (!samePath(normalized.realPath, binding.repositoryRealPath)
         || !sameIdentity(normalized.identity, binding.repositoryIdentity)) {
@@ -1155,7 +1325,9 @@ export function createWorktreeManager({
       }
     }
     const inspected = await inspectGitIdentityAndRepository(rawWorkspaceRoot, {
-      forcedBaseCommit: binding.baseCommit
+      forcedBaseCommit: binding.baseCommit,
+      createWorktreeRoot: false,
+      writeProbe: false
     });
     if (!samePath(inspected.commonDirPath, binding.gitCommonDir)
         || !sameIdentity(inspected.commonIdentity, binding.gitCommonIdentity)) {
@@ -1277,6 +1449,10 @@ export function createWorktreeManager({
       canonicalWorkspaceRoot: preflight.binding.repositoryRealPath,
       enforce(uow, command, state) {
         const currentRoot = state.missionRaw.workspace_root;
+        requireRepositoryAuthorization({
+          projectId: command.projectId, missionId: command.missionId,
+          repositoryPath: currentRoot, action: `preflight_${phase}_commit`
+        });
         const expectedRoot = preflight.rawWorkspaceRoot
           ?? preflight.binding?.repositoryPath;
         if (!samePath(currentRoot, expectedRoot)
@@ -1390,7 +1566,22 @@ export function createWorktreeManager({
       'Task 没有对应批准 Workstream');
     const profileSnapshot = JSON.parse(run.profile_snapshot_json);
     const profileScope = normalizeStrictPermissionScope(profileSnapshot.permission_scope);
-    return { run, mission, task, plan, planBody, workstream, profileSnapshot, profileScope, binding };
+    let runPolicy;
+    try {
+      runPolicy = repository.getRunExecutionPolicy({
+        projectId, missionId, runId
+      });
+    } catch {
+      throw managerError('WORKTREE_BINDING_MISSING',
+        'execution Run 缺少可核验的绑定执行策略');
+    }
+    const runScope = normalizeStrictPermissionScope(
+      runPolicy?.policy?.permissionScope
+    );
+    return {
+      run, mission, task, plan, planBody, workstream,
+      profileSnapshot, profileScope, runPolicy, runScope, binding
+    };
   }
 
   function deriveRunWorkspacePlan(context) {
@@ -1423,7 +1614,7 @@ export function createWorktreeManager({
 
   function reserveOperation({
     projectId, missionId, runId = null, kind, actor, idempotencyKey, requestHash,
-    parameters, resourceKey = null, replayBuilder = null
+    parameters, resourceKey = null, replayBuilder = null, guard = null
   }) {
     return transaction(() => {
       const existing = getOperationByKey(projectId, missionId, kind, actor, idempotencyKey);
@@ -1460,6 +1651,17 @@ export function createWorktreeManager({
               operationId: active.id,
               state: active.state
             });
+        }
+      }
+      if (guard !== null) {
+        if (typeof guard !== 'function') {
+          throw managerError('INVALID_WORKTREE_INPUT',
+            'Worktree 资源仲裁回调无效', {}, 400);
+        }
+        const checked = guard();
+        if (checked && typeof checked.then === 'function') {
+          throw managerError('INVALID_WORKTREE_INPUT',
+            'Worktree 资源仲裁回调必须在事务内同步完成', {}, 400);
         }
       }
       const operationId = `wtop_${randomUUID().replaceAll('-', '')}`;
@@ -1598,6 +1800,86 @@ export function createWorktreeManager({
     };
   }
 
+  async function readOwnershipClaim(managed, operationId) {
+    const claimDirectory = path.join(path.resolve(dataDir), 'worktree-claims');
+    const claimPath = path.join(claimDirectory, `${hash(pathKey(managed.path))}.json`);
+    let raw;
+    try {
+      const info = await lstat(claimPath);
+      if (info.isSymbolicLink() || !info.isFile()) {
+        return { present: true, valid: false, reason: 'CLAIM_NOT_FILE' };
+      }
+      raw = await readFile(claimPath, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { present: false, valid: false };
+      return { present: true, valid: false, reason: 'CLAIM_UNREADABLE' };
+    }
+    let claim;
+    try { claim = JSON.parse(raw); }
+    catch { return { present: true, valid: false, reason: 'CLAIM_MALFORMED' }; }
+    const matches = claim?.schemaVersion === 1
+      && claim.operationId === operationId
+      && claim.projectId === managed.projectId
+      && claim.missionId === managed.missionId
+      && claim.runId === managed.runId
+      && samePath(claim.path, managed.path)
+      && claim.pathKey === managed.pathKey
+      && claim.branch === managed.branch
+      && claim.baseCommit === managed.baseCommit;
+    return {
+      present: true,
+      valid: matches,
+      path: claimPath,
+      ...(matches ? {} : { reason: 'CLAIM_OWNERSHIP_MISMATCH' })
+    };
+  }
+
+  async function ensureOwnershipClaim(managed, binding, operationId) {
+    const existing = await readOwnershipClaim(managed, operationId);
+    if (existing.present) return existing;
+    const claimDirectory = path.join(path.resolve(dataDir), 'worktree-claims');
+    await mkdir(claimDirectory, { recursive: true });
+    const directoryInfo = await lstat(claimDirectory);
+    if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()
+        || !samePath(await realpath(claimDirectory), claimDirectory)) {
+      throw managerError('WORKTREE_IDENTITY_MISMATCH',
+        'Worktree 所有权凭据目录无法安全访问');
+    }
+    const claimPath = path.join(claimDirectory, `${hash(pathKey(managed.path))}.json`);
+    const claim = {
+      schemaVersion: 1,
+      operationId,
+      projectId: managed.projectId,
+      missionId: managed.missionId,
+      runId: managed.runId,
+      path: managed.path,
+      pathKey: managed.pathKey,
+      branch: managed.branch,
+      baseCommit: managed.baseCommit,
+      repositoryIdentity: binding.repositoryIdentity,
+      worktreeRootIdentity: binding.worktreeRootIdentity,
+      createdAt: nowIso(clock)
+    };
+    let handle = null;
+    try {
+      handle = await open(claimPath, 'wx', 0o600);
+      await handle.writeFile(canonicalJson(claim), 'utf8');
+      await handle.sync();
+      return { present: true, valid: true, path: claimPath, created: true };
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        const race = await readOwnershipClaim(managed, operationId);
+        if (race.valid) return race;
+      }
+      throw managerError('WORKTREE_RECOVERY_REQUIRED',
+        '无法在创建 Worktree 前持久化本次操作的独立所有权凭据', {
+          cause: error?.code || 'CLAIM_WRITE_FAILED'
+        });
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+    }
+  }
+
   async function verifyCreatedWorktree(managed, binding) {
     const observation = await inspectFilesystemClaim({
       ...managed,
@@ -1620,6 +1902,11 @@ export function createWorktreeManager({
     purpose = 'access', requireActive = false, allowUnassignedIdentity = false
   } = {}) {
     if (!managed) throw managerError('WORKTREE_BINDING_MISSING', '没有受管 Worktree 记录');
+    requireRepositoryAuthorization({
+      projectId: binding.projectId, missionId: binding.missionId,
+      repositoryPath: binding.repositoryRealPath,
+      action: `worktree-${purpose}`
+    });
     if (requireActive && managed.state !== 'active') {
       throw managerError('WORKTREE_IDENTITY_MISMATCH',
         'Worktree 不在活动可写状态', { state: managed.state });
@@ -1754,6 +2041,9 @@ export function createWorktreeManager({
     positiveInteger(expectedVersion, 'expectedVersion');
     const owner = text(actor, 'actor', 256);
     const key = text(idempotencyKey, 'idempotencyKey', 256);
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'prepare-workspace'
+    });
     const initialRun = readRun(projectId, missionId, runId);
     if (initialRun.workspace_mode !== 'write'
         || initialRun.run_type !== 'execution') {
@@ -1835,6 +2125,7 @@ export function createWorktreeManager({
       throw managerError('RUN_VERSION_CONFLICT',
         'Run 状态、版本或工作区绑定已变化');
     }
+    await verifyExistingBinding(context.binding, context.mission);
     const reserved = reserveOperation({
       projectId, missionId, runId, kind: 'create_run', actor: owner,
       idempotencyKey: key, requestHash, parameters,
@@ -1889,7 +2180,10 @@ export function createWorktreeManager({
     try {
       const initialRepository = await inspectGitIdentityAndRepository(
         context.binding.repositoryRealPath,
-        { forcedBaseCommit: context.binding.baseCommit, requireClean: true }
+        {
+          forcedBaseCommit: context.binding.baseCommit, requireClean: true,
+          createWorktreeRoot: false, writeProbe: false
+        }
       );
       const mainBefore = {
         head: initialRepository.currentHead,
@@ -1908,13 +2202,23 @@ export function createWorktreeManager({
             pathState: claim.pathState
           });
       }
-      if (claim.pathState === 'missing' && claim.branchExists) {
-        throw managerError('WORKTREE_BRANCH_CONFLICT',
-          '派生 branch 已存在，拒绝复用或覆盖');
-      }
-      if (claim.pathState === 'directory' && !claim.registered) {
+      const existingOwnership = await readOwnershipClaim(managed, operation.id);
+      if (!existingOwnership.present && claim.pathState !== 'missing') {
         throw managerError('WORKTREE_PATH_CONFLICT',
-          '派生 Worktree 路径已存在但未登记为当前仓库 Worktree');
+          '派生 Worktree 路径已存在，但没有属于本次操作的先决所有权凭据');
+      }
+      if (!existingOwnership.present && claim.branchExists) {
+        throw managerError('WORKTREE_BRANCH_CONFLICT',
+          '派生 branch 已存在，但没有属于本次操作的先决所有权凭据');
+      }
+      const ownership = existingOwnership.present
+        ? existingOwnership
+        : await ensureOwnershipClaim(managed, context.binding, operation.id);
+      if (!ownership.valid) {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '目标 Worktree 已存在，但缺少属于本次操作的先决所有权凭据', {
+            reason: ownership.reason || 'CLAIM_OWNERSHIP_MISMATCH'
+          });
       }
       if (claim.pathState === 'missing' && !claim.branchExists) {
         gitAttempted = true;
@@ -1936,7 +2240,10 @@ export function createWorktreeManager({
       }
       const mainAfter = await inspectGitIdentityAndRepository(
         context.binding.repositoryRealPath,
-        { forcedBaseCommit: context.binding.baseCommit, requireClean: true }
+        {
+          forcedBaseCommit: context.binding.baseCommit, requireClean: true,
+          createWorktreeRoot: false, writeProbe: false
+        }
       );
       if (mainAfter.currentHead !== mainBefore.head
           || mainAfter.currentBranch !== mainBefore.branch
@@ -1947,6 +2254,11 @@ export function createWorktreeManager({
       }
       completeEffect = true;
       const receipt = transaction(() => {
+        requireRepositoryAuthorization({
+          projectId, missionId,
+          repositoryPath: context.binding.repositoryRealPath,
+          action: 'prepare-workspace-commit'
+        });
         const currentOperation = getOperationById(operation.id);
         if (currentOperation.state === 'committed') {
           return { ...currentOperation.evidence.receipt, replayed: false };
@@ -2131,6 +2443,9 @@ export function createWorktreeManager({
     positiveInteger(expectedVersion, 'expectedVersion');
     const owner = text(actor, 'actor', 256);
     const key = text(idempotencyKey, 'idempotencyKey', 256);
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'record-read-only-access'
+    });
     const run = readRun(projectId, missionId, runId);
     const binding = getBinding(projectId, missionId);
     if (!binding) {
@@ -2139,10 +2454,6 @@ export function createWorktreeManager({
     }
     if (run.workspace_mode !== 'read_only') {
       throw managerError('WORKSPACE_UNSAFE', '写 Run 必须创建独立 Worktree，不能降级为只读访问');
-    }
-    if (Number(run.version) !== expectedVersion
-        || run.worktree_path !== null || run.state !== 'pending') {
-      throw managerError('RUN_VERSION_CONFLICT', '只读 Run 状态或版本已变化');
     }
     const profileSnapshot = JSON.parse(run.profile_snapshot_json);
     const profileScope = normalizeStrictPermissionScope(
@@ -2167,6 +2478,10 @@ export function createWorktreeManager({
       operation:'prepare-read-only', requestHash
     });
     if (existingCommand) return existingCommand;
+    if (Number(run.version) !== expectedVersion
+        || run.worktree_path !== null || run.state !== 'pending') {
+      throw managerError('RUN_VERSION_CONFLICT', '只读 Run 状态或版本已变化');
+    }
     const reserved = reserveOperation({
       projectId, missionId, runId, kind: 'read_only_access', actor: owner,
       idempotencyKey: key, requestHash, parameters,
@@ -2179,13 +2494,22 @@ export function createWorktreeManager({
     try {
       const inspected = await inspectGitIdentityAndRepository(
         binding.repositoryRealPath,
-        { forcedBaseCommit: binding.baseCommit, requireClean: true }
+        {
+          forcedBaseCommit: binding.baseCommit, requireClean: true,
+          createWorktreeRoot: false, writeProbe: false
+        }
       );
       return transaction(() => {
+        requireRepositoryAuthorization({
+          projectId, missionId,
+          repositoryPath: binding.repositoryRealPath,
+          action: 'record-read-only-access-commit'
+        });
         const now = nowIso(clock);
         const receipt = {
           runId, operationId: operation.id, root: inspected.repositoryRoot.realPath,
           rootIdentity: inspected.repositoryRoot.identity, mode: 'read_only',
+          expectedVersion,
           tools: profileScope.tools,
           readScope: profileScope.read,
           writeScope: [], networkMode: profileScope.network.mode,
@@ -2228,6 +2552,9 @@ export function createWorktreeManager({
     projectId, missionId, runId, purpose = 'access', requireClean = false,
     expectedHead = null, requireActive = false
   }) {
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: `verify-run-${purpose}`
+    });
     const run = readRun(projectId, missionId, runId);
     const binding = getBinding(projectId, missionId);
     if (!binding) throw managerError('WORKTREE_BINDING_MISSING',
@@ -2243,10 +2570,19 @@ export function createWorktreeManager({
       }
       const inspected = await inspectGitIdentityAndRepository(
         binding.repositoryRealPath,
-        { forcedBaseCommit: binding.baseCommit, requireClean }
+        {
+          forcedBaseCommit: binding.baseCommit, requireClean,
+          createWorktreeRoot: false, writeProbe: false
+        }
       );
-      if (!samePath(inspected.commonDirPath, binding.gitCommonDir)) {
+      if (!samePath(inspected.commonDirPath, binding.gitCommonDir)
+          || !sameIdentity(inspected.commonIdentity, binding.gitCommonIdentity)) {
         throw managerError('WORKTREE_IDENTITY_MISMATCH', '只读 Run common-dir 身份变化');
+      }
+      if (!samePath(inspected.worktreeRoot.path, binding.worktreeRoot)
+          || !sameIdentity(inspected.worktreeRoot.identity,
+            binding.worktreeRootIdentity)) {
+        throw managerError('WORKTREE_IDENTITY_MISMATCH', '只读 Run 受管根身份变化');
       }
       return {
         valid: true,
@@ -2303,7 +2639,9 @@ export function createWorktreeManager({
     };
   }
 
-  function pathViolations(paths,{ authorizedWrite, forbidden, sensitive }) {
+  function pathViolations(paths,{
+    authorizedWriteSets, forbidden, sensitive
+  }) {
     const scope = [];
     const sensitiveMatches = [];
     const forbiddenMatches = [];
@@ -2322,7 +2660,7 @@ export function createWorktreeManager({
       if (matchesAny(relative, sensitive)) {
         sensitiveMatches.push(relative);
       }
-      if (!matchesAny(relative, authorizedWrite)) {
+      if (authorizedWriteSets.some(scopes => !matchesAny(relative, scopes))) {
         scope.push({ path: relative, reason: 'OUTSIDE_WRITE_SCOPE' });
       }
     }
@@ -2386,6 +2724,74 @@ export function createWorktreeManager({
     };
   }
 
+  async function inspectCommitTree(workspacePath, oid) {
+    const result = await gitRuntime.run([
+      'ls-tree', '-r', '-z', oid
+    ], { cwd: workspacePath });
+    const parsed = parseLsTree(result.stdout);
+    if (parsed.malformed) {
+      throw managerError('SNAPSHOT_INVALID', 'Git 树列表输出无法解析');
+    }
+    if (parsed.entries.length > MAX_SNAPSHOT_FILES) {
+      throw managerError('SNAPSHOT_INVALID', 'Git 树文件数超过安全上限', {
+        count: parsed.entries.length,
+        limit: MAX_SNAPSHOT_FILES
+      });
+    }
+    return {
+      oid,
+      entries: parsed.entries,
+      byPath: new Map(parsed.entries.map(entry => [entry.path, entry]))
+    };
+  }
+
+  function collectPathPolicyViolations(paths, context) {
+    return pathViolations(paths, {
+      authorizedWriteSets: [
+        context.workstream.write_scope || [],
+        context.profileScope.write || [],
+        context.runScope.write || []
+      ],
+      forbidden: forbiddenPatterns,
+      sensitive: sensitivePatterns
+    });
+  }
+
+  function collectTreeSecurityViolations(entries) {
+    const forbidden = [];
+    const sensitive = [];
+    for (const entry of entries) {
+      let relative;
+      try { relative = validateRelativeAgentPath(entry.path); }
+      catch { continue; }
+      if (matchesAny(relative, forbiddenPatterns)) {
+        forbidden.push(relative);
+      } else if (matchesAny(relative, sensitivePatterns)) {
+        sensitive.push(relative);
+      }
+    }
+    return { forbidden, sensitive };
+  }
+
+  function collectModeViolations(entries) {
+    const violations = [];
+    const seen = new Set();
+    for (const entry of entries) {
+      if (entry.mode === '100644' || entry.mode === '100755') continue;
+      const key = `${entry.path}\0${entry.mode}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const reason = entry.mode === '120000' ? 'SYMLINK'
+        : entry.mode === '160000' ? 'GITLINK' : 'UNSUPPORTED_MODE';
+      violations.push({
+        path: entry.path,
+        mode: entry.mode,
+        reason
+      });
+    }
+    return violations;
+  }
+
   async function captureSnapshots({
     projectId, missionId, runId, phase, actor, idempotencyKey
   }) {
@@ -2409,7 +2815,11 @@ export function createWorktreeManager({
     const scopeViolations = [];
     const sensitiveViolations = [];
     const forbiddenViolations = [];
+    const modeViolations = [];
     let emptyCommit = false;
+    let currentTree = linear
+      ? await inspectCommitTree(managed.path, linear && head !== base ? base : head)
+      : await inspectCommitTree(managed.path, head);
     if (linear && head !== base) {
       const listed = await gitRuntime.run([
         'rev-list', '--reverse', '--parents', head, `^${base}`
@@ -2451,17 +2861,28 @@ export function createWorktreeManager({
           changedPaths.push(change.path);
           if (change.originalPath) changedPaths.push(change.originalPath);
         }
-        const violations = pathViolations(changedPaths, {
-          authorizedWrite: context.workstream.write_scope,
-          forbidden: forbiddenPatterns,
-          sensitive: sensitivePatterns
-        });
+        const nextTree = await inspectCommitTree(managed.path, oid);
+        for (const change of diff.changes) {
+          change.modes = {
+            before: currentTree.byPath.get(change.originalPath || change.path)?.mode
+              ?? null,
+            after: nextTree.byPath.get(change.path)?.mode ?? null
+          };
+        }
+        const violations = collectPathPolicyViolations(changedPaths, context);
         for (const issue of violations.scope) scopeViolations.push({ commit: oid, ...issue });
         for (const pathValue of violations.sensitive) {
           sensitiveViolations.push({ commit: oid, path: pathValue });
         }
         for (const pathValue of violations.forbidden) {
           forbiddenViolations.push({ commit: oid, path: pathValue });
+        }
+        const pathModes = changedPaths.flatMap(pathValue => [
+          currentTree.byPath.get(pathValue),
+          nextTree.byPath.get(pathValue)
+        ]).filter(Boolean);
+        for (const issue of collectModeViolations(pathModes)) {
+          modeViolations.push({ commit: oid, ...issue });
         }
         commits.push({
           sequence: commits.length + 1,
@@ -2473,6 +2894,7 @@ export function createWorktreeManager({
           diffStat: diff
         });
         expectedParent = oid;
+        currentTree = nextTree;
       }
       if (expectedParent !== head) {
         throw managerError('SNAPSHOT_INVALID',
@@ -2480,6 +2902,16 @@ export function createWorktreeManager({
       }
     } else if (linear && head === base) {
       commits = [];
+    }
+    const finalTreeSecurity = collectTreeSecurityViolations(currentTree.entries);
+    for (const pathValue of finalTreeSecurity.forbidden) {
+      forbiddenViolations.push({ finalTree: true, path: pathValue });
+    }
+    for (const pathValue of finalTreeSecurity.sensitive) {
+      sensitiveViolations.push({ finalTree: true, path: pathValue });
+    }
+    for (const issue of collectModeViolations(currentTree.entries)) {
+      modeViolations.push({ finalTree: true, ...issue });
     }
     const committed = linear
       ? await gitDiffEvidence(managed.path, base, head)
@@ -2551,12 +2983,14 @@ export function createWorktreeManager({
     const truncated = status.truncated || finalDiff.index.truncated
       || finalDiff.worktree.truncated || committed.truncated;
     const violations = scopeViolations.length || sensitiveViolations.length
-      || forbiddenViolations.length;
+      || forbiddenViolations.length || modeViolations.length;
     let reasonCode;
     if (!linear) reasonCode = 'BASE_NOT_ANCESTOR';
     else if (truncated) reasonCode = 'EVIDENCE_TRUNCATED';
-    else if (violations) reasonCode = sensitiveViolations.length ? 'SENSITIVE_PATH'
-      : forbiddenViolations.length ? 'FORBIDDEN_PATH' : 'SCOPE_VIOLATION';
+    else if (forbiddenViolations.length) reasonCode = 'FORBIDDEN_PATH';
+    else if (sensitiveViolations.length) reasonCode = 'SENSITIVE_PATH';
+    else if (modeViolations.length) reasonCode = 'UNSUPPORTED_FILE_MODE';
+    else if (scopeViolations.length) reasonCode = 'SCOPE_VIOLATION';
     else if (emptyCommit) reasonCode = 'EMPTY_COMMIT';
     else if (!status.clean) reasonCode = 'DIRTY_WORKTREE';
     else if (commits.length === 0) reasonCode = 'NO_COMMITTED_DELIVERY';
@@ -2595,12 +3029,19 @@ export function createWorktreeManager({
       scopeCheck: {
         passed: scopeViolations.length === 0 && forbiddenViolations.length === 0,
         authorizedWrite: workstream.write_scope,
+        profileWrite: context.profileScope.write,
+        runWrite: context.runScope.write,
         violations: scopeViolations.slice(0, 256),
         forbiddenViolations: forbiddenViolations.slice(0, 256)
       },
       sensitiveCheck: {
         passed: sensitiveViolations.length === 0,
+        scope: 'commits_and_final_tree',
         violations: sensitiveViolations.slice(0, 256)
+      },
+      modeCheck: {
+        passed: modeViolations.length === 0,
+        violations: modeViolations.slice(0, 256)
       },
       delivery: {
         eligible: deliverable,
@@ -2678,6 +3119,9 @@ export function createWorktreeManager({
     const owner = text(actor, 'actor', 256);
     const key = text(idempotencyKey, 'idempotencyKey', 256);
     const requestedPhase = phase === 'observation' ? 'observation' : 'final';
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: `record-${requestedPhase}-snapshot`
+    });
     const run = readRun(projectId, missionId, runId);
     const dispatch = db.prepare('SELECT * FROM run_dispatches WHERE run_id=?').get(runId);
     if (requestedPhase === 'final') {
@@ -2712,10 +3156,28 @@ export function createWorktreeManager({
           operationId: prior.id, state: prior.state
         });
     }
+    let existingFinalSnapshot = false;
+    if (requestedPhase === 'final') {
+      const existingFinals = db.prepare(`SELECT * FROM run_snapshots
+        WHERE project_id=? AND mission_id=? AND run_id=?
+          AND attempt=? AND generation=? AND phase='final'
+        ORDER BY created_at,id`).all(
+        projectId, missionId, runId, run.attempt, run.lease_generation
+      );
+      if (existingFinals.length > 1) {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '当前 Attempt 存在多个最终快照，无法唯一认定结束证据');
+      }
+      existingFinalSnapshot = existingFinals.length === 1;
+    }
     const captured = await captureSnapshots({
       projectId, missionId, runId, phase: requestedPhase,
       actor: owner, idempotencyKey: key
     });
+    if (existingFinalSnapshot && captured.deliverable) {
+      throw managerError('SNAPSHOT_INVALID',
+        '当前 Attempt 已有不可变最终快照，不能以新幂等键重新冻结可交付证据');
+    }
     const effectiveDeliverable = requestedPhase === 'final'
       && captured.deliverable;
     const effectiveReason = requestedPhase === 'observation'
@@ -2724,6 +3186,13 @@ export function createWorktreeManager({
       const existingOperation = prior
         ? getOperationById(prior.id)
         : null;
+      requireRepositoryAuthorization({
+        projectId, missionId,
+        repositoryPath: captured.managed
+          ? getBinding(projectId, missionId).repositoryRealPath
+          : '',
+        action: 'record-snapshot-commit'
+      });
       if (existingOperation?.state === 'committed') {
         return { ...existingOperation.evidence.receipt, replayed: true };
       }
@@ -2837,6 +3306,9 @@ export function createWorktreeManager({
     projectId, missionId, runId, attempt, generation,
     verificationId, outcome
   }) {
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'mark-snapshot-verified'
+    });
     if (!['passed', 'failed'].includes(outcome)) {
       throw managerError('SNAPSHOT_INVALID', '验证 outcome 无效');
     }
@@ -2868,6 +3340,11 @@ export function createWorktreeManager({
         '独立验证回调期间 Worktree 状态发生变化，快照已过期');
     }
     return transaction(() => {
+      requireRepositoryAuthorization({
+        projectId, missionId,
+        repositoryPath: binding?.repositoryRealPath || '',
+        action: 'mark-snapshot-verified-commit'
+      });
       const now = nowIso(clock);
       const updated = db.prepare(`UPDATE run_snapshots SET
         verification_status=?,verification_id=?,verified_at=?
@@ -2901,6 +3378,14 @@ export function createWorktreeManager({
   }
 
   function getSnapshot({ projectId, missionId, snapshotId }) {
+    const binding = getBinding(projectId, missionId);
+    if (binding) {
+      requireRepositoryAuthorization({
+        projectId, missionId,
+        repositoryPath: binding.repositoryRealPath,
+        action: 'read-snapshot'
+      });
+    }
     const row = db.prepare(`SELECT * FROM run_snapshots
       WHERE project_id=? AND mission_id=? AND id=?`).get(
       projectId, missionId, text(snapshotId, 'snapshotId', 256)
@@ -2931,6 +3416,33 @@ export function createWorktreeManager({
     };
   }
 
+  function getFinalSnapshot({
+    projectId, missionId, runId, attempt = null, generation = null
+  }) {
+    const clauses = [
+      'project_id=?', 'mission_id=?', 'run_id=?', "phase='final'"
+    ];
+    const args = [projectId, missionId, runId];
+    if (attempt !== null) {
+      clauses.push('attempt=?');
+      args.push(positiveInteger(attempt, 'attempt'));
+    }
+    if (generation !== null) {
+      clauses.push('generation=?');
+      args.push(positiveInteger(generation, 'generation', 0));
+    }
+    const rows = db.prepare(`SELECT id FROM run_snapshots
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY created_at,id`).all(...args);
+    if (rows.length > 1) {
+      throw managerError('WORKTREE_RECOVERY_REQUIRED',
+        'Run Attempt 存在多个最终快照，无法唯一绑定验证证据');
+    }
+    return rows.length
+      ? getSnapshot({ projectId, missionId, snapshotId: rows[0].id })
+      : null;
+  }
+
   async function verifySnapshotFresh({
     projectId, missionId, snapshotId, requireClean = false
   }) {
@@ -2953,9 +3465,87 @@ export function createWorktreeManager({
     return { snapshot, live };
   }
 
+  async function deliveryContentProblem(context, workspacePath, base, head) {
+    const ancestor = await gitRuntime.run([
+      'merge-base', '--is-ancestor', base, head
+    ], { cwd: workspacePath, allowNonZero: true });
+    if (![0, 1].includes(ancestor.exitCode)) {
+      return { reason: 'ANCESTRY_UNKNOWN', count: 1 };
+    }
+    if (ancestor.exitCode === 1) {
+      return { reason: 'BASE_NOT_ANCESTOR', count: 1 };
+    }
+    let forbidden = 0;
+    let sensitive = 0;
+    let modes = 0;
+    let scope = 0;
+    let currentTree = await inspectCommitTree(workspacePath, base);
+    if (head !== base) {
+      const listed = await gitRuntime.run([
+        'rev-list', '--reverse', '--parents', head, `^${base}`
+      ], { cwd: workspacePath });
+      const rows = listed.stdout.toString('utf8').split(/\r?\n/).filter(Boolean);
+      if (rows.length > MAX_COMMITS) {
+        return { reason: 'COMMIT_LIMIT', count: rows.length };
+      }
+      let expectedParent = base;
+      for (const row of rows) {
+        const parts = row.trim().split(/\s+/);
+        const oid = parts[0];
+        const parents = parts.slice(1);
+        if (!HASH_PATTERN.test(oid) || parents.length !== 1
+            || parents[0] !== expectedParent) {
+          return { reason: 'NON_LINEAR_HISTORY', count: 1 };
+        }
+        const diff = await gitDiffEvidence(workspacePath, expectedParent, oid);
+        if (diff.truncated) {
+          return { reason: 'DIFF_TRUNCATED', count: 1 };
+        }
+        const changedPaths = diff.changes.flatMap(change =>
+          change.originalPath
+            ? [change.path, change.originalPath]
+            : [change.path]);
+        const policy = collectPathPolicyViolations(changedPaths, context);
+        scope += policy.scope.length;
+        forbidden += policy.forbidden.length;
+        sensitive += policy.sensitive.length;
+        const nextTree = await inspectCommitTree(workspacePath, oid);
+        const pathModes = changedPaths.flatMap(pathValue => [
+          currentTree.byPath.get(pathValue),
+          nextTree.byPath.get(pathValue)
+        ]).filter(Boolean);
+        modes += collectModeViolations(pathModes).length;
+        currentTree = nextTree;
+        expectedParent = oid;
+      }
+      if (expectedParent !== head) {
+        return { reason: 'HEAD_NOT_REACHED', count: 1 };
+      }
+    }
+    const finalSecurity = collectTreeSecurityViolations(currentTree.entries);
+    forbidden += finalSecurity.forbidden.length;
+    sensitive += finalSecurity.sensitive.length;
+    modes += collectModeViolations(currentTree.entries).length;
+    if (forbidden || sensitive || modes || scope) {
+      return {
+        reason: forbidden ? 'FORBIDDEN_PATH'
+          : sensitive ? 'SENSITIVE_PATH'
+            : modes ? 'UNSUPPORTED_FILE_MODE' : 'SCOPE_VIOLATION',
+        forbidden,
+        sensitive,
+        modes,
+        scope
+      };
+    }
+    return null;
+  }
+
   async function assertDeliverableRun({
     projectId, missionId, runId, requireCleanCurrent = true
   }) {
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'assert-deliverable-run'
+    });
     const run = readRun(projectId, missionId, runId);
     if (run.state !== 'completed') {
       throw managerError('INTEGRATION_INPUT_INVALID',
@@ -2986,6 +3576,20 @@ export function createWorktreeManager({
       throw managerError('WORKTREE_NOT_CLEAN',
         '交付快照之后 Worktree 又发生变化，禁止消费过期证据');
     }
+    const contentProblem = await deliveryContentProblem(
+      resolveRunContext(projectId, missionId, runId),
+      live.path, snapshot.base_commit, snapshot.head_commit
+    );
+    if (contentProblem) {
+      throw managerError('INTEGRATION_INPUT_INVALID',
+        '交付快照的实际提交树未通过当前范围、敏感路径或 Git 模式复核', {
+          reason: contentProblem.reason,
+          forbidden: contentProblem.forbidden ?? 0,
+          sensitive: contentProblem.sensitive ?? 0,
+          modes: contentProblem.modes ?? 0,
+          scope: contentProblem.scope ?? 0
+        });
+    }
     return {
       runId,
       snapshotId: snapshot.id,
@@ -3000,11 +3604,21 @@ export function createWorktreeManager({
   }
 
   async function deleteBranchCas(binding, managed, expectedHead) {
+    const exists = await gitRuntime.run([
+      'show-ref', '--verify', '--quiet', `refs/heads/${managed.branch}`
+    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
+    if (exists.exitCode === 1) return { deleted: false, alreadyMissing: true };
+    if (!exists.ok) {
+      throw managerError('GIT_COMMAND_FAILED',
+        '无法确认待清理 branch 是否存在，不把任意 Git 错误视为不存在');
+    }
     const current = await gitRuntime.run([
-      'rev-parse', '--verify', `refs/heads/${managed.branch}`
+      'show-ref', '--hash', `refs/heads/${managed.branch}`
     ], { cwd: binding.repositoryRealPath, allowNonZero: true });
     if (current.exitCode === 1) return { deleted: false, alreadyMissing: true };
-    if (!current.ok) throw managerError('GIT_COMMAND_FAILED', '无法读取待清理 branch');
+    if (!current.ok) {
+      throw managerError('GIT_COMMAND_FAILED', '无法读取待清理 branch 的当前 OID');
+    }
     const oid = current.stdout.toString('utf8').trim().toLowerCase();
     if (oid !== expectedHead) {
       throw managerError('WORKTREE_NOT_CLEAN',
@@ -3016,7 +3630,7 @@ export function createWorktreeManager({
     return { deleted: true, alreadyMissing: false };
   }
 
-  function cleanupDecision({ projectId, missionId, decisionId }) {
+  function cleanupDecision({ projectId, missionId, decisionId, managed }) {
     const row = db.prepare(`SELECT * FROM human_decisions
       WHERE project_id=? AND mission_id=? AND id=?
         AND type IN ('final_acceptance','synthesis_exception')
@@ -3026,7 +3640,273 @@ export function createWorktreeManager({
     let resolution;
     try { resolution = JSON.parse(row.resolution_json || '{}'); }
     catch { throw managerError('WORKTREE_CLEANUP_UNAVAILABLE', '清理依据内容损坏'); }
-    return { decision: row, resolution };
+    if (!isJsonObject(resolution)) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理依据必须是结构化处置记录');
+    }
+    if (!Array.isArray(resolution.workspaceIds)
+        || resolution.workspaceIds.length === 0
+        || resolution.workspaceIds.length > 64
+        || resolution.workspaceIds.some(id =>
+          typeof id !== 'string' || !id || id.length > 256)
+        || new Set(resolution.workspaceIds).size !== resolution.workspaceIds.length
+        || !resolution.workspaceIds.includes(managed.id)) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '验收 Decision 必须明确列出本次清理的 Worktree，缺失目标集合不能解释为全部');
+    }
+    if (typeof resolution.reason !== 'string' || !resolution.reason.trim()) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 缺少明确的处置理由');
+    }
+    if (row.type === 'synthesis_exception'
+        && resolution.allowWorkspaceCleanup !== true) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '仅豁免交付条件的 synthesis_exception 不自动授权删除 Worktree');
+    }
+    if (resolution.projectId !== undefined
+        && resolution.projectId !== projectId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的 Project 绑定不一致');
+    }
+    if (resolution.missionId !== undefined
+        && resolution.missionId !== missionId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的 Mission 绑定不一致');
+    }
+    if (resolution.planId !== undefined
+        && resolution.planId !== managed.planId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的 Plan 绑定与目标资源不一致');
+    }
+    if (resolution.taskId !== undefined
+        && resolution.taskId !== managed.taskId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的 Task 绑定与目标资源不一致');
+    }
+    if (resolution.runId !== undefined
+        && resolution.runId !== managed.runId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的 Run 绑定与目标资源不一致');
+    }
+    if (resolution.attempt !== undefined
+        && resolution.attempt !== managed.attempt) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的 Attempt 绑定与目标资源不一致');
+    }
+    const expectedVersion = resolution.workspaceVersions?.[managed.id]
+      ?? resolution.expectedHeads?.[managed.id]
+      ?? resolution.expectedHead
+      ?? null;
+    if (expectedVersion !== null
+        && (typeof expectedVersion !== 'string'
+          || !HASH_PATTERN.test(expectedVersion))) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的预期版本 OID 无效');
+    }
+    return { decision: row, resolution, expectedVersion };
+  }
+
+  async function inspectBranchForCleanup(binding, branch) {
+    if (!isSafeBranchName(branch)) {
+      throw managerError('WORKSPACE_UNSAFE', '待清理 branch 名称无效');
+    }
+    const exists = await gitRuntime.run([
+      'show-ref', '--verify', '--quiet', `refs/heads/${branch}`
+    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
+    if (exists.exitCode === 1) return { exists: false, oid: null };
+    if (!exists.ok) {
+      throw managerError('GIT_COMMAND_FAILED',
+        '无法确认待清理 branch 是否存在，不把任意 Git 错误视为不存在');
+    }
+    const current = await gitRuntime.run([
+      'show-ref', '--hash', `refs/heads/${branch}`
+    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
+    if (current.exitCode === 1) return { exists: false, oid: null };
+    if (!current.ok) {
+      throw managerError('GIT_COMMAND_FAILED', '无法读取待清理 branch 的当前 OID');
+    }
+    const oid = current.stdout.toString('utf8').trim().toLowerCase();
+    if (!HASH_PATTERN.test(oid)) {
+      throw managerError('GIT_COMMAND_FAILED', 'Git 返回了无效的 branch OID');
+    }
+    return { exists: true, oid };
+  }
+
+  function cleanupOperationLease(operationId, lease) {
+    const row = db.prepare(`SELECT state,lease_owner,lease_generation,
+        lease_expires_at,evidence_json FROM worktree_operations WHERE id=?`).get(
+      operationId
+    );
+    const now = nowIso(clock);
+    if (!row || !['reserved','git_applied'].includes(row.state)
+        || row.lease_owner !== lease.owner
+        || Number(row.lease_generation) !== Number(lease.generation)
+        || !row.lease_expires_at || row.lease_expires_at <= now) {
+      throw managerError('WORKTREE_RECOVERY_REQUIRED',
+        '清理操作租约、所有者或代际已经失效', { operationId });
+    }
+    let evidence;
+    try { evidence = JSON.parse(row.evidence_json || '{}'); }
+    catch { throw managerError('WORKTREE_RECOVERY_REQUIRED',
+      '清理操作证据损坏', { operationId }); }
+    return evidence;
+  }
+
+  function writeCleanupProgress(operationId, lease, progress) {
+    return transaction(() => {
+      const operation = getOperationById(operationId);
+      const binding = getBinding(operation.projectId, operation.missionId);
+      requireRepositoryAuthorization({
+        projectId: operation.projectId, missionId: operation.missionId,
+        repositoryPath: binding?.repositoryRealPath || '',
+        action: 'cleanup-workspace-progress'
+      });
+      const existing = cleanupOperationLease(operationId, lease);
+      const now = nowIso(clock);
+      const next = {
+        ...existing,
+        cleanupProgress: {
+          ...progress,
+          updatedAt: now
+        }
+      };
+      const updated = db.prepare(`UPDATE worktree_operations SET evidence_json=?,
+        updated_at=? WHERE id=? AND lease_owner=? AND lease_generation=?
+        AND state IN ('reserved','git_applied')`).run(
+        canonicalJson(next), now, operationId, lease.owner, lease.generation
+      );
+      if (updated.changes !== 1) {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '清理进度提交前操作租约发生变化');
+      }
+      return next.cleanupProgress;
+    });
+  }
+
+  function completeCleanupOperation({
+    operation, lease, managed, decisionId, receipt, requestId
+  }) {
+    return transaction(() => {
+      const binding = getBinding(managed.projectId, managed.missionId);
+      requireRepositoryAuthorization({
+        projectId: managed.projectId, missionId: managed.missionId,
+        repositoryPath: binding?.repositoryRealPath || '',
+        action: 'cleanup-workspace-commit'
+      });
+      const evidence = cleanupOperationLease(operation.id, lease);
+      const now = nowIso(clock);
+      const updatedManaged = db.prepare(`UPDATE managed_worktrees
+        SET state='cleaned',cleanup_operation_id=?,updated_at=?
+        WHERE id=? AND state IN ('active','snapshot_ready','preserved','manual')`).run(
+        operation.id, now, managed.id
+      );
+      if (updatedManaged.changes !== 1) {
+        const current = db.prepare('SELECT state FROM managed_worktrees WHERE id=?')
+          .get(managed.id);
+        if (current?.state !== 'cleaned') {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '清理效果已完成，但 Worktree 状态无法原子推进', {
+              workspaceId: managed.id, state: current?.state ?? null
+            });
+        }
+      }
+      const updatedOperation = db.prepare(`UPDATE worktree_operations
+        SET state='committed',evidence_json=?,lease_owner=NULL,
+          lease_expires_at=NULL,updated_at=?
+        WHERE id=? AND lease_owner=? AND lease_generation=?
+          AND state IN ('reserved','git_applied')`).run(
+        canonicalJson({
+          ...evidence,
+          cleanupProgress: {
+            ...(evidence.cleanupProgress || {}),
+            stage: 'completed'
+          },
+          receipt
+        }), now, operation.id, lease.owner, lease.generation
+      );
+      if (updatedOperation.changes !== 1) {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '清理完成提交前操作租约发生变化');
+      }
+      appendRunEvent({
+        id: `wt_clean_${hash(operation.id).slice(0, 32)}`,
+        projectId: managed.projectId, missionId: managed.missionId,
+        runId: managed.runId, type: 'worktree.cleaned',
+        summary: '按显式验收依据安全清理受管 Worktree',
+        payload: {
+          workspaceId: managed.id,
+          decisionId,
+          pathRemoved: true,
+          branchDeleted: receipt.branchDeleted,
+          branchPreserved: receipt.branchPreserved
+        },
+        requestId
+      });
+      return receipt;
+    });
+  }
+
+  function assertNoIntegrationOccupiesSource(projectId, missionId, workspaceId) {
+    const operations = db.prepare(`SELECT id,parameters_json FROM worktree_operations
+      WHERE project_id=? AND mission_id=?
+        AND operation_kind IN ('integration','rollback','recover')
+        AND state IN ('reserved','git_applied')
+      ORDER BY created_at,id`).all(projectId, missionId);
+    for (const operation of operations) {
+      let parameters;
+      try { parameters = JSON.parse(operation.parameters_json || '{}'); }
+      catch { parameters = null; }
+      if (!parameters) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '存在无法解析的活动 Integration 占用记录，拒绝清理', {
+            operationId: operation.id
+          });
+      }
+      if (Array.isArray(parameters.sourceWorkspaceIds)
+          && parameters.sourceWorkspaceIds.includes(workspaceId)) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '目标 Worktree 被活动 Integration 操作占用', {
+            operationId: operation.id
+          });
+      }
+    }
+    const bindings = db.prepare(`SELECT id,state,evidence_json FROM integration_bindings
+      WHERE project_id=? AND mission_id=? AND state <> 'superseded'
+      ORDER BY created_at,id`).all(projectId, missionId);
+    for (const item of bindings) {
+      let evidence;
+      try { evidence = JSON.parse(item.evidence_json || '{}'); }
+      catch {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '存在无法解析的 Integration 源占用记录，拒绝清理', {
+            integrationId: item.id
+          });
+      }
+      if (Array.isArray(evidence.sourceWorkspaceIds)
+          && evidence.sourceWorkspaceIds.includes(workspaceId)) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '目标 Worktree 仍登记为 Integration 源引用', {
+            integrationId: item.id,
+            state: item.state
+          });
+      }
+    }
+  }
+
+  function assertCleanupActorAuthorized(projectId, actor) {
+    const project = db.prepare('SELECT owner FROM projects WHERE id=?').get(projectId);
+    if (!project) {
+      throw managerError('PROJECT_NOT_FOUND', '项目不存在', {}, 404);
+    }
+    if (project.owner === actor) return true;
+    const membership = db.prepare(`SELECT role,status FROM memberships
+      WHERE project_id=? AND subject_id=?`).get(projectId, actor);
+    if (!membership || membership.status !== 'active'
+        || !['manager','admin'].includes(membership.role)) {
+      throw managerError('PERMISSION_DENIED',
+        '只有当前有权管理者可以显式清理 Worktree', {}, 403);
+    }
+    return true;
   }
 
   async function cleanupWorkspace({
@@ -3039,14 +3919,52 @@ export function createWorktreeManager({
     text(decisionId, 'decisionId', 256);
     const owner = text(actor, 'actor', 256);
     const key = text(idempotencyKey, 'idempotencyKey', 256);
+    await assertMissionRepositoryAuthorized({
+      projectId, missionId, action: 'cleanup-workspace'
+    });
+    assertCleanupActorAuthorized(projectId, owner);
     const managed = getManagedById(workspaceId, projectId, missionId);
     if (!managed) throw managerError('WORKTREE_BINDING_MISSING', 'Worktree 不存在');
-    const { resolution } = cleanupDecision({ projectId, missionId, decisionId });
+    const { decision, resolution, expectedVersion } = cleanupDecision({
+      projectId, missionId, decisionId, managed
+    });
     const deleteBranches = resolution.deleteBranches === true;
-    if (resolution.workspaceIds && (!Array.isArray(resolution.workspaceIds)
-        || !resolution.workspaceIds.includes(workspaceId))) {
+    let snapshot = null;
+    if (managed.runId) {
+      const run = readRun(projectId, missionId, managed.runId);
+      if (!['completed','cancelled','failed'].includes(run.state)) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          'Run 尚未结束或仍在等待核实，不能清理 Worktree', {
+            runState: run.state
+          });
+      }
+      snapshot = db.prepare(`SELECT * FROM run_snapshots
+        WHERE workspace_id=? AND phase='final'
+        ORDER BY created_at DESC,id DESC LIMIT 1`).get(managed.id) || null;
+      if (run.state === 'completed'
+          && (!snapshot || snapshot.verification_status !== 'passed')) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '已完成 Run 缺少通过验证的最终快照，不能视为已验收版本');
+      }
+      if (snapshot && decision.resolved_at
+          && snapshot.verified_at
+          && snapshot.verified_at > decision.resolved_at) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '清理 Decision 早于当前通过验证的版本，不能复用于后续修订');
+      }
+      if (snapshot && resolution.snapshotId !== undefined
+          && resolution.snapshotId !== snapshot.id) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '清理 Decision 绑定的快照版本与当前最终快照不一致');
+      }
+    }
+    const expectedHead = expectedVersion
+      || snapshot?.head_commit
+      || managed.baseCommit;
+    if (snapshot && expectedHead !== snapshot.head_commit
+        && managed.runId) {
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
-        '验收 Decision 没有覆盖目标 Worktree');
+        '清理 Decision 接受的版本与最终快照 HEAD 不一致');
     }
     if (managed.state === 'cleaned' && managed.cleanupOperationId) {
       const operationRow = getOperationById(managed.cleanupOperationId);
@@ -3062,14 +3980,29 @@ export function createWorktreeManager({
     }
     const parameters = {
       projectId, missionId, workspaceId, decisionId,
-      deleteBranches
+      deleteBranches, planId: managed.planId,
+      taskId: managed.taskId, runId: managed.runId,
+      integrationId: managed.integrationId,
+      attempt: managed.attempt,
+      snapshotId: snapshot?.id ?? null,
+      expectedHead,
+      expectedBranchOid: deleteBranches ? expectedHead : null
     };
     const requestHash = digestJson({ operation: 'cleanup', parameters });
     const reserved = reserveOperation({
       projectId, missionId, runId: managed.runId, kind: 'cleanup', actor: owner,
       idempotencyKey: key, requestHash, parameters,
       resourceKey: `cleanup:${workspaceId}`,
-      replayBuilder: operation => operation.evidence.receipt
+      replayBuilder: operation => operation.evidence.receipt,
+      guard: () => {
+        assertMissionRepositoryAuthorizationSync({
+          projectId, missionId, action: 'cleanup-workspace-reserve'
+        });
+        assertCleanupActorAuthorized(projectId, owner);
+        assertNoIntegrationOccupiesSource(
+          projectId, missionId, workspaceId
+        );
+      }
     });
     if (reserved.replayed) return { ...reserved.receipt, replayed: true };
     const activeCleanup = db.prepare(`SELECT id FROM worktree_operations
@@ -3082,6 +4015,7 @@ export function createWorktreeManager({
       '该 Worktree 已有进行中的清理操作');
     const operation = reserved.operation;
     const lease = claimOperation(operation.id, `${owner}:${randomUUID()}`);
+    let progressed = false;
     try {
       const binding = getBinding(projectId, missionId);
       if (!binding) throw managerError('WORKTREE_BINDING_MISSING',
@@ -3107,32 +4041,37 @@ export function createWorktreeManager({
         WHERE c.run_id=? AND b.state <> 'superseded' LIMIT 1`).get(managed.runId ?? '');
       if (mapping) throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         'Worktree 的 Run 仍被 Integration mapping 引用');
-
-      let snapshot = null;
-      if (managed.runId) {
-        snapshot = db.prepare(`SELECT * FROM run_snapshots
-          WHERE workspace_id=? AND phase='final'
-          ORDER BY created_at DESC,id DESC LIMIT 1`).get(managed.id) || null;
+      const existingEvidence = cleanupOperationLease(operation.id, lease);
+      let progress = existingEvidence.cleanupProgress || null;
+      if (progress && (
+        progress.schemaVersion !== 1
+        || progress.workspaceId !== managed.id
+        || progress.pathKey !== managed.pathKey
+        || progress.branch !== managed.branch
+        || progress.expectedHead !== expectedHead
+        || progress.deleteBranches !== deleteBranches
+      )) {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '已持久化的清理进度与当前操作参数不一致');
       }
-      const expectedHead = snapshot?.head_commit || managed.baseCommit;
-      let live;
-      try {
-        live = await inspectExistingManaged(managed, binding, {
+      let claim = await inspectFilesystemClaim({
+        ...managed, repository_path: binding.repositoryRealPath
+      });
+      if (!progress) {
+        if (['blocked','rebound','unreadable'].includes(claim.pathState)) {
+          await inspectExistingManaged(managed, binding, {
+            requireClean: true, expectedHead,
+            expectedBranch: managed.branch, purpose: 'cleanup-prestart'
+          });
+        }
+        if (claim.pathState !== 'directory' || !claim.registered) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '清理开始前目录或 Git 登记已不完整，无法证明本次删除所有权');
+        }
+        await inspectExistingManaged(managed, binding, {
           requireClean: true, expectedHead,
           expectedBranch: managed.branch, purpose: 'cleanup'
         });
-      } catch (error) {
-        if (error?.code !== 'WORKTREE_IDENTITY_MISMATCH') throw error;
-        const claim = await inspectFilesystemClaim({
-          ...managed, repository_path: binding.repositoryRealPath
-        });
-        if (claim.pathState === 'missing' && !claim.registered) {
-          live = null;
-        } else {
-          throw error;
-        }
-      }
-      if (live) {
         const ignored = await inspectStatus(managed.path, { includeIgnored: true });
         if (!ignored.cleanIncludingIgnored || ignored.truncated) {
           throw managerError('WORKTREE_NOT_CLEAN',
@@ -3141,71 +4080,194 @@ export function createWorktreeManager({
               truncated: ignored.truncated
             });
         }
+        const initialBranch = await inspectBranchForCleanup(binding, managed.branch);
+        progress = writeCleanupProgress(operation.id, lease, {
+          schemaVersion: 1,
+          stage: 'initialized',
+          workspaceId: managed.id,
+          pathKey: managed.pathKey,
+          branch: managed.branch,
+          expectedHead,
+          expectedBranchOid: deleteBranches ? expectedHead : null,
+          deleteBranches,
+          initialBranchOid: initialBranch.oid,
+          initialBranchExisted: initialBranch.exists
+        });
+      }
+
+      claim = await inspectFilesystemClaim({
+        ...managed, repository_path: binding.repositoryRealPath
+      });
+      if (claim.pathState === 'directory') {
+        if (!['initialized','worktree_remove_intended'].includes(progress.stage)) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '已记录目录删除后同路径目录再次出现，拒绝重复删除');
+        }
+        await inspectExistingManaged(managed, binding, {
+          requireClean: true, expectedHead,
+          expectedBranch: managed.branch, purpose: 'cleanup-recheck'
+        });
+        const ignored = await inspectStatus(managed.path, { includeIgnored: true });
+        if (!ignored.cleanIncludingIgnored || ignored.truncated) {
+          throw managerError('WORKTREE_NOT_CLEAN',
+            '清理前包含 ignored 文件在内仍不干净，拒绝强删');
+        }
+        progress = writeCleanupProgress(operation.id, lease, {
+          ...progress,
+          stage: 'worktree_remove_intended',
+          pathState: claim.pathState
+        });
+        progressed = true;
         await gitRuntime.run(['worktree', 'remove', managed.path], {
           cwd: binding.repositoryRealPath, commandTimeoutMs: 30000
         });
-      }
-      const after = await inspectFilesystemClaim({
-        ...managed, repository_path: binding.repositoryRealPath
-      });
-      if (after.pathState !== 'missing' || after.registered || after.branchExists !== true) {
-        if (!snapshot || after.pathState !== 'missing' || after.registered) {
+        claim = await inspectFilesystemClaim({
+          ...managed, repository_path: binding.repositoryRealPath
+        });
+        if (claim.pathState !== 'missing' || claim.registered) {
           throw managerError('WORKTREE_RECOVERY_REQUIRED',
             '清理后目录或 Git 登记仍存在，现场已保留');
         }
-      }
-      let branchResult = { deleted: false, alreadyMissing: !after.branchExists };
-      if (deleteBranches) {
-        branchResult = await deleteBranchCas(binding, managed, expectedHead);
-      }
-      return transaction(() => {
-        const now = nowIso(clock);
-        const current = db.prepare('SELECT state FROM managed_worktrees WHERE id=?').get(managed.id);
-        if (current.state !== 'cleaned') {
-          db.prepare(`UPDATE managed_worktrees SET state='cleaned',
-            cleanup_operation_id=?,updated_at=? WHERE id=?`).run(
-            operation.id, now, managed.id
-          );
-        }
-        const receipt = {
-          workspaceId: managed.id,
-          runId: managed.runId,
-          integrationId: managed.integrationId,
-          cleanupOperationId: operation.id,
-          decisionId,
+        progress = writeCleanupProgress(operation.id, lease, {
+          ...progress,
+          stage: 'worktree_removed',
           pathRemoved: true,
-          branchDeleted: branchResult.deleted,
-          branchPreserved: !branchResult.deleted && !branchResult.alreadyMissing,
-          branchAlreadyMissing: branchResult.alreadyMissing,
-          preservedUnrelated: true,
-          completedAt: now
-        };
-        db.prepare(`UPDATE worktree_operations SET state='git_applied',
-          evidence_json=?,lease_owner=NULL,lease_expires_at=NULL,updated_at=?
-          WHERE id=?`).run(canonicalJson({ receipt }), now, operation.id);
-        db.prepare(`UPDATE worktree_operations SET state='committed',updated_at=?
-          WHERE id=?`).run(now, operation.id);
-        appendRunEvent({
-          projectId, missionId, runId: managed.runId,
-          type: 'worktree.cleaned',
-          summary: '按显式验收依据安全清理受管 Worktree',
-          payload: {
-            workspaceId: managed.id,
-            decisionId,
-            pathRemoved: true,
-            branchDeleted: receipt.branchDeleted,
-            branchPreserved: receipt.branchPreserved
-          }, requestId
+          registrationAbsent: true
         });
-        return { ...receipt, replayed: false };
+      } else if (claim.pathState === 'missing') {
+        if (claim.registered
+            || !['worktree_remove_intended','worktree_removed',
+              'branch_delete_intended','branch_removed','branch_preserved']
+              .includes(progress.stage)) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '目录已消失但 Git 登记或删除进度不足，不能继续盲删');
+        }
+        if (progress.stage === 'worktree_remove_intended') {
+          progress = writeCleanupProgress(operation.id, lease, {
+            ...progress,
+            stage: 'worktree_removed',
+            pathRemoved: true,
+            registrationAbsent: true,
+            recoveredAfterInterruption: true
+          });
+        }
+      } else {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '待清理目录被链接、替换或无法读取，现场已保留', {
+            pathState: claim.pathState
+          });
+      }
+
+      const branchBefore = await inspectBranchForCleanup(binding, managed.branch);
+      let branchResult;
+      if (deleteBranches) {
+        if (progress.initialBranchExisted
+            && !branchBefore.exists
+            && !['branch_delete_intended','branch_removed','branch_preserved']
+              .includes(progress.stage)) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            'branch 在删除意图落盘前消失，归属不明');
+        }
+        if (branchBefore.exists) {
+          if (['branch_removed','branch_preserved'].includes(progress.stage)) {
+            throw managerError('WORKTREE_RECOVERY_REQUIRED',
+              '已处理过的 branch 同名重新出现，保留现场待人工核查');
+          }
+          if (branchBefore.oid !== expectedHead) {
+            throw managerError('WORKTREE_NOT_CLEAN',
+              'branch 已指向清理 Decision 接受的版本之外，拒绝删除');
+          }
+          progress = writeCleanupProgress(operation.id, lease, {
+            ...progress,
+            stage: 'branch_delete_intended',
+            branchOidBeforeDelete: branchBefore.oid
+          });
+          const deleted = await deleteBranchCas(binding, managed, expectedHead);
+          const branchAfter = await inspectBranchForCleanup(binding, managed.branch);
+          if (branchAfter.exists) {
+            throw managerError('WORKTREE_RECOVERY_REQUIRED',
+              'branch 删除命令完成但引用仍存在');
+          }
+          branchResult = {
+            deleted: deleted.deleted,
+            alreadyMissing: deleted.alreadyMissing
+          };
+          progress = writeCleanupProgress(operation.id, lease, {
+            ...progress,
+            stage: 'branch_removed',
+            branchRediscoveredAfterInterruption: false,
+            branchResult
+          });
+        } else {
+          if (!['branch_delete_intended','branch_removed','branch_preserved']
+            .includes(progress.stage)) {
+            throw managerError('WORKTREE_RECOVERY_REQUIRED',
+              'branch 缺失但缺少可核验的删除进度');
+          }
+          branchResult = { deleted: false, alreadyMissing: true };
+          progress = writeCleanupProgress(operation.id, lease, {
+            ...progress,
+            stage: 'branch_removed',
+            branchRediscoveredAfterInterruption: false,
+            branchResult
+          });
+        }
+      } else {
+        if (progress.initialBranchExisted && !branchBefore.exists) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '要求保留的 branch 已缺失，归属不明');
+        }
+        if (branchBefore.exists && branchBefore.oid !== expectedHead) {
+          throw managerError('WORKTREE_NOT_CLEAN',
+            '保留 branch 已前进到清理 Decision 之外，拒绝完成清理');
+        }
+        branchResult = {
+          deleted: false,
+          alreadyMissing: !branchBefore.exists
+        };
+        progress = writeCleanupProgress(operation.id, lease, {
+          ...progress,
+          stage: 'branch_preserved',
+          branchResult
+        });
+      }
+      const receipt = {
+        workspaceId: managed.id,
+        runId: managed.runId,
+        integrationId: managed.integrationId,
+        cleanupOperationId: operation.id,
+        decisionId,
+        pathRemoved: true,
+        branchDeleted: branchResult.deleted,
+        branchPreserved: !branchResult.deleted && !branchResult.alreadyMissing,
+        branchAlreadyMissing: branchResult.alreadyMissing,
+        preservedUnrelated: true,
+        completedAt: nowIso(clock)
+      };
+      const completed = completeCleanupOperation({
+        operation, lease, managed, decisionId, receipt, requestId
       });
+      return { ...completed, replayed: false };
     } catch (error) {
+      const currentOperation = getOperationById(operation.id);
+      const latestProgress = currentOperation?.evidence?.cleanupProgress || null;
+      const externalEffectsPossible = progressed
+        || latestProgress?.stage === 'branch_removed'
+        || latestProgress?.stage === 'branch_preserved'
+        || latestProgress?.stage === 'completed';
+      const manual = ['WORKTREE_RECOVERY_REQUIRED',
+        'WORKTREE_IDENTITY_MISMATCH'].includes(error?.code);
       releaseOperation(operation.id, lease.owner, {
-        state: error?.code === 'WORKTREE_RECOVERY_REQUIRED' ? 'manual' : 'failed',
+        state: externalEffectsPossible ? 'git_applied'
+          : manual ? 'manual' : 'failed',
         errorCode: error?.code || 'WORKTREE_CLEANUP_FAILED',
         errorSummary: error?.message || 'Worktree 清理失败',
-        evidence: { failureCode: error?.code || 'WORKTREE_CLEANUP_FAILED' },
-        nextManagedState: error?.code === 'WORKTREE_RECOVERY_REQUIRED' ? 'manual' : null
+        evidence: {
+          ...(currentOperation?.evidence || {}),
+          failureCode: error?.code || 'WORKTREE_CLEANUP_FAILED',
+          failureSummary: redactSecrets(error?.message || 'Worktree 清理失败').slice(0, 1024)
+        },
+        nextManagedState: !externalEffectsPossible && manual ? 'manual' : null
       });
       throw error;
     }
@@ -3237,6 +4299,36 @@ export function createWorktreeManager({
         const binding = getBinding(operation.projectId, operation.missionId);
         if (!binding) {
           blocked.push({ operationId: operation.id, reason: 'BINDING_MISSING' });
+          continue;
+        }
+        const ownership = await readOwnershipClaim(managed, operation.id);
+        if (!ownership.valid) {
+          const claim = await inspectFilesystemClaim({
+            ...managed, repository_path: binding.repositoryRealPath
+          });
+          const untouched = claim.pathState === 'missing'
+            && !claim.branchExists && !claim.registered;
+          transaction(() => {
+            const now = nowIso(clock);
+            db.prepare(`UPDATE managed_worktrees SET state=?,updated_at=?
+              WHERE id=? AND state IN ('reserved','failed','manual')`).run(
+              untouched ? 'failed' : 'manual', now, managed.id
+            );
+            db.prepare(`UPDATE worktree_operations SET state=?,
+              error_code=?,error_summary=?,lease_owner=NULL,
+              lease_expires_at=NULL,updated_at=? WHERE id=?`).run(
+              untouched ? 'failed' : 'manual',
+              untouched ? 'RECOVERED_NO_OWNED_EFFECT' : 'OWNERSHIP_CLAIM_MISSING',
+              untouched
+                ? '目标不存在，但恢复未发现已落盘的外部效果'
+                : '目标存在却没有本次操作的先决所有权凭据',
+              now, operation.id
+            );
+          });
+          blocked.push({
+            operationId: operation.id,
+            reason: untouched ? 'RECOVERED_NO_OWNED_EFFECT' : 'OWNERSHIP_CLAIM_MISSING'
+          });
           continue;
         }
         try {
@@ -3351,6 +4443,120 @@ export function createWorktreeManager({
             reason: error?.code || 'RECOVERY_FAILED'
           });
         }
+      } else if (operation.kind === 'cleanup') {
+        const progress = operation.evidence?.cleanupProgress || null;
+        const managedRow = progress?.workspaceId
+          ? db.prepare('SELECT * FROM managed_worktrees WHERE id=?').get(
+            progress.workspaceId
+          ) : null;
+        const managed = mapManaged(managedRow);
+        const binding = managed
+          ? getBinding(managed.projectId, managed.missionId) : null;
+        if (!managed || !binding || !progress) {
+          transaction(() => {
+            const now = nowIso(clock);
+            db.prepare(`UPDATE worktree_operations SET state='manual',
+              error_code='CLEANUP_RECOVERY_PROGRESS_MISSING',
+              error_summary=?,lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+              WHERE id=? AND state IN ('reserved','git_applied')`).run(
+              '清理中断但缺少可证明的进度证据，转人工核查', now, operation.id
+            );
+            if (managed) {
+              db.prepare(`UPDATE managed_worktrees SET state='manual',updated_at=?
+                WHERE id=? AND state IN ('reserved','active','snapshot_ready','preserved','manual')`)
+                .run(now, managed.id);
+            }
+          });
+          blocked.push({
+            operationId: operation.id,
+            reason: !managed ? 'MANAGED_ROW_MISSING'
+              : !binding ? 'BINDING_MISSING' : 'CLEANUP_PROGRESS_MISSING'
+          });
+          continue;
+        }
+        const leaseOwner = `startup:${randomUUID()}`;
+        let lease = null;
+        try {
+          lease = claimOperation(operation.id, leaseOwner);
+          const claim = await inspectFilesystemClaim({
+            ...managed, repository_path: binding.repositoryRealPath
+          });
+          const branch = await inspectBranchForCleanup(binding, managed.branch);
+          let branchResult = null;
+          if (progress.deleteBranches) {
+            if (!branch.exists) {
+              if (['branch_delete_intended','branch_removed']
+                .includes(progress.stage)) {
+                const recorded = progress.branchResult || null;
+                branchResult = {
+                  deleted: recorded ? recorded.deleted === true : true,
+                  alreadyMissing: recorded ? recorded.alreadyMissing === true : false
+                };
+              }
+            }
+          } else if (branch.exists
+              && branch.oid === progress.expectedHead) {
+            branchResult = { deleted: false, alreadyMissing: false };
+          } else if (!branch.exists
+              && progress.initialBranchExisted === false) {
+            branchResult = { deleted: false, alreadyMissing: true };
+          }
+          const pathProven = claim.pathState === 'missing'
+            && !claim.registered
+            && ['worktree_removed','branch_delete_intended',
+              'branch_removed','branch_preserved'].includes(progress.stage);
+          if (!pathProven || !branchResult) {
+            throw managerError('WORKTREE_RECOVERY_REQUIRED',
+              '清理中断现场不足以证明全部外部效果完成', {
+                pathState: claim.pathState,
+                registered: Boolean(claim.registered),
+                branchExists: branch.exists
+              });
+          }
+          const receipt = {
+            workspaceId: managed.id,
+            runId: managed.runId,
+            integrationId: managed.integrationId,
+            cleanupOperationId: operation.id,
+            decisionId: operation.parameters.decisionId,
+            pathRemoved: true,
+            branchDeleted: branchResult.deleted,
+            branchPreserved: !branchResult.deleted
+              && !branchResult.alreadyMissing,
+            branchAlreadyMissing: branchResult.alreadyMissing,
+            preservedUnrelated: true,
+            completedAt: nowIso(clock),
+            recoveredOnStartup: true
+          };
+          completeCleanupOperation({
+            operation, lease, managed,
+            decisionId: operation.parameters.decisionId,
+            receipt, requestId: null
+          });
+          recovered.push({
+            operationId: operation.id,
+            action: 'completed_matching_cleanup'
+          });
+        } catch (error) {
+          if (lease) {
+            releaseOperation(operation.id, lease.owner, {
+              state: 'manual',
+              evidence: {
+                ...(getOperationById(operation.id)?.evidence || {}),
+                failureCode: error?.code || 'CLEANUP_RECOVERY_AMBIGUOUS',
+                failureSummary: redactSecrets(error?.message || '清理恢复需人工核查')
+                  .slice(0, 1024)
+              },
+              errorCode: error?.code || 'CLEANUP_RECOVERY_AMBIGUOUS',
+              errorSummary: error?.message || '清理恢复需人工核查',
+              nextManagedState: 'manual'
+            });
+          }
+          blocked.push({
+            operationId: operation.id,
+            reason: error?.code || 'CLEANUP_RECOVERY_AMBIGUOUS'
+          });
+        }
       }
     }
     return {
@@ -3363,6 +4569,8 @@ export function createWorktreeManager({
   }
 
   return Object.freeze({
+    assertMissionRepositoryAuthorized,
+    assertMissionRepositoryAuthorizationSync,
     preflightMission,
     inspectRepository,
     planningGate,
@@ -3375,6 +4583,7 @@ export function createWorktreeManager({
     recordSnapshotFailure,
     markSnapshotVerified,
     getSnapshot,
+    getFinalSnapshot,
     verifySnapshotFresh,
     assertDeliverableRun,
     cleanupWorkspace,
@@ -3383,6 +4592,7 @@ export function createWorktreeManager({
     getManagedById,
     getManagedByRun,
     getManagedByIntegration,
+    listManagedForMission,
     getOperationById,
     getOperationByKey,
     transaction,
@@ -3392,6 +4602,8 @@ export function createWorktreeManager({
     releaseOperation,
     inspectStatus,
     inspectExistingManaged,
+    readOwnershipClaim,
+    ensureOwnershipClaim,
     mapBinding,
     mapManaged,
     mapOperation,
