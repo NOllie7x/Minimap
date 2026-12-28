@@ -1112,10 +1112,22 @@ function rewritePredecessorAsLegacyCombined(setup, integrationId) {
   evidence.checkRequirementDigest = worktreeDigestJson(
     evidence.checkRequirements
   );
+  const legacyEvidenceDigest = worktreeDigestJson(evidence);
   setup.database.prepare(`UPDATE integration_bindings SET
     evidence_json=?,evidence_digest=? WHERE id=?`).run(
-    JSON.stringify(evidence), worktreeDigestJson(evidence), integrationId
+    JSON.stringify(evidence), legacyEvidenceDigest, integrationId
   );
+  for (const managed of rows(setup, `SELECT id,baseline_evidence_json
+    FROM managed_worktrees WHERE baseline_integration_id=?`, integrationId)) {
+    const baselineEvidence = JSON.parse(
+      managed.baseline_evidence_json || '{}'
+    );
+    baselineEvidence.evidenceDigest = legacyEvidenceDigest;
+    setup.database.prepare(`UPDATE managed_worktrees
+      SET baseline_evidence_json=? WHERE id=?`).run(
+      JSON.stringify(baselineEvidence), managed.id
+    );
+  }
 }
 
 async function caseH03() {
