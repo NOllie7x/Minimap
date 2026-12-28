@@ -87,9 +87,9 @@ Mission 开始规划和批准转 running 前会校验主仓库顶层、真实目
 
 确认停止后的 Run 会形成不可变快照，记录 base/HEAD/branch、逐提交改动、diff stat、索引/工作树状态、未跟踪文件、dirty、脱敏事件日志、范围和敏感路径检查及 Plan/Task/Run/Attempt/Profile/repository provenance。快照不执行 add、commit、stash 或 clean；未确认停止只写 observation，不释放 uncertain 名额。提交为空、merge/分叉、越出批准范围、含敏感路径或在快照后继续修改的工作树都不能进入 Synthesis。
 
-依赖 Workstream 的后续 Run 使用冻结的“前驱集成点”基线。服务端从当前批准 Plan 求全部传递前驱，按批准拓扑序在独立目录准备并运行受信步级检查；前驱未齐、快照过期或检查缺失时后继保持 waiting。完整 Integration 消费时重验当前批准 Plan、hash、完整图、validator 证据和三处拓扑顺序，按批准顺序逐提交 cherry-pick 每条 Run 自身基线的线性提交，记录源→集成 commit/tree mapping。冲突、检查失败和数据库提交失败保留现场；回滚会新建受管恢复目录、保留原冲突目录并原子切换活动指针，再从最近成功点继续。
+依赖 Workstream 的后续 Run 使用冻结的“前驱集成点”基线。服务端从当前批准 Plan 求全部传递前驱，按批准拓扑序在独立目录准备并运行受信步级检查；前驱未齐、快照过期或检查缺失时后继保持 waiting。完整 Integration 消费时重验当前批准 Plan、hash、完整图、validator 证据和三处拓扑顺序，按批准顺序逐提交 cherry-pick 每条 Run 自身基线的线性提交，记录源→集成 commit/tree mapping。每次应用和最终检查前后都复核授权、租约、源快照、源目录、主区与 Integration 目录；结果树须等于受控父树和源增量独立计算出的期望树。完整集成要求所有已应用提交的步级检查以及最终 test、build、lint 均通过，配置变化不能复用旧检查；回滚保留原代次和逐 mapping 证明，历史树无法复用证明时在隔离目录补查。冲突、检查失败和数据库提交失败保留现场，不 reset、clean 或删除用户文件。
 
-清理默认保留全部 Worktree，只有当前 Mission 已批准的验收或处置 Decision 才可显式清理；活动租约、恢复、Integration 引用、dirty 或 ignored 文件都会阻止清理，且不使用 `--force`。生产 Integration 检查注册当前为空，因此 Git 集成成功也只保持 `pending_verification`，不会推导产品通过，不会合并主分支、Push 或改写 Mission 验收状态。
+清理默认保留全部 Worktree，只有当前 Mission 已批准的验收或处置 Decision 才可显式清理；Decision 在批准事务中冻结每个目标当时存在的版本与唯一通过快照，执行时不得改用最新版本，也不以时间相等或回拨代替因果。活动租约、恢复、Integration 引用、dirty 或 ignored 文件都会阻止清理，且不使用 `--force`。同一 Run/Attempt/代际只有一个权威 final，后续诊断只能写 observation。生产 Integration 检查注册当前为空，因此 Git 集成成功也只保持 `pending_verification`，不会推导产品通过，不会合并主分支、Push 或改写 Mission 验收状态。
 
 ```powershell
 npm run worktree:preflight:test
@@ -97,9 +97,11 @@ npm run worktree:manager:test
 npm run worktree:snapshot:test
 npm run worktree:integration:test
 npm run worktree:joint:test
+npm run worktree:remediation:test
+npm run worktree:second-remediation:test
 ```
 
-详见 [阶段 4 实施报告](docs/worktree-manager-report.md)和 [ADR-0007](docs/adr/0007-worktree-manager.md)。阶段 4 结果仍为实施者自测，等待原生 Codex 独立复验。
+详见 [阶段 4 实施报告](docs/worktree-manager-report.md)和 [ADR-0007](docs/adr/0007-worktree-manager.md)。阶段 4 结果仍为实施者自测，等待下一次原生 Codex 独立复验与产品最终验收。
 
 ## 环境与启动
 
@@ -254,7 +256,7 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行原有 31 组回归，以及 Worktree Preflight、Manager、Snapshot、Integration 和联合验收 5 组阶段 4 专项，共 36 组；前 31 组保持原有覆盖，新增专项只使用隔离临时 SQLite 与真实临时 Git 仓库。Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、19 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 在隔离端口和临时目录中依次运行原有 31 组回归，以及 Worktree Preflight、Manager、Snapshot、Integration、联合验收、首轮 remediation 和第二轮 remediation 7 组阶段 4 专项，共 38 组；前 31 组保持原有覆盖，新增专项只使用隔离临时 SQLite 与真实临时 Git 仓库。Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、19 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 

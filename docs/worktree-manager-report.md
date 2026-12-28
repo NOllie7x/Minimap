@@ -2,7 +2,7 @@
 
 更新日期：2026-12-28
 
-角色：DeepSeek Flash CLI 实施工程师。产品最终验收由产品负责人决定，本报告只记录实施者自测，不代替原生 Codex 独立复验。首次独立复验未通过；R4-F01～F10 定向返修已完成实施者自测，等待二次独立复验。
+角色：DeepSeek Flash CLI 实施工程师。产品最终验收由产品负责人决定，本报告只记录实施者自测，不代替原生 Codex 独立复验。两次独立复验均未通过；R4-F01～F10 与第二次返修的 R4-G01～G05 已完成实施者自测，等待下一次独立复验。
 
 ## 1. 基线、范围与执行顺序
 
@@ -261,3 +261,47 @@ v11 已能记录 `agent_runs` 的单一路径、分支、基线、HEAD 和 `work
 - 真实 Provider、远端停止、外部 MCP、原生 Subagent 和操作系统级强制隔离仍未验证；生产 Integration 检查注册保持为空，阶段 8 前只能 `pending_verification`。
 - SQLite 与 Git/文件系统仍非单一事务。本轮已把授权、占用、租约、意图、结果、检查、清理进度和故障恢复提升到可重证，但宿主机在最后一个检查到外部动作之间的物理竞态仍不能被 SQLite 完全消除。
 - 本报告只记录返修后的实施者自测；首次独立复验未通过的历史不变，二次独立复验和产品验收仍由架构师/产品负责人分别完成。
+
+## 14. 第二次独立复验 R4-G01～G05 定向返修（2026-12-28）
+
+### 14.1 起点、结论和范围
+
+- 返修起点：`cf56a73a92a8e83025ff710f9acb9adff10fe084`；上批代码提交：`2aeaf94a4ef1e66ae0e2039a4c927f8958299c0f`。
+- 本轮代码与测试提交：`6c409f7c6aabd39daa8b722428d127b7807cec9d`、`5c20edd09a3e5df72d5235b2a188383269904bd0`。第二个提交仅把重复源证据复核收敛为等价轻量检查，并把联合套件的保护上限从 300 秒调整为既有 remediation 套件同级的 900 秒；断言与场景未删减。
+- 二次独立复验结论保持为未通过：新增 18 个场景中 6 通过、12 失败，归并为 R4-G01～G05。本批只处理这五组缺口及直接回归，不修改已发布 v12 表结构，不扩大阶段 4 能力，不启动阶段 5、真实模型或 Push。
+- 新增 `worktree:second-remediation:test`，注册 R4-G01～G05 五组；仓库完整回归从 37 套增至 38 套，原 37 套不删减。
+- 范围终点仍为清单 §5.4；生产 Adapter 为空、verifier 为 `null`，生产 Integration 检查注册仍为空。
+
+### 14.2 逐项返修证据
+
+| 任务 | 状态 | 实现和仓内回归 | 修前缺口与修后实测 |
+| --- | --- | --- | --- |
+| R4-G01 P0 | 实施者自测通过 | `server/integration-manager.js:904,966,1027,1490,2359,2680`；`tools/worktree-second-remediation-test.mjs:195`（G01）及 `worktree:integration:test` | 每次应用和检查前后复核 Mission/仓库授权、操作租约与代际、全部源 Run/Attempt/快照、源目录身份/branch/HEAD/索引状态摘要、主区摘要、Integration 目录/HEAD/branch/parent。合并树由显式 `merge-base` 的 `merge-tree` 独立计算，实际暂存树必须完全相等。实测同范围额外暂存、同路径改写、后序源漂移、主区新增文件、最终检查改源文件或替换源目录均在映射前/最终放行前拒绝，映射 0（已应用步骤保留 1）、HEAD 不前进、用户/源文件不改写；仅由受信钩子制造且全部状态项均为 conflict 的真实冲突继续按原契约保留并报告。 |
+| R4-G02 P0 | 实施者自测通过 | `server/integration-manager.js:562,665,1490,1670,2445,3341`；`tools/worktree-second-remediation-test.mjs:393`（G02） | 完整集成只读放行要求全部已应用提交的步级检查通过，并且最终有效集合覆盖 `test/build/lint` 三类；缺类、同类替代或可选类替代均 `pending_verification/verified=false`，回执和证据列出 `missingFinalKinds`/`missingStepChecks`。检查摘要绑定 phase、key、kind、可执行文件、参数、超时、commit 与 tree；同配置可恢复，配置变化保留旧记录为历史并停止旧成功复用，新键启动新代次重新取证。实测缺 lint、同类替代、真实 final 失败、final 写入 COMMIT 故障同键恢复、改命令待重验、历史同键回执及新键重验全部符合要求。 |
+| R4-G03 P1 | 实施者自测通过 | `server/integration-manager.js:1583,1670,3853`；`tools/worktree-second-remediation-test.mjs:640`（G03）及 I07/J02 | 回滚为每条保留 mapping 写入原代次、原 mapping、源 Run/快照、父链、目标树和原检查的 `retainedProofs`；新代次从 base 随时间成功点验证，不预置到旧成功点。配置相同的检查按原检查 ID/位置溯源复用；配置改变或旧摘要不足时在独立临时 Git Worktree 还原准确历史树补查。实测保留 1/2 条映射、重开库、首条历史补查失败、后续仍有新提交均正确：不重复应用保留贡献、不把 HEAD 结果回填历史提交、失败不前移成功点。 |
+| R4-G04 P0 | 实施者自测通过 | `server/repository.js:1658,2324`、`server/worktree-manager.js:607,3146,3669,3994`、`server/dispatch-repository.js:1123`；`tools/worktree-second-remediation-test.mjs:762`（G04） | 受信决策事务按每个目标冻结当时版本、分支和唯一已通过快照；清理执行不得用当前最新快照回填旧决策，时间相等或回拨均不单独构成因果。缺少版本、目标集合不全或目标在批准后才出现已验收快照时拒绝并要求新决定。同一 Run/Attempt/代际只允许一个最终快照，写事务内二次检查唯一性；后续只能记 observation，验证、交付、清理与集成读取同一权威记录。实测 pending 决策后提交被保持、同刻正常对照、时钟回拨对照、混合目标缺证、重复 final 与脏 observation 均符合要求；v12 未改。 |
+| R4-G05 P1 | 实施者自测通过 | `server/integration-manager.js:276,3853`、`server/worktree-manager.js:3994`；`tools/worktree-second-remediation-test.mjs:934`（G05）及 J05 | 清理在资源快捷返回前先核对当前授权/actor、资源、操作类型、决策与完整请求摘要；已 cleaned 资源只能由原 actor 按同一请求复用。恢复操作持久关联外部 Integration 命令的 scope、target、plan 与 request fingerprint，只对精确匹配的已提交 recover 返回同一回执，不把任意 recover 当同一命令。实测清理同键换决策返回 `IDEMPOTENCY_KEY_CONFLICT` 且分支/事件不变；映射 COMMIT 故障后新键恢复、源变脏后同恢复键无 Git 重放、新键仍读源拒绝、撤权后历史重放拒绝。 |
+
+### 14.3 命令、退出码与结果
+
+| 记录 | 命令 | 退出码 | 实测 |
+| --- | --- | --- | --- |
+| C23 | 固定版本 `round2-cf56a73/replay.ps1 -Revision cf56a73` 定向基线 | 1 | 基础点 `#03/#24` 通过；G 组原先 12 个目标失败，本批修前复现 `#32`、`#37` 等关键缺口。 |
+| C24a | `npm.cmd test`（`6c409f7`，与外层外部脚本并行） | 1 | `worktree:joint:test` 场景运行中触发既有 300 秒外层 `spawnSync ETIMEDOUT`；不是业务断言失败。 |
+| C24b | `npm.cmd test`（`6c409f7`，完全串行重试） | 1 | 独立运行仍因新增逐检查边界复核使联合套件超过 300 秒（到 J03 完成时被外层终止）。随后在 `5c20edd` 把重复内容扫描收敛为等价的冻结状态摘要/身份复核，并将联合套件保护上限调为 900 秒。 |
+| C24c | `npm.cmd run worktree:joint:test`（`5c20edd`） | 0 | J01～J05 完整通过，实测 `elapsed_ms=325479`。 |
+| C25 | `npm.cmd test`（`5c20edd`，单进程串行） | 0 | 注册 38、完成 38；原 37 套完整保留，新增 `worktree:second-remediation:test` 完成，最后一套输出 `executed=5, failed=0`，无超时/跳过/清理告警。 |
+| C26 | `npm.cmd run verify:persistence`（`5c20edd`） | 0 | v11→v11 20 表摘要一致；v11→v12 7 张新表、18 个守卫、重复迁移幂等、恢复 27 表摘要一致，完整性 ok、外键违规 0。 |
+| C27 | `npm.cmd run runtime:matrix -- --json`（`5c20edd`） | 0 | 3 行 × 16 项，仅既有 Codex `mcp_config` 为 supported；生产 Adapter 仍空、verifier 仍 null。 |
+| C28 | 四份阶段 3 外部只读脚本（`5c20edd`） | 0 / 0 / 0 / 0 | SHA-256 全部匹配；V 17/17、W 15/15、X 13/13、Y 9/9，共 54/54。 |
+| C29 | 第二轮统一外部脚本 `round2-cf56a73/replay.ps1 -Revision 5c20edd09a3e5df72d5235b2a188383269904bd0` | 0 | 26/26：`authorized` 7/7、`checks` 6/6、`inputs` 5/5、`rollback` 3/3、`lifetime` 5/5；G01～G05 原始失败点全部到达并通过。 |
+| C30 | 首轮外部脚本 `round1-230c99c/replay.ps1 -Revision 5c20edd09a3e5df72d5235b2a188383269904bd0` | 1 | 原脚本 26/29；仍为已记录的 `#03/#07/#15` 在新项目仓库授权边界提前阻断。第二轮 `authorized.mjs` 已用显式受信授权覆盖这三项目标分支并 7/7 通过；未修改原脚本或扩大默认授权。 |
+| C31 | `git diff --check cf56a73..HEAD`、工作区与暂存区 | 0 / 0 / 0 | 提交区间无空白错误；工作区仅保留用户清单修改、`AGENTS.md`、开发指令和既有未跟踪讨论文档；未暂存、未推送。 |
+
+### 14.4 残余风险与交付边界
+
+- SQLite 与 Git/文件系统仍非单一事务；最后一场受信回调到物理清理之间仍有宿主机 TOCTOU 窗口。本批已把角色、授权、源快照、主区、Integration 目录、预期树、检查配置、回滚证明、唯一 final 与幂等指纹纳入边界复核，不能据此宣称消除全部操作系统竞态。
+- 历史补查的临时 Git Worktree 只位于受管根专用目录；若 Git 无法定向移除，保留现场并返回 `WORKTREE_RECOVERY_REQUIRED`，不执行仓库级 `worktree prune`。
+- 生产 Integration 检查注册保持为空，因此生产完整集成仍只能 `pending_verification`；阶段 8 前不得把测试注册注入结果当作产品通过。
+- 真实 Provider、凭证、远端、外部 MCP、原生 Subagent 和阶段 5 常驻调度均未运行；生产 Adapter、verifier 与集成检查门禁保持 fail-closed。
+- 本节仅是 DeepSeek Flash CLI 实施者自测。第二次独立复验的未通过历史保留，第三次独立复验和产品最终验收仍由对应角色分别完成。
