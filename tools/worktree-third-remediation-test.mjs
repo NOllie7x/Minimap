@@ -415,7 +415,7 @@ function approveDecision(setup, type, resolution, suffix) {
   return decision.id;
 }
 
-function managerOptions(setup, database, repository) {
+function managerOptions(setup, database, repository, runtime = null) {
   return {
     database,
     repository,
@@ -430,7 +430,8 @@ function managerOptions(setup, database, repository) {
     ],
     minFreeBytes: 1n,
     minFreePercent: 0,
-    clock: setup.clock
+    clock: setup.clock,
+    ...(runtime ? { runtime } : {})
   };
 }
 
@@ -680,8 +681,328 @@ async function caseH01() {
   console.log('ok: R4-H01 approved-set identity, state and version validation');
 }
 
+function registeredWorktree(setup, target) {
+  const normalizedTarget = target.replaceAll('\\', '/');
+  return git(setup, setup.mission.workspaceRoot, 'worktree', 'list', '--porcelain')
+    .replaceAll('\\', '/')
+    .split(/\r?\n/)
+    .includes(`worktree ${normalizedTarget}`);
+}
+
+async function createHistoricalResumeFixture(name) {
+  const setup = await createWorktreeFixture({
+    name,
+    workstreams: current => [workstream(current, 'A')],
+    stepChecks: completeStepChecks,
+    finalChecks: completeFinalChecks,
+    adapterOptions: {
+      afterCommit: async ({ context, gitExecutable }) => {
+        const target = path.join(context.workspacePath, 'src', 'a', 'two.txt');
+        writeFileSync(target, 'two\n');
+        gitRun(gitExecutable,
+          ['add', '--', 'src/a/two.txt'], context.workspacePath);
+        gitRun(gitExecutable,
+          ['commit', '-m', 'second source commit'], context.workspacePath);
+      }
+    }
+  });
+  const executed = await setup.executeRun(setup.taskByKey('A'));
+  const sourceTree = git(
+    setup, executed.prepared.worktreePath, 'rev-parse', 'HEAD^{tree}'
+  );
+  const failingFinal = [
+    completeFinalChecks[0],
+    completeFinalChecks[1],
+    check('third-lint', 'lint', 'process.exit(8)')
+  ];
+  const initial = integrationManager(setup, { finalChecks: failingFinal });
+  const failed = await prepareFull(setup, initial, `${name}-start`);
+  assert.equal(failed.state, 'checks_failed');
+  assert.equal(one(setup, `SELECT count(*) n FROM integration_commits`).n, 2);
+  const rolledBack = await initial.rollbackIntegration({
+    ...params(setup, `${name}-rollback`),
+    integrationId: failed.integrationId
+  });
+  assert.ok(rolledBack.integrationId);
+  assert.equal(one(setup, `SELECT count(*) n FROM integration_commits
+    WHERE integration_id=?`, rolledBack.integrationId).n, 2);
+  assert.equal(one(setup, `SELECT count(*) n FROM integration_checks
+    WHERE integration_id=?`, rolledBack.integrationId).n, 0);
+  reopenFixture(setup);
+  return { setup, sourceTree, integrationId: rolledBack.integrationId };
+}
+
+function latestIntegrationFailureEvidence(setup) {
+  const entries = rows(setup, `SELECT operation_kind,state,error_code,evidence_json
+    FROM worktree_operations
+    WHERE operation_kind IN ('integration','recover')
+      AND error_code IS NOT NULL
+    ORDER BY created_at,id`);
+  const row = entries.findLast(entry =>
+    entry.evidence_json?.includes('isolatedVerificationWorkspace')
+  ) || entries.at(-1);
+  assert.ok(row);
+  return JSON.parse(row.evidence_json || '{}');
+}
+
+async function caseH02() {
+  const dirty = await createHistoricalResumeFixture('third-h02-dirty');
+  try {
+    const marker = path.join(dirty.setup.root, 'dirty-marker.json');
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        fs.writeFileSync('keep.txt','fixture');
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:process.cwd()}));
+      }
+    `;
+    const manager = integrationManager(dirty.setup, {
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const result = await attempt(() =>
+      prepareFull(dirty.setup, manager, 'dirty-resume')
+    );
+    assert.equal(result.error, 'WORKTREE_NOT_CLEAN');
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.ok(seen.p.includes('.integration-verify'));
+    assert.equal(existsSync(path.join(seen.p, 'keep.txt')), true);
+    assert.equal(readFileSync(path.join(seen.p, 'keep.txt'), 'utf8'), 'fixture');
+    assert.equal(registeredWorktree(dirty.setup, seen.p), true);
+    const binding = one(dirty.setup, `SELECT * FROM integration_bindings
+      WHERE id=?`, dirty.integrationId);
+    assert.equal(binding.last_success_commit, binding.base_commit);
+    assert.equal(one(dirty.setup, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=?`, dirty.integrationId).n, 0);
+    const evidence = latestIntegrationFailureEvidence(dirty.setup);
+    assert.equal(
+      evidence.isolatedVerificationWorkspace?.directory,
+      seen.p
+    );
+    assert.equal(
+      evidence.isolatedVerificationWorkspace?.registration,
+      true
+    );
+    assert.equal(
+      evidence.isolatedVerificationWorkspace?.reason,
+      'original_operation_failed'
+    );
+  } finally {
+    await dirty.setup.cleanup();
+  }
+
+  const clean = await createHistoricalResumeFixture('third-h02-clean');
+  try {
+    const marker = path.join(clean.setup.root, 'clean-marker.json');
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:process.cwd(),keep:fs.existsSync('keep.txt')}));
+      }
+    `;
+    const manager = integrationManager(clean.setup, {
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const resumed = await prepareFull(clean.setup, manager, 'clean-resume');
+    assert.equal(resumed.state, 'completed');
+    assert.equal(resumed.verified, true);
+    assert.equal(resumed.finalTree, clean.sourceTree);
+    assert.equal(one(clean.setup, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=?`, clean.integrationId).n, 5);
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.equal(seen.keep, false);
+    assert.equal(existsSync(seen.p), false);
+    assert.equal(registeredWorktree(clean.setup, seen.p), false);
+  } finally {
+    await clean.setup.cleanup();
+  }
+
+  const exitSeven = await createHistoricalResumeFixture('third-h02-exit7');
+  try {
+    const marker = path.join(exitSeven.setup.root, 'exit7-marker.json');
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:process.cwd()}));
+        process.exit(7);
+      }
+    `;
+    const manager = integrationManager(exitSeven.setup, {
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const stopped = await prepareFull(
+      exitSeven.setup, manager, 'clean-exit-seven'
+    );
+    assert.equal(stopped.state, 'checks_failed');
+    assert.equal(stopped.verified, false);
+    assert.equal(one(exitSeven.setup, `SELECT count(*) n FROM integration_checks
+      WHERE integration_id=? AND exit_code=7`,
+    exitSeven.integrationId).n, 1);
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.equal(existsSync(seen.p), false);
+    assert.equal(registeredWorktree(exitSeven.setup, seen.p), false);
+  } finally {
+    await exitSeven.setup.cleanup();
+  }
+
+  const tracked = await createHistoricalResumeFixture('third-h02-tracked-change');
+  try {
+    const marker = path.join(tracked.setup.root, 'tracked-marker.json');
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:process.cwd()}));
+        fs.writeFileSync('src/a/output.txt','tracked change');
+      }
+    `;
+    const manager = integrationManager(tracked.setup, {
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const result = await attempt(() =>
+      prepareFull(tracked.setup, manager, 'tracked-resume')
+    );
+    assert.equal(result.error, 'WORKTREE_NOT_CLEAN');
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.equal(
+      readFileSync(path.join(seen.p, 'src', 'a', 'output.txt'), 'utf8'),
+      'tracked change'
+    );
+    assert.equal(registeredWorktree(tracked.setup, seen.p), true);
+  } finally {
+    await tracked.setup.cleanup();
+  }
+
+  const ignored = await createHistoricalResumeFixture('third-h02-ignored-change');
+  try {
+    writeFileSync(
+      path.join(ignored.setup.mission.workspaceRoot, '.git', 'info', 'exclude'),
+      'keep-ignored.txt\n'
+    );
+    const marker = path.join(ignored.setup.root, 'ignored-marker.json');
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        fs.writeFileSync('keep-ignored.txt','ignored fixture');
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:process.cwd()}));
+      }
+    `;
+    const manager = integrationManager(ignored.setup, {
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const result = await attempt(() =>
+      prepareFull(ignored.setup, manager, 'ignored-resume')
+    );
+    assert.equal(result.error, 'WORKTREE_NOT_CLEAN');
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.equal(
+      git(ignored.setup, seen.p, 'check-ignore', 'keep-ignored.txt'),
+      'keep-ignored.txt'
+    );
+    assert.equal(
+      readFileSync(path.join(seen.p, 'keep-ignored.txt'), 'utf8'),
+      'ignored fixture'
+    );
+    assert.equal(registeredWorktree(ignored.setup, seen.p), true);
+  } finally {
+    await ignored.setup.cleanup();
+  }
+
+  const rebuilt = await createHistoricalResumeFixture('third-h02-rebuilt-path');
+  try {
+    const marker = path.join(rebuilt.setup.root, 'rebuilt-marker.json');
+    const repoRoot = rebuilt.setup.mission.workspaceRoot;
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        const dir=process.cwd();
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:dir}));
+        process.chdir(${JSON.stringify(repoRoot)});
+        fs.renameSync(dir,dir+'-moved');
+        fs.mkdirSync(dir);
+      }
+    `;
+    const manager = integrationManager(rebuilt.setup, {
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const result = await attempt(() =>
+      prepareFull(rebuilt.setup, manager, 'rebuilt-resume')
+    );
+    assert.equal(result.error, 'WORKTREE_IDENTITY_MISMATCH');
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.equal(existsSync(seen.p), true);
+    assert.equal(existsSync(`${seen.p}-moved`), true);
+    assert.equal(registeredWorktree(rebuilt.setup, seen.p), true);
+  } finally {
+    await rebuilt.setup.cleanup();
+  }
+
+  const removal = await createHistoricalResumeFixture('third-h02-remove-failure');
+  try {
+    const marker = path.join(removal.setup.root, 'remove-marker.json');
+    const command = `
+      const fs=require('node:fs');
+      if(!fs.existsSync('src/a/two.txt')) {
+        fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({p:process.cwd()}));
+      }
+    `;
+    const realRuntime = removal.setup.manager.runtime;
+    const failingRuntime = Object.freeze({
+      ...realRuntime,
+      async run(args, options) {
+        if (args[0] === 'worktree' && args[1] === 'remove') {
+          return {
+            ok: false,
+            exitCode: 1,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.from('simulated isolated removal failure'),
+            durationMs: 0
+          };
+        }
+        return realRuntime.run(args, options);
+      }
+    });
+    const failingWorktreeManager = createWorktreeManager(
+      managerOptions(
+        removal.setup,
+        removal.setup.database,
+        removal.setup.repository,
+        failingRuntime
+      )
+    );
+    const manager = integrationManager(removal.setup, {
+      worktreeManager: failingWorktreeManager,
+      stepChecks: [check('third-step', 'test', command)]
+    });
+    const result = await attempt(() =>
+      prepareFull(removal.setup, manager, 'remove-failure')
+    );
+    assert.equal(result.error, 'WORKTREE_RECOVERY_REQUIRED');
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.equal(existsSync(seen.p), true);
+    assert.equal(registeredWorktree(removal.setup, seen.p), true);
+    const evidence = latestIntegrationFailureEvidence(removal.setup);
+    assert.equal(
+      evidence.isolatedVerificationWorkspace?.reason,
+      'safe_removal_failed'
+    );
+
+    reopenFixture(removal.setup);
+    await removal.setup.manager.recoverOnStartup();
+    assert.equal(existsSync(seen.p), true);
+    assert.equal(registeredWorktree(removal.setup, seen.p), true);
+    const binding = one(removal.setup, `SELECT state,last_success_commit,
+      base_commit FROM integration_bindings WHERE id=?`, removal.integrationId);
+    assert.equal(binding.state, 'integrating');
+    assert.equal(binding.last_success_commit, binding.base_commit);
+  } finally {
+    await removal.setup.cleanup();
+  }
+
+  console.log('ok: R4-H02 isolated recheck preserves changed or unowned workspaces');
+}
+
 const cases = [
   ['H01', caseH01],
+  ['H02', caseH02],
   ['H06', caseH06]
 ];
 

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   canonicalJson, isJsonObject, normalizeStrictPermissionScope
@@ -1580,8 +1580,252 @@ export function createIntegrationManager({
     };
   }
 
+  function filesystemIdentity(info) {
+    return {
+      dev: String(info.dev),
+      ino: String(info.ino),
+      mode: String(info.mode),
+      birthtimeNs: String(info.birthtimeNs)
+    };
+  }
+
+  async function inspectIsolatedVerificationWorkspace({
+    binding, verificationRoot, verificationRootIdentity,
+    directory, commitOid, treeOid, expectedIdentity = null,
+    requireClean = true
+  }) {
+    let link;
+    try { link = await lstat(directory); }
+    catch (error) {
+      throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+        '隔离检查目录已丢失，不能证明本次操作仍拥有目标', {
+          cause: error?.code || error?.name || 'LSTAT_FAILED'
+        });
+    }
+    if (link.isSymbolicLink() || !link.isDirectory()) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录被链接、Junction 或非目录对象替代');
+    }
+    let resolvedDirectory;
+    try { resolvedDirectory = await realpath(directory); }
+    catch (error) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录无法解析真实路径', {
+          cause: error?.code || error?.name || 'REALPATH_FAILED'
+        });
+    }
+    if (!sameWorktreePath(resolvedDirectory, directory)) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录真实路径被重定向');
+    }
+    let rootInfo;
+    try { rootInfo = await stat(verificationRoot, { bigint: true }); }
+    catch (error) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查根目录不可访问', {
+          cause: error?.code || error?.name || 'ROOT_STAT_FAILED'
+        });
+    }
+    if (!rootInfo.isDirectory()
+        || !sameFilesystemIdentity(
+          filesystemIdentity(rootInfo), verificationRootIdentity
+        )) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查根目录身份已变化');
+    }
+    const directoryInfo = await stat(directory, { bigint: true });
+    const directoryIdentity = filesystemIdentity(directoryInfo);
+    if (expectedIdentity && (
+      !sameWorktreePath(expectedIdentity.directory, directory)
+      || !sameFilesystemIdentity(
+        directoryIdentity, expectedIdentity.directoryIdentity
+      )
+    )) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录身份已被替换');
+    }
+    const [
+      topResult, headResult, treeResult, gitDirResult, commonResult,
+      status, listed
+    ] = await Promise.all([
+      git.run(['rev-parse', '--show-toplevel'], { cwd: directory }),
+      git.run(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: directory }),
+      git.run(['rev-parse', '--verify', 'HEAD^{tree}'], { cwd: directory }),
+      git.run(['rev-parse', '--absolute-git-dir'], { cwd: directory }),
+      git.run(['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+        cwd: directory
+      }),
+      worktreeManager.inspectStatus(directory, { includeIgnored: true }),
+      git.run(['worktree', 'list', '--porcelain', '-z'], {
+        cwd: binding.repositoryRealPath
+      })
+    ]);
+    const topPath = await realpath(topResult.stdout.toString('utf8').trim());
+    const actualHead = headResult.stdout.toString('utf8').trim().toLowerCase();
+    const actualTree = treeResult.stdout.toString('utf8').trim().toLowerCase();
+    const gitAdminPath = await realpath(
+      gitDirResult.stdout.toString('utf8').trim()
+    );
+    const commonPath = await realpath(
+      commonResult.stdout.toString('utf8').trim()
+    );
+    const adminInfo = await stat(gitAdminPath, { bigint: true });
+    const adminIdentity = filesystemIdentity(adminInfo);
+    const commonInfo = await stat(commonPath, { bigint: true });
+    const commonIdentity = filesystemIdentity(commonInfo);
+    if (!sameWorktreePath(topPath, directory)
+        || !sameWorktreePath(commonPath, binding.gitCommonDir)
+        || !sameFilesystemIdentity(commonIdentity, binding.gitCommonIdentity)
+        || !sameWorktreePath(
+          path.dirname(path.dirname(gitAdminPath)), binding.gitCommonDir
+        )
+        || path.basename(path.dirname(gitAdminPath)).toLowerCase() !== 'worktrees'
+        || !adminInfo.isDirectory()) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录的 Git top-level、common-dir 或管理目录不可信');
+    }
+    if (actualHead !== commitOid || actualTree !== treeOid) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录没有还原到预期提交树', {
+          expectedCommit: commitOid,
+          actualHead,
+          expectedTree: treeOid,
+          actualTree
+        });
+    }
+    let forwardBacklink;
+    let reverseBacklink;
+    try {
+      const raw = await readFile(
+        path.join(gitAdminPath, 'gitdir'), 'utf8'
+      );
+      forwardBacklink = await realpath(path.resolve(
+        gitAdminPath, raw.trim().replace(/^gitdir:\s*/i, '')
+      ));
+      const dotGit = path.join(directory, '.git');
+      const dotGitInfo = await lstat(dotGit);
+      if (dotGitInfo.isSymbolicLink() || !dotGitInfo.isFile()) {
+        throw new Error('WORKTREE_DOT_GIT_NOT_FILE');
+      }
+      const rawDotGit = await readFile(dotGit, 'utf8');
+      const match = /^gitdir:\s*(.+?)\s*$/i.exec(rawDotGit);
+      if (!match) throw new Error('WORKTREE_DOT_GIT_MALFORMED');
+      reverseBacklink = await realpath(path.resolve(directory, match[1]));
+    } catch (error) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录与 Git 管理目录的双向登记不可核查', {
+          cause: error?.message || error?.code || 'BACKLINK_FAILED'
+        });
+    }
+    if (!sameWorktreePath(path.dirname(forwardBacklink), directory)
+        || !sameWorktreePath(reverseBacklink, gitAdminPath)) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录与 Git 管理目录的双向登记不一致');
+    }
+    const worktrees = parseWorktreeList(listed.stdout);
+    const matching = worktrees.filter(item =>
+      sameWorktreePath(item.worktree, directory)
+    );
+    if (matching.length !== 1
+        || !matching[0].detached
+        || matching[0].branch !== null
+        || matching[0].head?.toLowerCase() !== commitOid) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录未与唯一 detached Git 登记双向对应', {
+          matchingRegistrations: matching.length
+        });
+    }
+    if (expectedIdentity && (
+      !sameWorktreePath(
+        gitAdminPath, expectedIdentity.gitAdminPath
+      )
+      || !sameFilesystemIdentity(
+        adminIdentity, expectedIdentity.adminIdentity
+      )
+    )) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        '隔离检查目录或 Git 管理身份已被替换');
+    }
+    if (status.truncated
+        || !status.clean
+        || !status.cleanIncludingIgnored) {
+      if (requireClean) {
+        throw integrationError('WORKTREE_NOT_CLEAN',
+          '受信检查改变了隔离树或产生了 tracked、untracked 或 ignored 文件', {
+            categories: status.categories,
+            statusDigest: status.digest,
+            entryCount: status.entries.length
+          });
+      }
+    }
+    return {
+      directory,
+      directoryIdentity,
+      gitAdminPath,
+      adminIdentity,
+      head: actualHead,
+      tree: actualTree,
+      status,
+      registered: true
+    };
+  }
+
+  async function preserveIsolatedVerificationDetails({
+    existingError, binding, verificationRoot, verificationRootIdentity,
+    directory, commitOid, treeOid, baseline, reason, cause = null
+  }) {
+    let observed = null;
+    try {
+      observed = await inspectIsolatedVerificationWorkspace({
+        binding,
+        verificationRoot,
+        verificationRootIdentity,
+        directory,
+        commitOid,
+        treeOid,
+        expectedIdentity: baseline,
+        requireClean: false
+      });
+    } catch (error) {
+      observed = {
+        observationError: error?.code || error?.name || 'OBSERVE_FAILED',
+        observationMessage: error?.message || String(error)
+      };
+    }
+    const details = {
+      reason,
+      directory,
+      expectedCommit: commitOid,
+      expectedTree: treeOid,
+      registration: observed?.registered === true,
+      directoryIdentity: baseline?.directoryIdentity ?? null,
+      gitAdminPath: baseline?.gitAdminPath ?? null,
+      statusDigest: observed?.status?.digest ?? null,
+      categories: observed?.status?.categories ?? null,
+      observedError: observed?.observationError ?? null,
+      cleanupFailure: cause
+        ? {
+          code: cause?.code || cause?.name || 'CLEANUP_FAILED',
+          message: cause?.message || String(cause)
+        }
+        : null
+    };
+    if (!existingError) {
+      return integrationError('WORKTREE_RECOVERY_REQUIRED',
+        '隔离检查现场未能证明可安全清理，已保留待人工恢复', {
+          isolatedVerificationWorkspace: details
+        });
+    }
+    const code = existingError?.code || 'WORKTREE_RECOVERY_REQUIRED';
+    const message = existingError?.message || '隔离检查失败且现场已保留';
+    return integrationError(code, message, {
+      ...(existingError?.details || {}),
+      isolatedVerificationWorkspace: details
+    });
+  }
+
   async function withIsolatedVerificationWorkspace({
-    binding, commitOid, treeOid, run
+    binding, commitOid, treeOid, run, operation, lease
   }) {
     const verificationRoot = path.join(binding.worktreeRoot, '.integration-verify');
     await mkdir(verificationRoot, { recursive: true });
@@ -1590,6 +1834,9 @@ export function createIntegrationManager({
       throw integrationError('WORKSPACE_UNSAFE',
         '隔离检查根目录被链接或重定向');
     }
+    const verificationRootIdentity = filesystemIdentity(
+      await stat(verificationRoot, { bigint: true })
+    );
     const directory = path.join(
       verificationRoot,
       `v-${hash(`${commitOid}\0${randomUUID()}`).slice(0, 24)}`
@@ -1606,61 +1853,113 @@ export function createIntegrationManager({
     });
     let runResult;
     let operationError = null;
+    let baseline = null;
     try {
+      baseline = await inspectIsolatedVerificationWorkspace({
+        binding,
+        verificationRoot,
+        verificationRootIdentity,
+        directory,
+        commitOid,
+        treeOid,
+        expectedIdentity: null,
+        requireClean: true
+      });
       const verify = async () => {
-        const info = await lstat(directory);
-        if (info.isSymbolicLink() || !info.isDirectory()) {
-          throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-            '隔离检查目录被替换');
-        }
-        const resolved = await realpath(directory);
-        if (!sameWorktreePath(resolved, directory)) {
-          throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-            '隔离检查目录真实路径被重定向');
-        }
-        const [top, head, tree, status] = await Promise.all([
-          git.run(['rev-parse', '--show-toplevel'], { cwd: directory }),
-          git.run(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: directory }),
-          git.run(['rev-parse', '--verify', 'HEAD^{tree}'], { cwd: directory }),
-          git.run([
-            'status', '--porcelain=v2', '-z', '--untracked-files=all',
-            '--ignored=traditional'
-          ], { cwd: directory })
-        ]);
-        const topPath = await realpath(top.stdout.toString('utf8').trim());
-        const actualHead = head.stdout.toString('utf8').trim().toLowerCase();
-        const actualTree = tree.stdout.toString('utf8').trim().toLowerCase();
-        const parsed = parsePorcelainV2Status(status.stdout);
-        if (!sameWorktreePath(topPath, directory)
-            || actualHead !== commitOid
-            || actualTree !== treeOid) {
-          throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-            '隔离检查目录没有还原到预期提交树');
-        }
-        if (parsed.malformed || parsed.truncated || parsed.entries.length) {
-          throw integrationError('WORKTREE_NOT_CLEAN',
-            '受信检查改变了隔离树或产生了文件');
-        }
+        await inspectIsolatedVerificationWorkspace({
+          binding,
+          verificationRoot,
+          verificationRootIdentity,
+          directory,
+          commitOid,
+          treeOid,
+          expectedIdentity: baseline,
+          requireClean: true
+        });
       };
       await verify();
       runResult = await run(directory, verify);
     } catch (error) {
       operationError = error;
     } finally {
-      const removed = await git.run([
-        'worktree', 'remove', '--force', directory
-      ], {
-        cwd: binding.repositoryRealPath,
-        allowNonZero: true,
-        commandTimeoutMs: 30000
-      });
-      if (!removed.ok) {
-        // Never run repository-wide prune from a scoped check. The isolated
-        // path remains available for explicit recovery if Git cannot remove it.
-        operationError ||= integrationError('WORKTREE_RECOVERY_REQUIRED',
-          '隔离检查目录未能由 Git 定向移除，已保留待恢复', {
-            commitOid, treeOid
+      if (operationError) {
+        operationError = await preserveIsolatedVerificationDetails({
+          existingError: operationError,
+          binding,
+          verificationRoot,
+          verificationRootIdentity,
+          directory,
+          commitOid,
+          treeOid,
+          baseline,
+          reason: 'original_operation_failed'
+        });
+      } else {
+        let cleanupFailure = null;
+        try {
+          assertOperationLease(operation.id, lease.owner, lease.generation);
+          await inspectIsolatedVerificationWorkspace({
+            binding,
+            verificationRoot,
+            verificationRootIdentity,
+            directory,
+            commitOid,
+            treeOid,
+            expectedIdentity: baseline,
+            requireClean: true
           });
+          const removed = await git.run([
+            'worktree', 'remove', directory
+          ], {
+            cwd: binding.repositoryRealPath,
+            allowNonZero: true,
+            commandTimeoutMs: 30000
+          });
+          if (!removed.ok) {
+            throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+              '隔离检查目录无法在清洁与所有权复核后定向移除', {
+                gitExitCode: removed.exitCode
+              });
+          }
+          let missing = false;
+          try { await lstat(directory); }
+          catch (error) {
+            if (error?.code === 'ENOENT') missing = true;
+          }
+          const listed = await git.run([
+            'worktree', 'list', '--porcelain', '-z'
+          ], { cwd: binding.repositoryRealPath });
+          const stillRegistered = parseWorktreeList(listed.stdout)
+            .some(item => sameWorktreePath(item.worktree, directory));
+          if (!missing || stillRegistered) {
+            throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+              'Git 定向移除后目录或登记仍有残留', {
+                missing,
+                stillRegistered
+              });
+          }
+        } catch (error) {
+          cleanupFailure = error;
+          operationError = await preserveIsolatedVerificationDetails({
+            existingError: null,
+            binding,
+            verificationRoot,
+            verificationRootIdentity,
+            directory,
+            commitOid,
+            treeOid,
+            baseline,
+            reason: 'safe_removal_failed',
+            cause: error
+          });
+        }
+        if (cleanupFailure && operationError?.details
+            ?.isolatedVerificationWorkspace) {
+          operationError.details.isolatedVerificationWorkspace.cleanupFailure = {
+            code: cleanupFailure?.code || cleanupFailure?.name || 'CLEANUP_FAILED',
+            message: cleanupFailure?.message || String(cleanupFailure)
+          };
+        }
       }
     }
     if (operationError) throw operationError;
@@ -1760,7 +2059,7 @@ export function createIntegrationManager({
         for (const result of executed.results) byKey.set(result.key, result);
       } else {
         await withIsolatedVerificationWorkspace({
-          binding, commitOid, treeOid,
+          binding, commitOid, treeOid, operation, lease,
           run: async (directory, verifyIsolated) => {
             const executed = await executeChecks({
               integration, checks: needsRun, phase: 'step',
@@ -3727,8 +4026,16 @@ export function createIntegrationManager({
         worktreeManager.releaseOperation(operation.id, lease.owner, {
           state:error?.code === 'INTEGRATION_CONFLICT'
             ? 'committed' : 'git_applied',
-          evidence:{ failureCode:error?.code,
-            integrationId:integration.id },
+          evidence:{
+            failureCode:error?.code,
+            integrationId:integration.id,
+            ...(isJsonObject(error?.details?.isolatedVerificationWorkspace)
+              ? {
+                isolatedVerificationWorkspace:
+                  error.details.isolatedVerificationWorkspace
+              }
+              : {})
+          },
           errorCode:error?.code || 'INTEGRATION_FAILED',
           errorSummary:error?.message || 'Integration 失败'
         });
