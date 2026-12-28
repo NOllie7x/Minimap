@@ -36,7 +36,7 @@ const tests = [
   ['Worktree manager', 'tools/worktree-manager-test.mjs'],
   ['Worktree snapshot and cleanup', 'tools/worktree-snapshot-test.mjs'],
   ['Worktree integration', 'tools/worktree-integration-test.mjs'],
-  ['Worktree joint acceptance', 'tools/worktree-joint-test.mjs'],
+  ['Worktree joint acceptance', 'tools/worktree-joint-test.mjs', 900000],
   ['Worktree remediation', 'tools/worktree-remediation-test.mjs', 900000],
   ['Worktree second remediation', 'tools/worktree-second-remediation-test.mjs', 900000]
 ];

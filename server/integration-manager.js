@@ -903,24 +903,16 @@ export function createIntegrationManager({
 
   async function assertInputSetCurrent(context, inputSet, stage) {
     for (const input of inputSet.inputs) {
-      const verified = await worktreeManager.assertDeliverableRun({
-        projectId: context.project.id,
-        missionId: context.mission.id,
-        runId: input.runId,
-        requireCleanCurrent: true
-      });
-      if (verified.snapshotId !== input.snapshotId
-          || verified.evidenceDigest !== input.snapshot.evidenceDigest
-          || verified.workspaceId !== input.managed.id
-          || verified.headCommit !== input.headCommit
-          || verified.baseCommit !== input.baseCommit) {
+      const run = db.prepare(`SELECT state,attempt,lease_generation
+        FROM agent_runs WHERE project_id=? AND mission_id=? AND id=?`).get(
+        context.project.id, context.mission.id, input.runId
+      );
+      if (!run || run.state !== 'completed'
+          || run.attempt !== input.snapshot.attempt
+          || run.lease_generation !== input.snapshot.generation) {
         throw integrationError('INTEGRATION_INPUT_INVALID',
-          'Integration 已消费的源快照、目录或 HEAD 证据发生变化', {
-            stage,
-            workstreamKey: input.workstreamKey,
-            runId: input.runId,
-            expectedSnapshotId: input.snapshotId,
-            actualSnapshotId: verified.snapshotId
+          'Integration 源 Run 状态、Attempt 或代际已经漂移', {
+            stage, workstreamKey: input.workstreamKey, runId: input.runId
           });
       }
       const snapshot = worktreeManager.getSnapshot({
@@ -933,10 +925,39 @@ export function createIntegrationManager({
           || snapshot.attempt !== input.snapshot.attempt
           || snapshot.generation !== input.snapshot.generation
           || snapshot.workspaceId !== input.managed.id
-          || snapshot.evidenceDigest !== input.snapshot.evidenceDigest) {
+          || snapshot.evidenceDigest !== input.snapshot.evidenceDigest
+          || snapshot.verificationStatus !== 'passed'
+          || !['deliverable', 'consumed'].includes(snapshot.deliveryState)) {
         throw integrationError('INTEGRATION_INPUT_INVALID',
-          'Integration 源 Run/Attempt/快照身份不再一致', {
+          'Integration 源快照的 Run、Attempt、验证或交付资格已经漂移', {
             stage, workstreamKey: input.workstreamKey, runId: input.runId
+          });
+      }
+      const verified = await worktreeManager.verifyRunWorkspace({
+        projectId: context.project.id,
+        missionId: context.mission.id,
+        runId: input.runId,
+        purpose: `integration-boundary-${stage}`,
+        requireClean: true,
+        expectedHead: input.headCommit,
+        requireActive: false
+      });
+      const frozen = snapshot.evidence;
+      if (!verified.valid
+          || !sameWorktreePath(verified.path, input.managed.path)
+          || verified.head !== input.headCommit
+          || verified.branch !== snapshot.branch
+          || verified.status.digest !== frozen.worktreeStatus?.digest
+          || !sameFilesystemIdentity(
+            verified.identity, frozen.repository?.workspaceIdentity
+          )) {
+        throw integrationError('INTEGRATION_INPUT_INVALID',
+          'Integration 已消费的源目录、branch、HEAD、索引或工作树证据发生变化', {
+            stage,
+            workstreamKey: input.workstreamKey,
+            runId: input.runId,
+            expectedHead: input.headCommit,
+            actualHead: verified.head
           });
       }
     }
