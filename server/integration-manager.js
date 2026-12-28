@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   canonicalJson, isJsonObject, normalizeStrictPermissionScope
@@ -23,6 +23,8 @@ const MAX_CHECK_OUTPUT_BYTES = 512 * 1024;
 const MAX_COMMITS_TOTAL = 1024;
 const HASH_PATTERN = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const CHECK_KINDS = new Set(['test', 'build', 'lint', 'contract', 'security']);
+const REQUIRED_FINAL_CHECK_KINDS = Object.freeze(['test', 'build', 'lint']);
+const FINAL_CHECK_POLICY_SCHEMA_VERSION = 1;
 
 function integrationError(code, message, details = {}, status = null) {
   return createRuntimeError(code, message, {
@@ -53,6 +55,32 @@ function hash(value) {
 
 function digest(value) {
   return hash(canonicalJson(value));
+}
+
+function normalizedCheckConfiguration(check) {
+  return {
+    key: check.key,
+    kind: check.kind,
+    executable: check.executable,
+    args: [...check.args],
+    timeoutMs: check.timeoutMs
+  };
+}
+
+function expectedCheckCommandDigest({
+  phase, check, commitOid, treeOid
+}) {
+  return digest({
+    schemaVersion: 2,
+    phase,
+    key: check.key,
+    kind: check.kind,
+    executable: check.executable,
+    args: [...check.args],
+    timeoutMs: check.timeoutMs,
+    commitOid,
+    treeOid
+  });
 }
 
 function timeIso(clock) {
@@ -235,6 +263,77 @@ export function createIntegrationManager({
   const trustedFinalChecks = normalizeTrustedChecks(finalChecks, 'finalChecks');
   const git = worktreeManager.runtime;
   const transaction = worktreeManager.transaction;
+  const checkRequirements = {
+    schemaVersion: FINAL_CHECK_POLICY_SCHEMA_VERSION,
+    step: trustedStepChecks.map(normalizedCheckConfiguration),
+    final: trustedFinalChecks.map(normalizedCheckConfiguration)
+  };
+  const checkRequirementDigest = digest(checkRequirements);
+  const configuredFinalKinds = new Set(trustedFinalChecks.map(check => check.kind));
+  const missingRequiredFinalKinds = REQUIRED_FINAL_CHECK_KINDS
+    .filter(kind => !configuredFinalKinds.has(kind));
+
+  function operationForExternalCommand({
+    projectId, missionId, actor, idempotencyKey, operation, scope,
+    targetTaskId = null, requestFingerprint
+  }) {
+    const existing = worktreeManager.getOperationByKey(
+      projectId, missionId, null, actor, idempotencyKey
+    );
+    if (!existing) return null;
+    const parameters = existing.parameters || {};
+    if (existing.kind === 'integration') {
+      const matches = parameters.scope === scope
+        && (parameters.targetTaskId ?? null) === (targetTaskId ?? null)
+        && parameters.requestFingerprint === requestFingerprint;
+      if (!matches) {
+        throw integrationError('IDEMPOTENCY_KEY_CONFLICT',
+          '相同 Integration 请求键已用于不同作用域或参数', {
+            existingKind: existing.kind
+          });
+      }
+      return existing;
+    }
+    if (existing.kind === 'recover') {
+      const command = parameters.externalCommand;
+      const matches = isJsonObject(command)
+        && command.operation === operation
+        && command.scope === scope
+        && (command.targetTaskId ?? null) === (targetTaskId ?? null)
+        && command.requestFingerprint === requestFingerprint;
+      if (!matches) {
+        throw integrationError('IDEMPOTENCY_KEY_CONFLICT',
+          '相同命令键已用于其他恢复请求或不同外部命令', {
+            existingKind: existing.kind
+          });
+      }
+      return existing;
+    }
+    throw integrationError('IDEMPOTENCY_KEY_CONFLICT',
+      '相同命令键已用于其他 Worktree 操作类型', {
+        existingKind: existing.kind,
+        requestedKind: operation
+      });
+  }
+
+  function operationReceipt(operation, {
+    historical = false
+  } = {}) {
+    const receipt = operation.evidence?.receipt;
+    if (!receipt || typeof receipt.integrationId !== 'string') {
+      throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+        'Integration 已提交但缺少可核查回执');
+    }
+    if (receipt.state === 'conflict') {
+      throw integrationError('INTEGRATION_CONFLICT',
+        '原 Integration 请求已确定发生冲突', receipt);
+    }
+    return {
+      ...receipt,
+      ...(historical ? { historical: true } : {}),
+      replayed: true
+    };
+  }
 
   function integrationRequestFingerprint({
     projectId, missionId, planId, scope, targetTaskId
@@ -254,34 +353,16 @@ export function createIntegrationManager({
     projectId, missionId, actor, idempotencyKey,
     planId = null, scope, targetTaskId = null
   }) {
-    const operation = worktreeManager.getOperationByKey(
-      projectId, missionId, 'integration', actor, idempotencyKey
-    );
-    if (!operation) return null;
-    const fingerprint = integrationRequestFingerprint({
+    const requestFingerprint = integrationRequestFingerprint({
       projectId, missionId, planId, scope, targetTaskId
     });
-    const parameters = operation.parameters || {};
-    const matches = typeof parameters.requestFingerprint === 'string'
-      ? parameters.requestFingerprint === fingerprint
-      : parameters.scope === scope
-        && (parameters.targetTaskId ?? null) === (targetTaskId ?? null)
-        && (planId === null || parameters.planId === planId);
-    if (!matches) {
-      throw integrationError('IDEMPOTENCY_KEY_CONFLICT',
-        '相同 Integration 请求键已用于不同作用域或参数');
-    }
+    const operation = operationForExternalCommand({
+      projectId, missionId, actor, idempotencyKey,
+      operation: 'integration', scope, targetTaskId, requestFingerprint
+    });
+    if (!operation) return null;
     if (operation.state !== 'committed') return null;
-    const receipt = operation.evidence?.receipt;
-    if (!receipt || typeof receipt.integrationId !== 'string') {
-      throw integrationError('WORKTREE_RECOVERY_REQUIRED',
-        'Integration 已提交但缺少可核查回执');
-    }
-    if (receipt.state === 'conflict') {
-      throw integrationError('INTEGRATION_CONFLICT',
-        '原 Integration 请求已确定发生冲突', receipt);
-    }
-    return { ...receipt, replayed: true };
+    return operationReceipt(operation, { historical: true });
   }
 
   function assertMissionRunning(projectId, missionId) {
@@ -430,6 +511,173 @@ export function createIntegrationManager({
 
   function evidenceDigest(evidence) {
     return hash(canonicalJson(evidence));
+  }
+
+  function checkRowMatches(row, {
+    phase, check, commitOid, treeOid
+  }) {
+    return Boolean(row
+      && row.phase === phase
+      && row.check_key === check.key
+      && row.check_kind === check.kind
+      && row.commit_oid === commitOid
+      && row.command_digest === expectedCheckCommandDigest({
+        phase, check, commitOid, treeOid
+      })
+      && Number(row.cwd_is_workspace) === 1);
+  }
+
+  function retainedMappingProof(integration, commitOid) {
+    const proofs = integration?.evidence?.retainedProofs;
+    if (!Array.isArray(proofs)) return null;
+    return proofs.find(proof => proof
+      && proof.integrationCommit === commitOid
+      && proof.treeOid) || null;
+  }
+
+  function retainedCheckProof(row, {
+    integration, check, commitOid, treeOid
+  }) {
+    const proof = retainedMappingProof(integration, commitOid);
+    if (!proof || proof.treeOid !== treeOid || !Array.isArray(proof.checks)) {
+      return null;
+    }
+    const match = proof.checks.find(item => item
+      && item.phase === 'step'
+      && item.checkKey === check.key
+      && item.checkKind === check.kind
+      && item.commitOid === commitOid
+      && item.treeOid === treeOid
+      && item.status === 'passed'
+      && item.commandDigest === expectedCheckCommandDigest({
+        phase: 'step', check, commitOid, treeOid
+      })) || null;
+    return match ? {
+      ...match,
+      originalIntegrationId: proof.originalIntegrationId,
+      originalGeneration: proof.originalGeneration ?? null
+    } : null;
+  }
+
+  function stepCheckStatus(integration) {
+    if (!trustedStepChecks.length) {
+      return {
+        passed: false,
+        reason: 'TRUSTED_STEP_CHECKS_NOT_CONFIGURED',
+        missing: [{ phase: 'step', reason: 'not_configured' }]
+      };
+    }
+    const mappings = getMappings(integration.id)
+      .filter(mapping => mapping.status === 'applied');
+    if (!mappings.length) {
+      return {
+        passed: false,
+        reason: 'NO_APPLIED_MAPPINGS',
+        missing: [{ phase: 'step', reason: 'no_applied_mappings' }]
+      };
+    }
+    const missing = [];
+    for (const mapping of mappings) {
+      if (!mapping.integrationCommit || !mapping.treeOid) {
+        missing.push({
+          phase: 'step', sequence: mapping.sequence,
+          commitOid: mapping.integrationCommit ?? null,
+          keys: trustedStepChecks.map(check => check.key)
+        });
+        continue;
+      }
+      const keys = [];
+      for (const check of trustedStepChecks) {
+        const row = db.prepare(`SELECT * FROM integration_checks
+          WHERE integration_id=? AND phase='step' AND check_key=?
+            AND commit_oid=?`).get(
+          integration.id, check.key, mapping.integrationCommit
+        );
+        const rowVerified = checkRowMatches(row, {
+          phase: 'step', check,
+          commitOid: mapping.integrationCommit,
+          treeOid: mapping.treeOid
+        }) && row.status === 'passed';
+        const proof = rowVerified ? null : retainedCheckProof(row, {
+          integration, check,
+          commitOid: mapping.integrationCommit,
+          treeOid: mapping.treeOid
+        });
+        if (!rowVerified && !proof) keys.push(check.key);
+      }
+      if (keys.length) {
+        missing.push({
+          phase: 'step', sequence: mapping.sequence,
+          commitOid: mapping.integrationCommit, keys
+        });
+      }
+    }
+    return {
+      passed: missing.length === 0,
+      reason: missing.length ? 'TRUSTED_STEP_CHECKS_INCOMPLETE' : null,
+      missing
+    };
+  }
+
+  function finalCheckStatus(integration) {
+    const commitOid = integration.currentCommit;
+    const treeOid = integration.evidence?.finalTree
+      ?? integration.evidence?.mappings?.filter(item =>
+        item.status === 'applied').at(-1)?.treeOid
+      ?? null;
+    if (!trustedFinalChecks.length) {
+      return {
+        passed: false,
+        missingKinds: [...REQUIRED_FINAL_CHECK_KINDS],
+        reason: 'TRUSTED_FINAL_CHECKS_NOT_CONFIGURED'
+      };
+    }
+    if (!treeOid) {
+      return {
+        passed: false,
+        missingKinds: missingRequiredFinalKinds,
+        reason: 'FINAL_TREE_EVIDENCE_MISSING'
+      };
+    }
+    const failures = [];
+    for (const check of trustedFinalChecks) {
+      const row = db.prepare(`SELECT * FROM integration_checks
+        WHERE integration_id=? AND phase='final' AND check_key=?
+          AND commit_oid=?`).get(integration.id, check.key, commitOid);
+      if (!checkRowMatches(row, {
+        phase: 'final', check, commitOid, treeOid
+      }) || row.status !== 'passed') {
+        failures.push(check.key);
+      }
+    }
+    return {
+      passed: failures.length === 0 && missingRequiredFinalKinds.length === 0,
+      missingKinds: [...missingRequiredFinalKinds],
+      missingChecks: failures,
+      reason: failures.length
+        ? 'TRUSTED_FINAL_CHECK_FAILURE'
+        : missingRequiredFinalKinds.length
+          ? 'REQUIRED_FINAL_CHECK_KINDS_MISSING'
+          : null
+    };
+  }
+
+  function integrationProofMatches(integration) {
+    if (integration?.evidence?.checkRequirementDigest !== checkRequirementDigest
+        || integration?.evidence?.checkRequirements?.schemaVersion
+          !== FINAL_CHECK_POLICY_SCHEMA_VERSION) {
+      return false;
+    }
+    if (integration.evidence?.recheckRequired) return false;
+    if (integration.state === 'completed') {
+      const steps = stepCheckStatus(integration);
+      if (!steps.passed) return false;
+      if (integration.scope === 'full') {
+        return finalCheckStatus(integration).passed;
+      }
+      return true;
+    }
+    return integration.state === 'pending_verification';
   }
 
   function validateApprovedPlan(projectId, missionId, expectedPlanId = null) {
@@ -609,6 +857,15 @@ export function createIntegrationManager({
   }
 
   async function verifyIntegrationTree(integration, snapshotIds = null) {
+    if (integration.state === 'completed'
+        && !integrationProofMatches(integration)) {
+      throw integrationError(integration.scope === 'predecessors'
+        ? 'DEPENDENCY_BASELINE_REQUIRED' : 'INTEGRATION_INPUT_INVALID',
+      'Integration 的检查要求已变化或缺少可验证证据，不能作为当前基线', {
+        integrationId: integration.id,
+        scope: integration.scope
+      });
+    }
     const managed = worktreeManager.getManagedById(
       integration.workspaceId, integration.projectId, integration.missionId
     );
@@ -644,6 +901,140 @@ export function createIntegrationManager({
     return { managed, binding, live, treeOid, mappings };
   }
 
+  async function assertInputSetCurrent(context, inputSet, stage) {
+    for (const input of inputSet.inputs) {
+      const verified = await worktreeManager.assertDeliverableRun({
+        projectId: context.project.id,
+        missionId: context.mission.id,
+        runId: input.runId,
+        requireCleanCurrent: true
+      });
+      if (verified.snapshotId !== input.snapshotId
+          || verified.evidenceDigest !== input.snapshot.evidenceDigest
+          || verified.workspaceId !== input.managed.id
+          || verified.headCommit !== input.headCommit
+          || verified.baseCommit !== input.baseCommit) {
+        throw integrationError('INTEGRATION_INPUT_INVALID',
+          'Integration 已消费的源快照、目录或 HEAD 证据发生变化', {
+            stage,
+            workstreamKey: input.workstreamKey,
+            runId: input.runId,
+            expectedSnapshotId: input.snapshotId,
+            actualSnapshotId: verified.snapshotId
+          });
+      }
+      const snapshot = worktreeManager.getSnapshot({
+        projectId: context.project.id,
+        missionId: context.mission.id,
+        snapshotId: input.snapshotId
+      });
+      if (!snapshot
+          || snapshot.runId !== input.runId
+          || snapshot.attempt !== input.snapshot.attempt
+          || snapshot.generation !== input.snapshot.generation
+          || snapshot.workspaceId !== input.managed.id
+          || snapshot.evidenceDigest !== input.snapshot.evidenceDigest) {
+        throw integrationError('INTEGRATION_INPUT_INVALID',
+          'Integration 源 Run/Attempt/快照身份不再一致', {
+            stage, workstreamKey: input.workstreamKey, runId: input.runId
+          });
+      }
+    }
+  }
+
+  async function assertIntegrationBoundary({
+    context, inputSet, integration, managed, binding, operation, lease,
+    mainBefore, expectedHead, stage, requireClean = true,
+    requireIgnoredClean = false, allowPreexistingConflict = false
+  }) {
+    assertMissionRunning(integration.projectId, integration.missionId);
+    assertOperationLease(operation.id, lease.owner, lease.generation);
+    await worktreeManager.assertMissionRepositoryAuthorized({
+      projectId: integration.projectId,
+      missionId: integration.missionId,
+      action: `integration-boundary-${stage}`
+    });
+    await assertInputSetCurrent(context, inputSet, stage);
+    const currentMain = await mainGuard(binding);
+    if (!currentMain.clean || currentMain.digest !== mainBefore.digest) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        'Integration 期间用户主工作区发生变化', {
+          stage,
+          mainClean: currentMain.clean
+        });
+    }
+    const live = await inspectIntegrationWorkspace(
+      managed, binding, expectedHead
+    );
+    const preexistingConflict = allowPreexistingConflict
+      && !live.status.truncated
+      && live.status.entries.length > 0
+      && live.status.entries.every(entry => entry.conflict);
+    if (requireClean && !live.status.clean && !preexistingConflict) {
+      throw integrationError('WORKTREE_NOT_CLEAN',
+        'Integration 索引或工作树存在不属于当前源提交的内容', {
+          stage,
+          categories: live.status.categories,
+          statusDigest: live.status.digest
+        });
+    }
+    if (requireIgnoredClean) {
+      const ignored = await worktreeManager.inspectStatus(
+        managed.path, { includeIgnored: true }
+      );
+      if (!ignored.cleanIncludingIgnored || ignored.truncated) {
+        throw integrationError('WORKTREE_NOT_CLEAN',
+          '受信检查改变了 Integration 索引、工作树或产生了文件', {
+            stage, categories: ignored.categories
+          });
+      }
+    }
+    const current = getIntegration(
+      integration.projectId, integration.missionId, integration.id
+    );
+    if (!current || current.currentCommit !== expectedHead) {
+      throw integrationError('INTEGRATION_NOT_READY',
+        'Integration 当前提交点在操作边界发生变化', {
+          stage, expectedHead, actualHead: current?.currentCommit ?? null
+        });
+    }
+    assertMissionRunning(integration.projectId, integration.missionId);
+    assertOperationLease(operation.id, lease.owner, lease.generation);
+    return { ...live, preexistingConflict };
+  }
+
+  async function expectedMergeTreeOid(binding, beforeCommit, source) {
+    const mergeBase = source.parents?.[0];
+    if (!HASH_PATTERN.test(mergeBase || '')) {
+      throw integrationError('INTEGRATION_INPUT_INVALID',
+        '源提交缺少可证明的唯一父提交');
+    }
+    const merged = await git.run([
+      'merge-tree', '--write-tree', '--no-messages',
+      '--merge-base', mergeBase, beforeCommit, source.oid
+    ], {
+      cwd: binding.repositoryRealPath,
+      allowNonZero: true,
+      commandTimeoutMs: 30000
+    });
+    if (merged.exitCode === 1) {
+      return { conflicted: true, treeOid: null };
+    }
+    if (!merged.ok) {
+      throw integrationError('INTEGRATION_INPUT_INVALID',
+        '无法从受控父提交独立计算源增量结果树', {
+          exitCode: merged.exitCode
+        });
+    }
+    const treeOid = merged.stdout.toString('utf8').trim().split(/\r?\n/)[0]
+      .toLowerCase();
+    if (!HASH_PATTERN.test(treeOid)) {
+      throw integrationError('INTEGRATION_INPUT_INVALID',
+        'Git merge-tree 没有返回可验证的结果树');
+    }
+    return { conflicted: false, treeOid };
+  }
+
   async function resolveDeliverable(context, workstreamKey, memo) {
     if (memo.has(workstreamKey)) return memo.get(workstreamKey);
     const task = context.tasksByKey.get(workstreamKey);
@@ -670,34 +1061,23 @@ export function createIntegrationManager({
           workstreamKey, runId: run.id, state: run.state
         });
     }
-    const snapshotRow = db.prepare(`SELECT * FROM run_snapshots
-      WHERE project_id=? AND mission_id=? AND run_id=?
-        AND phase='final' AND verification_status='passed'
-        AND delivery_state='deliverable'
-      ORDER BY created_at DESC,id DESC LIMIT 1`).get(
-      context.project.id, context.mission.id, run.id
-    );
-    if (!snapshotRow) {
-      throw integrationError('INTEGRATION_INPUT_INVALID',
-        '必需 Run 缺少通过独立验证的可交付最终快照', {
-          workstreamKey, runId: run.id
-        });
-    }
     const asserted = await worktreeManager.assertDeliverableRun({
       projectId: context.project.id,
       missionId: context.mission.id,
       runId: run.id,
       requireCleanCurrent: true
     });
-    if (asserted.snapshotId !== snapshotRow.id) {
+    const snapshot = worktreeManager.getFinalSnapshot({
+      projectId: context.project.id,
+      missionId: context.mission.id,
+      runId: run.id,
+      attempt: run.attempt,
+      generation: run.lease_generation
+    });
+    if (!snapshot || asserted.snapshotId !== snapshot.id) {
       throw integrationError('INTEGRATION_INPUT_INVALID',
         '可交付快照在消费前发生变化');
     }
-    const snapshot = worktreeManager.getSnapshot({
-      projectId: context.project.id,
-      missionId: context.mission.id,
-      snapshotId: snapshotRow.id
-    });
     const managed = worktreeManager.getManagedByRun(
       context.project.id, context.mission.id, run.id
     );
@@ -1039,13 +1419,11 @@ export function createIntegrationManager({
   }
 
   function recordCheck({
-    integration, phase, check, commitOid, result
+    integration, phase, check, commitOid, treeOid, result
   }) {
     const now = timeIso(clock);
-    const commandDigest = digest({
-      executable: check.executable,
-      args: check.args,
-      timeoutMs: check.timeoutMs
+    const commandDigest = expectedCheckCommandDigest({
+      phase, check, commitOid, treeOid
     });
     const id = `icheck_${randomUUID().replaceAll('-', '')}`;
     db.prepare(`INSERT INTO integration_checks (
@@ -1065,7 +1443,7 @@ export function createIntegrationManager({
     return id;
   }
 
-  function recordNotConfiguredCheck(integration, phase, commitOid) {
+  function recordNotConfiguredCheck(integration, phase, commitOid, treeOid = null) {
     const existing = db.prepare(`SELECT 1 FROM integration_checks
       WHERE integration_id=? AND phase=? AND commit_oid=?
         AND check_key='trusted-check-registration'`).get(
@@ -1082,50 +1460,27 @@ export function createIntegrationManager({
       db.prepare('SELECT COALESCE(MAX(sequence),0)+1 n FROM integration_checks WHERE integration_id=?')
         .get(integration.id).n,
       'trusted-check-registration', phase, commitOid,
-      digest({ phase, commitOid, configured: 0 }),
+      digest({ phase, commitOid, treeOid, configured: 0 }),
       '受信检查注册为空，保留待验证状态', now
     );
     return id;
   }
 
   async function executeChecks({
-    integration, checks, phase, commitOid, workspacePath,
-    operation, lease, managed, binding, mainBefore
+    integration, checks, phase, commitOid, treeOid,
+    workspacePath, operation, lease, assertWorkspace
   }) {
     async function assertCheckContext() {
-      assertMissionRunning(integration.projectId, integration.missionId);
-      assertOperationLease(operation.id, lease.owner, lease.generation);
-      if (workspacePath !== managed.path) {
-        throw integrationError('RUN_VERIFICATION_WORKSPACE_INVALID',
-          '受信检查的 cwd 不是 Integration 工作目录');
-      }
-      const live = await inspectIntegrationWorkspace(
-        managed, binding, commitOid
-      );
-      if (live.head !== commitOid || live.branch !== managed.branch) {
-        throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-          '受信检查前后 Integration HEAD 或 branch 发生变化');
-      }
-      const ignored = await worktreeManager.inspectStatus(
-        managed.path, { includeIgnored: true }
-      );
-      if (!ignored.cleanIncludingIgnored || ignored.truncated) {
-        throw integrationError('WORKTREE_NOT_CLEAN',
-          '受信检查回调改变了 Integration 索引、工作树或产生了文件');
-      }
-      const main = await mainGuard(binding);
-      if (mainBefore?.digest && main.digest !== mainBefore.digest) {
-        throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-          '受信检查回调改变了用户主工作区');
-      }
+      await assertWorkspace(workspacePath);
     }
 
     const results = [];
     if (!checks.length) {
+      await assertCheckContext();
       transaction(() => {
         assertMissionRunning(integration.projectId, integration.missionId);
         assertOperationLease(operation.id, lease.owner, lease.generation);
-        recordNotConfiguredCheck(integration, phase, commitOid);
+        recordNotConfiguredCheck(integration, phase, commitOid, treeOid);
       });
       const marker = db.prepare(`SELECT * FROM integration_checks
         WHERE integration_id=? AND phase=? AND commit_oid=?
@@ -1149,6 +1504,14 @@ export function createIntegrationManager({
       let existing = db.prepare(`SELECT * FROM integration_checks
         WHERE integration_id=? AND phase=? AND check_key=? AND commit_oid=?`)
         .get(integration.id, phase, check.key, commitOid);
+      if (existing && !checkRowMatches(existing, {
+        phase, check, commitOid, treeOid
+      })) {
+        throw integrationError('TRUSTED_CHECK_CONFIGURATION_CHANGED',
+          '同一 Integration 检查记录的命令、类别或树与当前注册不一致，不能复用', {
+            phase, checkKey: check.key, commitOid
+          });
+      }
       let result;
       if (existing) {
         result = {
@@ -1167,7 +1530,20 @@ export function createIntegrationManager({
           );
           if (!current) throw integrationError('INTEGRATION_NOT_READY',
             'Integration 在检查期间消失');
-          recordCheck({ integration: current, phase, check, commitOid, result });
+          const duplicate = db.prepare(`SELECT * FROM integration_checks
+            WHERE integration_id=? AND phase=? AND check_key=? AND commit_oid=?`)
+            .get(current.id, phase, check.key, commitOid);
+          if (duplicate && !checkRowMatches(duplicate, {
+            phase, check, commitOid, treeOid
+          })) {
+            throw integrationError('TRUSTED_CHECK_CONFIGURATION_CHANGED',
+              '并发检查结果与当前注册不一致');
+          }
+          if (!duplicate) {
+            recordCheck({
+              integration: current, phase, check, commitOid, treeOid, result
+            });
+          }
         });
       }
       results.push({
@@ -1183,15 +1559,102 @@ export function createIntegrationManager({
     };
   }
 
+  async function withIsolatedVerificationWorkspace({
+    binding, commitOid, treeOid, run
+  }) {
+    const verificationRoot = path.join(binding.worktreeRoot, '.integration-verify');
+    await mkdir(verificationRoot, { recursive: true });
+    const rootReal = await realpath(verificationRoot);
+    if (!sameWorktreePath(rootReal, verificationRoot)) {
+      throw integrationError('WORKSPACE_UNSAFE',
+        '隔离检查根目录被链接或重定向');
+    }
+    const directory = path.join(
+      verificationRoot,
+      `v-${hash(`${commitOid}\0${randomUUID()}`).slice(0, 24)}`
+    );
+    if (directory.length > (process.platform === 'win32' ? 240 : 1024)) {
+      throw integrationError('WORKTREE_PATH_CONFLICT',
+        '隔离检查目录超过主机安全长度边界');
+    }
+    await git.run([
+      'worktree', 'add', '--detach', directory, commitOid
+    ], {
+      cwd: binding.repositoryRealPath,
+      commandTimeoutMs: 30000
+    });
+    let runResult;
+    let operationError = null;
+    try {
+      const verify = async () => {
+        const info = await lstat(directory);
+        if (info.isSymbolicLink() || !info.isDirectory()) {
+          throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+            '隔离检查目录被替换');
+        }
+        const resolved = await realpath(directory);
+        if (!sameWorktreePath(resolved, directory)) {
+          throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+            '隔离检查目录真实路径被重定向');
+        }
+        const [top, head, tree, status] = await Promise.all([
+          git.run(['rev-parse', '--show-toplevel'], { cwd: directory }),
+          git.run(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: directory }),
+          git.run(['rev-parse', '--verify', 'HEAD^{tree}'], { cwd: directory }),
+          git.run([
+            'status', '--porcelain=v2', '-z', '--untracked-files=all',
+            '--ignored=traditional'
+          ], { cwd: directory })
+        ]);
+        const topPath = await realpath(top.stdout.toString('utf8').trim());
+        const actualHead = head.stdout.toString('utf8').trim().toLowerCase();
+        const actualTree = tree.stdout.toString('utf8').trim().toLowerCase();
+        const parsed = parsePorcelainV2Status(status.stdout);
+        if (!sameWorktreePath(topPath, directory)
+            || actualHead !== commitOid
+            || actualTree !== treeOid) {
+          throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+            '隔离检查目录没有还原到预期提交树');
+        }
+        if (parsed.malformed || parsed.truncated || parsed.entries.length) {
+          throw integrationError('WORKTREE_NOT_CLEAN',
+            '受信检查改变了隔离树或产生了文件');
+        }
+      };
+      await verify();
+      runResult = await run(directory, verify);
+    } catch (error) {
+      operationError = error;
+    } finally {
+      const removed = await git.run([
+        'worktree', 'remove', '--force', directory
+      ], {
+        cwd: binding.repositoryRealPath,
+        allowNonZero: true,
+        commandTimeoutMs: 30000
+      });
+      if (!removed.ok) {
+        // Never run repository-wide prune from a scoped check. The isolated
+        // path remains available for explicit recovery if Git cannot remove it.
+        operationError ||= integrationError('WORKTREE_RECOVERY_REQUIRED',
+          '隔离检查目录未能由 Git 定向移除，已保留待恢复', {
+            commitOid, treeOid
+          });
+      }
+    }
+    if (operationError) throw operationError;
+    return runResult;
+  }
+
   async function ensureStepChecks({
-    integration, commitOid, workspacePath, operation, lease,
-    managed, binding, mainBefore
+    integration, commitOid, treeOid, workspacePath, operation, lease,
+    managed, binding, mainBefore, context, inputSet
   }) {
     if (!trustedStepChecks.length) {
       transaction(() => {
         assertMissionRunning(integration.projectId, integration.missionId);
         assertOperationLease(operation.id, lease.owner, lease.generation);
-        recordNotConfiguredCheck(integration, 'step', commitOid);
+        recordNotConfiguredCheck(integration, 'step', commitOid, treeOid);
       });
       return {
         configured: false,
@@ -1205,35 +1668,105 @@ export function createIntegrationManager({
         }]
       };
     }
-    const rows = trustedStepChecks.map(check => db.prepare(`SELECT *
-      FROM integration_checks WHERE integration_id=? AND phase='step'
-        AND check_key=? AND commit_oid=?`).get(
-      integration.id, check.key, commitOid
-    ) || null);
-    if (rows.some(row => row === null)) {
-      const headResult = await git.run([
-        'rev-parse', '--verify', 'HEAD^{commit}'
-      ], { cwd: managed.path });
-      const head = headResult.stdout.toString('utf8').trim().toLowerCase();
-      if (head !== commitOid) {
-        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
-          '缺失步级检查的提交已不是当前 Integration HEAD，无法在原树上补查', {
-            commitOid, currentHead: head
-          });
+    const headResult = await git.run([
+      'rev-parse', '--verify', 'HEAD^{commit}'
+    ], { cwd: managed.path });
+    const head = headResult.stdout.toString('utf8').trim().toLowerCase();
+    const byKey = new Map();
+    const needsRun = [];
+    for (const check of trustedStepChecks) {
+      const row = db.prepare(`SELECT * FROM integration_checks
+        WHERE integration_id=? AND phase='step' AND check_key=?
+          AND commit_oid=?`).get(
+        integration.id, check.key, commitOid
+      ) || null;
+      if (row) {
+        if (!checkRowMatches(row, {
+          phase: 'step', check, commitOid, treeOid
+        })) {
+          throw integrationError('TRUSTED_CHECK_CONFIGURATION_CHANGED',
+            '已有步级检查的命令、类别或树与当前注册不一致，不能沿用', {
+              checkKey: check.key, commitOid
+            });
+        }
+        byKey.set(check.key, {
+          key: row.check_key,
+          kind: row.check_kind,
+          status: row.status,
+          exitCode: row.exit_code,
+          durationMs: row.duration_ms
+        });
+        continue;
       }
-      return await executeChecks({
-        integration, checks: trustedStepChecks, phase: 'step',
-        commitOid, workspacePath, operation, lease,
-        managed, binding, mainBefore
+      const proof = retainedCheckProof(null, {
+        integration, check, commitOid, treeOid
       });
+      if (proof) {
+        byKey.set(check.key, {
+          key: check.key,
+          kind: check.kind,
+          status: 'passed',
+          exitCode: 0,
+          durationMs: 0,
+          reusedFrom: {
+            integrationId: proof.originalIntegrationId,
+            integrationGeneration: proof.originalGeneration,
+            checkId: proof.checkId
+          }
+        });
+        continue;
+      }
+      needsRun.push(check);
     }
-    const results = rows.map(row => ({
-      key: row.check_key,
-      kind: row.check_kind,
-      status: row.status,
-      exitCode: row.exit_code,
-      durationMs: row.duration_ms
-    }));
+    if (needsRun.length) {
+      const mainIntegrationWorkspace = head === commitOid;
+      if (mainIntegrationWorkspace) {
+        const executed = await executeChecks({
+          integration, checks: needsRun, phase: 'step',
+          commitOid, treeOid, workspacePath,
+          operation, lease,
+          assertWorkspace: async () => {
+            await assertIntegrationBoundary({
+              context, inputSet, integration, managed, binding,
+              operation, lease, mainBefore,
+              expectedHead: commitOid,
+              stage: 'step-check',
+              requireClean: true,
+              requireIgnoredClean: true
+            });
+          }
+        });
+        for (const result of executed.results) byKey.set(result.key, result);
+      } else {
+        await withIsolatedVerificationWorkspace({
+          binding, commitOid, treeOid,
+          run: async (directory, verifyIsolated) => {
+            const executed = await executeChecks({
+              integration, checks: needsRun, phase: 'step',
+              commitOid, treeOid, workspacePath: directory,
+              operation, lease,
+              assertWorkspace: async (expectedDirectory) => {
+                if (!sameWorktreePath(expectedDirectory, directory)) {
+                  throw integrationError('RUN_VERIFICATION_WORKSPACE_INVALID',
+                    '隔离步级检查 cwd 与临时树不一致');
+                }
+                await assertIntegrationBoundary({
+                  context, inputSet, integration, managed, binding,
+                  operation, lease, mainBefore,
+                  expectedHead: integration.currentCommit,
+                  stage: 'isolated-step-check',
+                  requireClean: true,
+                  requireIgnoredClean: false
+                });
+                await verifyIsolated();
+              }
+            });
+            for (const result of executed.results) byKey.set(result.key, result);
+          }
+        });
+      }
+    }
+    const results = trustedStepChecks.map(check => byKey.get(check.key));
     return {
       configured: true,
       passed: results.every(item => item.status === 'passed'),
@@ -1241,20 +1774,8 @@ export function createIntegrationManager({
     };
   }
 
-  function allRequiredStepChecksPassed(integrationId) {
-    if (!trustedStepChecks.length) return false;
-    const mappings = getMappings(integrationId)
-      .filter(mapping => mapping.status === 'applied');
-    if (!mappings.length) return false;
-    return mappings.every(mapping =>
-      trustedStepChecks.every(check => {
-        const row = db.prepare(`SELECT status FROM integration_checks
-          WHERE integration_id=? AND phase='step' AND check_key=?
-            AND commit_oid=?`).get(
-          integrationId, check.key, mapping.integrationCommit
-        );
-        return row?.status === 'passed';
-      }));
+  function allRequiredStepChecksPassed(integration) {
+    return stepCheckStatus(integration).passed;
   }
 
   async function mainGuard(binding) {
@@ -1584,6 +2105,11 @@ export function createIntegrationManager({
         topologyOrder: context.order,
         evidenceFingerprint: context.approvedPlan.validationResult.evidence.fingerprint
       },
+      checkRequirements,
+      checkRequirementDigest,
+      retainedProofs: Array.isArray(integration.evidence?.retainedProofs)
+        ? integration.evidence.retainedProofs : [],
+      rollbackOf: integration.evidence?.rollbackOf ?? null,
       requestedKeys: inputSet.evidence.approvedOrder,
       inputDigest: inputSet.digest,
       inputs: inputSet.inputs.map(input => ({
@@ -1809,13 +2335,187 @@ export function createIntegrationManager({
     });
   }
 
+  async function recordBoundaryFailure({
+    context, inputSet, integration, managed, mainBefore,
+    operation, lease, error, stage
+  }) {
+    const receipt = transaction(() => {
+      assertOperationLease(operation.id, lease.owner, lease.generation);
+      const current = getIntegration(
+        integration.projectId, integration.missionId, integration.id
+      );
+      if (!current || current.state !== 'integrating') {
+        return null;
+      }
+      const now = timeIso(clock);
+      const mappings = getMappings(current.id);
+      const evidence = integrationEvidence({
+        context, inputSet, integration: current, mappings,
+        mainBefore, checks: [], state: 'failed',
+        extra: {
+          boundaryFailure: {
+            stage,
+            code: error?.code || 'INTEGRATION_BOUNDARY_FAILED',
+            summary: redactSecrets(error?.message || 'Integration 边界证据失效')
+              .slice(0, 1024),
+            currentCommit: current.currentCommit,
+            mappingCount: mappings.length,
+            preserved: true
+          }
+        }
+      });
+      const updatedBinding = db.prepare(`UPDATE integration_bindings SET
+        state='failed',evidence_json=?,evidence_digest=?,error_code=?,
+        error_summary=?,updated_at=? WHERE id=? AND state='integrating'`).run(
+        canonicalJson(evidence), evidenceDigest(evidence),
+        error?.code || 'INTEGRATION_BOUNDARY_FAILED',
+        redactSecrets(error?.message || 'Integration 边界证据失效').slice(0, 1024),
+        now, current.id
+      );
+      if (updatedBinding.changes !== 1) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          'Integration 失败证据提交前状态已变化');
+      }
+      db.prepare(`UPDATE managed_worktrees SET state='preserved',updated_at=?
+        WHERE id=? AND state='active'`).run(now, managed.id);
+      const value = {
+        integrationId: current.id,
+        scope: current.scope,
+        commit: current.currentCommit,
+        state: 'failed',
+        verified: false,
+        failureCode: error?.code || 'INTEGRATION_BOUNDARY_FAILED',
+        stage,
+        mappingCount: mappings.length,
+        lastSuccessCommit: current.lastSuccessCommit
+      };
+      const updatedOperation = db.prepare(`UPDATE worktree_operations
+        SET state='committed',evidence_json=?,error_code=?,error_summary=?,
+          lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+        WHERE id=? AND lease_owner=? AND lease_generation=?
+          AND state IN ('reserved','git_applied')`).run(
+        canonicalJson({ receipt: value }),
+        value.failureCode,
+        error?.message ? redactSecrets(error.message).slice(0, 1024) : null,
+        now, operation.id, lease.owner, lease.generation
+      );
+      if (updatedOperation.changes !== 1) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          'Integration 边界失败提交前操作租约已变化');
+      }
+      worktreeManager.appendRunEvent({
+        projectId: current.projectId,
+        missionId: current.missionId,
+        type: 'integration.boundary_failed',
+        summary: 'Integration 在外部效果前复核失败并保留现场',
+        payload: {
+          integrationId: current.id,
+          stage,
+          failureCode: value.failureCode,
+          currentCommit: current.currentCommit,
+          mappingCount: mappings.length
+        }
+      });
+      return value;
+    });
+    return receipt;
+  }
+
+  function recordRecheckRequired({
+    context, inputSet, integration, managed, mainBefore,
+    operation, lease, error
+  }) {
+    return transaction(() => {
+      assertMissionRunning(integration.projectId, integration.missionId);
+      assertOperationLease(operation.id, lease.owner, lease.generation);
+      const current = getIntegration(
+        integration.projectId, integration.missionId, integration.id
+      );
+      if (!current || current.state !== 'integrating') {
+        throw integrationError('INTEGRATION_NOT_READY',
+          'Integration 重新验证状态提交前已变化');
+      }
+      const now = timeIso(clock);
+      const mappings = getMappings(current.id);
+      const evidence = integrationEvidence({
+        context, inputSet, integration: current, mappings,
+        mainBefore, checks: [], state: 'pending_verification',
+        extra: {
+          recheckRequired: {
+            code: error?.code || 'TRUSTED_CHECK_CONFIGURATION_CHANGED',
+            summary: redactSecrets(
+              error?.message || '检查注册已变化，旧检查记录不可继续复用'
+            ).slice(0, 1024),
+            at: now
+          }
+        }
+      });
+      const updatedBinding = db.prepare(`UPDATE integration_bindings SET
+        state='pending_verification',evidence_json=?,evidence_digest=?,
+        error_code='TRUSTED_CHECK_CONFIGURATION_CHANGED',error_summary=?,
+        updated_at=? WHERE id=? AND state='integrating'`).run(
+        canonicalJson(evidence), evidenceDigest(evidence),
+        '检查注册已变化，旧检查记录保留为历史，必须重新验证',
+        now, current.id
+      );
+      if (updatedBinding.changes !== 1) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          'Integration 重新验证状态提交前发生变化');
+      }
+      db.prepare(`UPDATE managed_worktrees SET state='preserved',updated_at=?
+        WHERE id=? AND state='active'`).run(now, managed.id);
+      const receipt = {
+        integrationId: current.id,
+        scope: current.scope,
+        commit: current.currentCommit,
+        state: 'pending_verification',
+        verified: false,
+        recheckRequired: true,
+        failureCode: 'TRUSTED_CHECK_CONFIGURATION_CHANGED',
+        mappingCount: mappings.length,
+        lastSuccessCommit: current.lastSuccessCommit
+      };
+      const updatedOperation = db.prepare(`UPDATE worktree_operations
+        SET state='committed',evidence_json=?,error_code=?,error_summary=?,
+          lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+        WHERE id=? AND lease_owner=? AND lease_generation=?
+          AND state IN ('reserved','git_applied')`).run(
+        canonicalJson({ receipt }),
+        'TRUSTED_CHECK_CONFIGURATION_CHANGED',
+        '检查注册已变化，必须重新验证 Integration',
+        now, operation.id, lease.owner, lease.generation
+      );
+      if (updatedOperation.changes !== 1) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          'Integration 重新验证回执提交前操作租约已变化');
+      }
+      return receipt;
+    });
+  }
+
   async function reconcileIntegrationHead({
-    context, inputSet, integration, managed, binding, operation, lease
+    context, inputSet, integration, managed, binding, operation, lease,
+    mainBefore
   }) {
     assertOperationLease(operation.id, lease.owner, lease.generation);
+    await worktreeManager.assertMissionRepositoryAuthorized({
+      projectId: integration.projectId,
+      missionId: integration.missionId,
+      action: 'integration-head-reconcile'
+    });
+    await assertInputSetCurrent(context, inputSet, 'head-reconcile');
+    const currentMain = await mainGuard(binding);
+    if (!currentMain.clean || currentMain.digest !== mainBefore.digest) {
+      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
+        'Integration 恢复前用户主工作区发生变化');
+    }
     const workspace = await inspectIntegrationWorkspace(
       managed, binding, integration.currentCommit, { allowHeadMismatch: true }
     );
+    if (!workspace.status.clean) {
+      throw integrationError('WORKTREE_NOT_CLEAN',
+        'Integration 恢复前索引或工作树不干净');
+    }
     let actualHead = workspace.head;
     if (actualHead === integration.currentCommit) {
       return { currentHead: actualHead, recovered: [] };
@@ -1892,6 +2592,16 @@ export function createIntegrationManager({
             integrationId: integration.id, commit: next
           });
       }
+      const expectedTree = await expectedMergeTreeOid(binding, cursor, commit);
+      if (expectedTree.conflicted || expectedTree.treeOid !== object.tree) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          'Integration 恢复提交的树不是受控父树与源增量的唯一结果', {
+            integrationId: integration.id,
+            commit: next,
+            expectedTree: expectedTree.treeOid,
+            actualTree: object.tree
+          });
+      }
       const diffResult = await git.run([
         'diff', '--name-status', '-z', '--find-renames', '--no-ext-diff',
         '--no-textconv', cursor, next, '--'
@@ -1955,7 +2665,7 @@ export function createIntegrationManager({
     );
     await reconcileIntegrationHead({
       context, inputSet, integration:currentIntegration, managed, binding,
-      operation, lease
+      operation, lease, mainBefore
     });
     currentIntegration = getIntegration(
       integration.projectId, integration.missionId, integration.id
@@ -1969,7 +2679,32 @@ export function createIntegrationManager({
       currentCommit: currentIntegration.currentCommit,
       lastSuccessCommit: currentIntegration.lastSuccessCommit
     };
-    async function applyStepCheckOutcome(source, integrationCommit, checkResult) {
+
+    async function boundaryOrRecord(options) {
+      try {
+        return await assertIntegrationBoundary(options);
+      } catch (error) {
+        if (!['PROJECT_REPOSITORY_NOT_AUTHORIZED',
+          'MISSION_NOT_FOUND', 'INTEGRATION_NOT_READY',
+          'WORKTREE_RECOVERY_REQUIRED'].includes(error?.code)) {
+          try {
+            await recordBoundaryFailure({
+              context, inputSet, integration: currentIntegration,
+              managed, mainBefore, operation, lease, error,
+              stage: options.stage
+            });
+          } catch {
+            // Preserve the boundary failure first; a concurrently changed lease
+            // must not be rewritten by this caller.
+          }
+        }
+        throw error;
+      }
+    }
+
+    async function applyStepCheckOutcome(
+      source, integrationCommit, checkResult, { advanceSuccess = true } = {}
+    ) {
       checks.push({ commit: integrationCommit, ...checkResult });
       if (checkResult.configured && !checkResult.passed) {
         const evidence = integrationEvidence({
@@ -2011,60 +2746,75 @@ export function createIntegrationManager({
         });
         return receipt;
       }
-      if (checkResult.configured) {
-        progress.lastSuccessCommit = integrationCommit;
-        transaction(() => {
-          assertMissionRunning(
-            currentIntegration.projectId, currentIntegration.missionId
-          );
-          assertOperationLease(operation.id, lease.owner, lease.generation);
-          const now=timeIso(clock);
-          const updated = db.prepare(`UPDATE integration_bindings SET last_success_commit=?,updated_at=?
-            WHERE id=? AND current_commit=?`).run(
-            integrationCommit,now,currentIntegration.id,integrationCommit
-          );
-          if (updated.changes !== 1) {
-            throw integrationError('INTEGRATION_NOT_READY',
-              '成功检查点提交前 Integration 已发生变化');
-          }
-        });
+      if (checkResult.configured && advanceSuccess
+          && integrationCommit !== progress.lastSuccessCommit) {
+        const successMapping = getMappings(currentIntegration.id).find(mapping =>
+          mapping.status === 'applied'
+          && mapping.integrationCommit === progress.lastSuccessCommit);
+        if (!successMapping || source.sequence > successMapping.sequence) {
+          const previousSuccess = progress.lastSuccessCommit;
+          progress.lastSuccessCommit = integrationCommit;
+          transaction(() => {
+            assertMissionRunning(
+              currentIntegration.projectId, currentIntegration.missionId
+            );
+            assertOperationLease(operation.id, lease.owner, lease.generation);
+            const now=timeIso(clock);
+            const updated = db.prepare(`UPDATE integration_bindings SET
+              last_success_commit=?,updated_at=?
+              WHERE id=? AND last_success_commit=? AND state='integrating'`).run(
+              integrationCommit, now, currentIntegration.id, previousSuccess
+            );
+            if (updated.changes !== 1) {
+              throw integrationError('INTEGRATION_NOT_READY',
+                '成功检查点提交前 Integration 已发生变化');
+            }
+          });
+        }
       }
       return null;
     }
+
     for (const source of inputSet.commits) {
       if (applied.has(source.oid)) {
         const existingMapping = existingMappings.find(mapping =>
           mapping.status === 'applied' && mapping.sourceCommit === source.oid);
+        if (!existingMapping?.integrationCommit || !existingMapping.treeOid) {
+          throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+            '已应用源提交缺少可核查的 Integration mapping', {
+              sourceCommit: source.oid
+            });
+        }
+        const retained = Boolean(
+          retainedMappingProof(currentIntegration, existingMapping.integrationCommit)
+        );
+        await boundaryOrRecord({
+          context, inputSet, integration: currentIntegration,
+          managed, binding, operation, lease, mainBefore,
+          expectedHead: progress.currentCommit,
+          stage: retained ? 'retained-step-check' : 'resumed-step-check',
+          requireClean: true
+        });
         const checkResult = await ensureStepChecks({
           integration:currentIntegration,
           commitOid:existingMapping.integrationCommit,
+          treeOid: existingMapping.treeOid,
           workspacePath:managed.path, operation, lease,
-          managed, binding, mainBefore
+          managed, binding, mainBefore, context, inputSet
         });
         const stopped = await applyStepCheckOutcome(
-          source, existingMapping.integrationCommit, checkResult
+          source, existingMapping.integrationCommit, checkResult,
+          { advanceSuccess: true }
         );
         if (stopped) return stopped;
         continue;
       }
-      assertMissionRunning(integration.projectId, integration.missionId);
-      assertOperationLease(operation.id, lease.owner, lease.generation);
-      const live = await worktreeManager.inspectExistingManaged(
-        worktreeManager.getManagedById(managed.id),
-        binding,
-        {
-          requireClean:true,
-          expectedHead:progress.currentCommit,
-          expectedBranch:managed.branch,
-          purpose:'integration-apply'
-        }
-      );
-      const guardBefore = await mainGuard(binding);
-      if (guardBefore.digest !== mainBefore.digest) {
-        throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-          'Integration 期间用户主工作区发生变化，停止后续步骤');
-      }
-      assertOperationLease(operation.id, lease.owner, lease.generation);
+      await boundaryOrRecord({
+        context, inputSet, integration: currentIntegration,
+        managed, binding, operation, lease, mainBefore,
+        expectedHead: progress.currentCommit,
+        stage: 'before-apply', requireClean: true
+      });
       const mappingInput = {
         sequence: source.sequence,
         workstreamKey: source.workstreamKey,
@@ -2083,19 +2833,44 @@ export function createIntegrationManager({
           source,
           beforeCommit: progress.currentCommit
         });
-        await worktreeManager.inspectExistingManaged(
-          worktreeManager.getManagedById(managed.id),
-          binding,
-          {
-            requireClean:false,
-            expectedHead:progress.currentCommit,
-            expectedBranch:managed.branch,
-            purpose:'post-before-apply-identity'
-          }
-        );
-        assertMissionRunning(integration.projectId, integration.missionId);
-        assertOperationLease(operation.id, lease.owner, lease.generation);
+        const postCallback = await boundaryOrRecord({
+          context, inputSet, integration: currentIntegration,
+          managed, binding, operation, lease, mainBefore,
+          expectedHead: progress.currentCommit,
+          stage: 'after-before-apply', requireClean: true,
+          allowPreexistingConflict: true
+        });
+        if (postCallback.preexistingConflict) {
+          const conflicts = postCallback.status.entries
+            .filter(entry => entry.conflict)
+            .map(entry => entry.path);
+          await recordConflict({
+            context, inputSet, integration: currentIntegration, managed,
+            binding, mappingInput, conflictPaths: conflicts, mainBefore,
+            operation, lease
+          });
+          const receipt = {
+            integrationId: currentIntegration.id,
+            state: 'conflict',
+            conflictPaths: conflicts,
+            failedSequence: source.sequence,
+            sourceCommit: source.oid,
+            lastSuccessCommit: progress.lastSuccessCommit,
+            preserved: true
+          };
+          worktreeManager.releaseOperation(operation.id, lease.owner, {
+            state: 'committed', evidence: { receipt },
+            errorCode: 'MERGE_CONFLICT',
+            errorSummary: 'Integration cherry-pick 冲突',
+            nextManagedState: 'preserved'
+          });
+          throw integrationError('INTEGRATION_CONFLICT',
+            'Integration 在真实内容冲突处停止，现场和失败点已保留', receipt);
+        }
       }
+      const expectedTree = await expectedMergeTreeOid(
+        binding, progress.currentCommit, source
+      );
       const picked = await git.run([
         'cherry-pick', '--no-commit', source.oid
       ], { cwd: managed.path, allowNonZero: true, commandTimeoutMs: 30000 });
@@ -2150,8 +2925,15 @@ export function createIntegrationManager({
       }
       if (afterStatus.entries.some(entry => entry.conflict || entry.unstaged
           || entry.untracked || !entry.staged)) {
-        throw integrationError('INTEGRATION_INPUT_INVALID',
+        const error = integrationError('INTEGRATION_INPUT_INVALID',
           'cherry-pick 成功后的索引或工作树状态不符合受控集成条件');
+        try {
+          await recordBoundaryFailure({
+            context, inputSet, integration: currentIntegration, managed,
+            mainBefore, operation, lease, error, stage: 'post-cherry-pick'
+          });
+        } catch { /* preserve original rejection */ }
+        throw error;
       }
       if (!afterStatus.entries.some(entry => entry.staged)) {
         await git.run(['cherry-pick', '--abort'], {
@@ -2192,26 +2974,19 @@ export function createIntegrationManager({
         !matchesAny(relative, workstream.write_scope)
         || matchesAny(relative, sensitivePatterns)
         || matchesAny(relative, forbiddenPatterns))) {
-        await git.run(['cherry-pick', '--abort'], {
-          cwd:managed.path, allowNonZero:true
-        });
         const failureCode = 'SCOPE_VIOLATION';
-        await recordApplyFailure({
-          context,inputSet,integration:currentIntegration,managed,mappingInput,
-          mainBefore,failureCode,
-          failureSummary:'应用后的暂存路径越过 Workstream 或敏感文件约束',
-          operation, lease
-        });
-        worktreeManager.releaseOperation(operation.id, lease.owner, {
-          state:'committed',
-          evidence:{ receipt:{ integrationId:currentIntegration.id,state:'failed',
-            failedSequence:source.sequence,sourceCommit:source.oid,
-            failureCode,lastSuccessCommit:progress.lastSuccessCommit } },
-          errorCode:failureCode,errorSummary:'Integration 改动范围校验失败'
-        });
-        return { integrationId:currentIntegration.id,state:'failed',
-          failedSequence:source.sequence,sourceCommit:source.oid,
-          failureCode,lastSuccessCommit:progress.lastSuccessCommit };
+        const error = integrationError('INTEGRATION_INPUT_INVALID',
+          '应用后的暂存路径越过 Workstream 或敏感文件约束', {
+            failureCode,
+            paths: changedPaths.slice(0, 64)
+          });
+        try {
+          await recordBoundaryFailure({
+            context, inputSet, integration: currentIntegration, managed,
+            mainBefore, operation, lease, error, stage: 'staged-tree-proof'
+          });
+        } catch { /* preserve original rejection */ }
+        throw error;
       }
       const treeResult = await git.run(['write-tree'], { cwd:managed.path });
       assertOperationLease(operation.id, lease.owner, lease.generation);
@@ -2219,6 +2994,27 @@ export function createIntegrationManager({
       if (!HASH_PATTERN.test(treeOid)) {
         throw integrationError('INTEGRATION_INPUT_INVALID', 'Git write-tree 输出无效');
       }
+      if (expectedTree.conflicted || treeOid !== expectedTree.treeOid) {
+        const error = integrationError('INTEGRATION_INPUT_INVALID',
+          'Integration 暂存结果不等于受控父树与源增量的唯一结果', {
+            expectedTree: expectedTree.treeOid,
+            actualTree: treeOid,
+            conflicted: expectedTree.conflicted
+          });
+        try {
+          await recordBoundaryFailure({
+            context, inputSet, integration: currentIntegration, managed,
+            mainBefore, operation, lease, error, stage: 'expected-tree-mismatch'
+          });
+        } catch { /* preserve original rejection */ }
+        throw error;
+      }
+      await boundaryOrRecord({
+        context, inputSet, integration: currentIntegration,
+        managed, binding, operation, lease, mainBefore,
+        expectedHead: progress.currentCommit,
+        stage: 'post-tree-proof', requireClean: false
+      });
       const sourceObject = await inspectCommitObject(
         binding.repositoryRealPath, source.oid
       );
@@ -2294,17 +3090,21 @@ export function createIntegrationManager({
           });
       }
       progress.currentCommit = integrationCommit;
-      const guardAfter = await mainGuard(binding);
-      if (guardAfter.digest !== mainBefore.digest) {
-        throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-          'Integration 提交期间用户主工作区发生变化');
-      }
-      assertOperationLease(operation.id, lease.owner, lease.generation);
+      currentIntegration = getIntegration(
+        integration.projectId, integration.missionId, integration.id
+      );
+      await boundaryOrRecord({
+        context, inputSet, integration: currentIntegration,
+        managed, binding, operation, lease, mainBefore,
+        expectedHead: integrationCommit,
+        stage: 'after-mapping', requireClean: true
+      });
       const checkResult = await ensureStepChecks({
         integration:currentIntegration,
         commitOid:integrationCommit,
+        treeOid,
         workspacePath:managed.path, operation, lease,
-        managed, binding, mainBefore
+        managed, binding, mainBefore, context, inputSet
       });
       const stopped = await applyStepCheckOutcome(
         source, integrationCommit, checkResult
@@ -2315,24 +3115,26 @@ export function createIntegrationManager({
       );
     }
     const finalCommit = progress.currentCommit;
-    assertMissionRunning(
-      currentIntegration.projectId, currentIntegration.missionId
+    currentIntegration = getIntegration(
+      integration.projectId, integration.missionId, integration.id
     );
-    const guardFinal = await mainGuard(binding);
-    if (guardFinal.digest !== mainBefore.digest) {
-      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-        'Integration 结束后用户主工作区发生变化');
-    }
-    assertOperationLease(operation.id, lease.owner, lease.generation);
+    await boundaryOrRecord({
+      context, inputSet, integration: currentIntegration,
+      managed, binding, operation, lease, mainBefore,
+      expectedHead: finalCommit,
+      stage: 'before-final-verification', requireClean: true
+    });
     if (currentIntegration.scope === 'predecessors') {
       const mappings = getMappings(currentIntegration.id);
-      const stepConfigured = allRequiredStepChecksPassed(currentIntegration.id);
+      const stepStatus = stepCheckStatus(currentIntegration);
+      const stepConfigured = stepStatus.passed;
       const finalState = stepConfigured ? 'completed' : 'pending_verification';
       const evidence = integrationEvidence({
         context,inputSet,integration:currentIntegration,mappings,mainBefore,checks,
         state:finalState,extra:{
           lastSuccessCommit:progress.lastSuccessCommit,
-          trustedVerification:stepConfigured
+          trustedVerification:stepConfigured,
+          missingStepChecks: stepStatus.missing
         }
       });
       const result = transaction(() => {
@@ -2347,7 +3149,7 @@ export function createIntegrationManager({
           finalState,finalCommit,
           stepConfigured ? finalCommit : progress.lastSuccessCommit,
           canonicalJson(evidence),evidenceDigest(evidence),
-          stepConfigured ? null : 'TRUSTED_STEP_CHECK_NOT_CONFIGURED',
+          stepConfigured ? null : 'TRUSTED_STEP_CHECKS_INCOMPLETE',
           stepConfigured ? null : '缺少受信步级检查，不能授予后继启动资格',
           now,currentIntegration.id
         );
@@ -2387,32 +3189,71 @@ export function createIntegrationManager({
       }
       return result;
     }
-    const finalCheckResult = await executeChecks({
-      integration:currentIntegration,
-      checks:trustedFinalChecks,
-      phase:'final',
-      commitOid:finalCommit,
-      workspacePath:managed.path, operation, lease,
-      managed, binding, mainBefore
-    });
-    checks.push({ commit:finalCommit, ...finalCheckResult });
-    const mappings = getMappings(currentIntegration.id);
     const finalTreeResult = await git.run([
       'rev-parse', '--verify', `${finalCommit}^{tree}`
     ], { cwd:binding.repositoryRealPath });
     const finalTree = finalTreeResult.stdout.toString('utf8').trim().toLowerCase();
-    const stepsVerified = allRequiredStepChecksPassed(currentIntegration.id);
-    const finalState = !stepsVerified || !finalCheckResult.configured
-      ? 'pending_verification'
-      : finalCheckResult.passed ? 'completed' : 'checks_failed';
+    if (!HASH_PATTERN.test(finalTree)) {
+      throw integrationError('INTEGRATION_INPUT_INVALID',
+        '无法读取最终 Integration 提交树');
+    }
+    let finalCheckResult;
+    try {
+      finalCheckResult = await executeChecks({
+        integration:currentIntegration,
+        checks:trustedFinalChecks,
+        phase:'final',
+        commitOid:finalCommit,
+        treeOid: finalTree,
+        workspacePath:managed.path, operation, lease,
+        assertWorkspace: async () => {
+          await boundaryOrRecord({
+            context, inputSet, integration: currentIntegration,
+            managed, binding, operation, lease, mainBefore,
+            expectedHead: finalCommit,
+            stage: 'final-check', requireClean: true,
+            requireIgnoredClean: true
+          });
+        }
+      });
+    } catch (error) {
+      if (error?.code === 'TRUSTED_CHECK_CONFIGURATION_CHANGED') {
+        throw error;
+      }
+      throw error;
+    }
+    checks.push({ commit:finalCommit, ...finalCheckResult });
+    const mappings = getMappings(currentIntegration.id);
+    await boundaryOrRecord({
+      context, inputSet, integration: currentIntegration,
+      managed, binding, operation, lease, mainBefore,
+      expectedHead: finalCommit,
+      stage: 'after-final-check', requireClean: true,
+      requireIgnoredClean: true
+    });
+    const stepStatus = stepCheckStatus(currentIntegration);
+    const stepsVerified = stepStatus.passed;
+    const requiredFinalKindsCovered = missingRequiredFinalKinds.length === 0;
+    const configuredFinalFailure = finalCheckResult.configured
+      && !finalCheckResult.passed;
+    const finalState = configuredFinalFailure
+      ? 'checks_failed'
+      : (!stepsVerified || !requiredFinalKindsCovered
+        || !finalCheckResult.configured)
+        ? 'pending_verification'
+        : finalCheckResult.passed ? 'completed' : 'checks_failed';
     const pendingReason = !stepsVerified
-      ? 'TRUSTED_STEP_CHECK_NOT_CONFIGURED'
-      : 'FINAL_CHECKS_NOT_CONFIGURED';
+      ? 'TRUSTED_STEP_CHECKS_INCOMPLETE'
+      : !requiredFinalKindsCovered
+        ? 'REQUIRED_FINAL_CHECK_KINDS_MISSING'
+        : 'FINAL_CHECKS_NOT_CONFIGURED';
     const evidence = integrationEvidence({
       context,inputSet,integration:currentIntegration,mappings,mainBefore,checks,
       state:finalState,extra:{
         finalTree,
         stepsVerified,
+        missingStepChecks: stepStatus.missing,
+        missingFinalKinds: [...missingRequiredFinalKinds],
         finalChecksConfigured:finalCheckResult.configured,
         finalChecksPassed:finalState === 'completed'
           && finalCheckResult.passed
@@ -2434,8 +3275,10 @@ export function createIntegrationManager({
         finalState === 'completed' ? null
           : finalState === 'pending_verification'
             ? (!stepsVerified
-              ? 'Git 集成成功，但缺少受信步级检查，保持待验证'
-              : 'Git 集成成功，但缺少受信最终检查，保持待验证')
+              ? 'Git 集成成功，但步级检查证据不完整，保持待验证'
+              : !requiredFinalKindsCovered
+                ? 'Git 集成成功，但最终检查缺少必要的 test/build/lint 类别'
+                : 'Git 集成成功，但缺少受信最终检查，保持待验证')
             : '受信最终检查失败',
         now,currentIntegration.id
       );
@@ -2451,15 +3294,18 @@ export function createIntegrationManager({
         evidenceDigest:evidenceDigest(evidence),
         mappingCount:mappings.length,finalTree,
         checkedCommit:finalCommit,
-        checks:finalCheckResult.results
+        checks:finalCheckResult.results,
+        missingFinalKinds: [...missingRequiredFinalKinds]
       };
       const updatedOperation = db.prepare(`UPDATE worktree_operations SET state='committed',
         evidence_json=?,error_code=?,error_summary=?,
         lease_owner=NULL,lease_expires_at=NULL,updated_at=?
         WHERE id=? AND lease_owner=? AND lease_generation=?`).run(
         canonicalJson({ receipt:value }),
-        finalState === 'completed' ? null : 'INTEGRATION_CHECK_PENDING',
-        finalState === 'completed' ? null : 'Integration 保留待验证状态',
+        finalState === 'completed' ? null : finalState === 'checks_failed'
+          ? 'INTEGRATION_CHECK_FAILED' : pendingReason,
+        finalState === 'completed' ? null : finalState === 'checks_failed'
+          ? '受信 Integration 最终检查失败' : 'Integration 保留待验证状态',
         now, operation.id, lease.owner, lease.generation
       );
       if (updatedOperation.changes !== 1) {
@@ -2476,6 +3322,7 @@ export function createIntegrationManager({
     context, inputSet, requestFingerprint
   }) {
     assertMissionRunning(projectId, missionId);
+    let supersededExisting = null;
     const existing = mapIntegration(db.prepare(`SELECT * FROM integration_bindings
       WHERE project_id=? AND mission_id=? AND plan_id=? AND scope=?
         AND target_task_id IS ?
@@ -2497,41 +3344,51 @@ export function createIntegrationManager({
       const acceptedState = scope === 'predecessors'
         ? ['completed'] : ['completed','pending_verification']
       if (acceptedState.includes(existing.state)) {
-        const proof = await verifyIntegrationTree(
-          existing, inputSet.commits.map(item => item.snapshotId)
-        );
-        return {
-          integrationId:existing.id,
-          scope:existing.scope,
-          targetTaskId:existing.targetTaskId,
-          commit:existing.currentCommit,
-          state:existing.state,
-          verified:existing.state === 'completed',
-          inputDigest:existing.inputDigest,
-          evidenceDigest:existing.evidenceDigest,
-          mappingCount:proof.mappings.length,
-          finalTree:proof.treeOid,
-          reused:true
-        };
-      }
-      const initialOperation = worktreeManager.getOperationByKey(
-        projectId,missionId,'integration',actor,idempotencyKey
-      );
-      if (initialOperation?.state === 'committed') {
-        const receipt = initialOperation.evidence.receipt;
-        if (receipt?.state === 'conflict') {
-          throw integrationError('INTEGRATION_CONFLICT',
-            '原 Integration 请求已确定发生冲突', receipt);
+        if (integrationProofMatches(existing)) {
+          const proof = await verifyIntegrationTree(
+            existing, inputSet.commits.map(item => item.snapshotId)
+          );
+          return {
+            integrationId:existing.id,
+            scope:existing.scope,
+            targetTaskId:existing.targetTaskId,
+            commit:existing.currentCommit,
+            state:existing.state,
+            verified:existing.state === 'completed',
+            inputDigest:existing.inputDigest,
+            evidenceDigest:existing.evidenceDigest,
+            mappingCount:proof.mappings.length,
+            finalTree:proof.treeOid,
+            reused:true
+          };
         }
-        return { ...receipt, replayed:true };
+        supersededExisting = existing;
       }
-      if (['integrating','prepared'].includes(existing.state)) {
+      const initialOperation = supersededExisting
+        ? null
+        : operationForExternalCommand({
+          projectId, missionId, actor, idempotencyKey,
+          operation: 'integration', scope, targetTaskId,
+          requestFingerprint
+        });
+      if (initialOperation?.state === 'committed') {
+        return operationReceipt(initialOperation, { historical: true });
+      }
+      if (!supersededExisting
+          && ['integrating','prepared'].includes(existing.state)) {
         let operation = initialOperation;
         if (!operation) {
           assertIntegrationResourceAvailable(existing.id);
           const parameters = {
             projectId,missionId,integrationId:existing.id,
-            inputDigest:inputSet.digest
+            inputDigest:inputSet.digest,
+            checkRequirementDigest,
+            externalCommand: {
+              operation: 'integration',
+              scope,
+              targetTaskId: targetTaskId ?? null,
+              requestFingerprint
+            }
           };
           const reservedRecover = worktreeManager.reserveOperation({
             projectId,missionId,kind:'recover',actor,idempotencyKey,
@@ -2595,18 +3452,20 @@ export function createIntegrationManager({
           errorCode:existing.errorCode
         });
       }
-      return {
-        integrationId:existing.id,
-        scope:existing.scope,
-        targetTaskId:existing.targetTaskId,
-        commit:existing.currentCommit,
-        state:existing.state,
-        verified:false,
-        inputDigest:existing.inputDigest,
-        evidenceDigest:existing.evidenceDigest,
-        mappingCount:getMappings(existing.id).length,
-        reused:true
-      };
+      if (!supersededExisting) {
+        return {
+          integrationId:existing.id,
+          scope:existing.scope,
+          targetTaskId:existing.targetTaskId,
+          commit:existing.currentCommit,
+          state:existing.state,
+          verified:false,
+          inputDigest:existing.inputDigest,
+          evidenceDigest:existing.evidenceDigest,
+          mappingCount:getMappings(existing.id).length,
+          reused:true
+        };
+      }
     }
     const maxGeneration = Number(db.prepare(`SELECT COALESCE(MAX(generation),0) n
       FROM integration_bindings WHERE project_id=? AND mission_id=? AND plan_id=?`).get(
@@ -2621,6 +3480,8 @@ export function createIntegrationManager({
       projectId,missionId,planId:context.approvedPlan.id,
       scope,targetTaskId,generation,inputDigest:inputSet.digest,
       requestFingerprint,
+      checkRequirementDigest,
+      revalidatesIntegrationId: supersededExisting?.id ?? null,
       sourceWorkspaceIds:inputSet.inputs.map(input => input.managed.id)
     };
     const requestHash = digest({
@@ -2663,6 +3524,37 @@ export function createIntegrationManager({
         assertMissionRunning(projectId, missionId);
         assertOperationLease(operation.id, lease.owner, lease.generation);
         const now = timeIso(clock);
+        if (supersededExisting) {
+          const currentSuperseded = getIntegration(
+            projectId, missionId, supersededExisting.id
+          );
+          if (!currentSuperseded
+              || currentSuperseded.state !== supersededExisting.state) {
+            throw integrationError('INTEGRATION_NOT_READY',
+              '待重新验证的 Integration 状态已发生变化');
+          }
+          const supersededEvidence = {
+            ...currentSuperseded.evidence,
+            supersededByRevalidation: {
+              integrationId,
+              generation,
+              checkRequirementDigest,
+              reason: 'CHECK_REQUIREMENTS_CHANGED',
+              at: now
+            }
+          };
+          const updatedOld = db.prepare(`UPDATE integration_bindings
+            SET state='superseded',evidence_json=?,evidence_digest=?,updated_at=?
+            WHERE id=? AND state=?`).run(
+            canonicalJson(supersededEvidence),
+            evidenceDigest(supersededEvidence),
+            now, currentSuperseded.id, currentSuperseded.state
+          );
+          if (updatedOld.changes !== 1) {
+            throw integrationError('INTEGRATION_NOT_READY',
+              '旧 Integration 无法原子切换为历史记录');
+          }
+        }
         const workspaceId = `wt_${randomUUID().replaceAll('-', '')}`;
         db.prepare(`INSERT INTO managed_worktrees (
           id,project_id,mission_id,owner_kind,owner_id,integration_id,
@@ -2677,8 +3569,11 @@ export function createIntegrationManager({
           derived.workspacePath,derived.workspacePath.toLowerCase(),
           derived.branch,context.missionBinding.baseCommit,now,now
         );
-        const initialEvidence = JSON.stringify({
+        const initialEvidence = canonicalJson({
           schemaVersion:1,scope,state:'prepared',
+          checkRequirements,
+          checkRequirementDigest,
+          revalidatesIntegrationId: supersededExisting?.id ?? null,
           sourceWorkspaceIds:inputSet.inputs.map(input => input.managed.id)
         });
         const initialDigest = hash(initialEvidence);
@@ -2737,6 +3632,7 @@ export function createIntegrationManager({
   async function continueIntegration({
     operation, lease, integration, managed, binding, context, inputSet
   }) {
+    let mainBefore = null;
     try {
       assertMissionRunning(integration.projectId, integration.missionId);
       const checked = await worktreeManager.preflightMission({
@@ -2745,7 +3641,7 @@ export function createIntegrationManager({
         phase:'integration'
       });
       assertMissionRunning(integration.projectId, integration.missionId);
-      const mainBefore = await mainGuard(binding);
+      mainBefore = await mainGuard(binding);
       if (!mainBefore.clean) {
         throw integrationError('WORKSPACE_NOT_CLEAN',
           '主工作区在 Integration 开始前不干净');
@@ -2759,13 +3655,28 @@ export function createIntegrationManager({
         assertMissionRunning(integration.projectId, integration.missionId);
         assertOperationLease(operation.id, lease.owner, lease.generation);
         const now=timeIso(clock);
+        const current = getIntegration(
+          integration.projectId, integration.missionId, integration.id
+        );
+        if (!current) {
+          throw integrationError('INTEGRATION_NOT_READY',
+            'Integration 在开始前消失');
+        }
+        const evidence = {
+          ...(current.evidence || {}),
+          schemaVersion: 1,
+          scope: integration.scope,
+          state: 'integrating',
+          checkRequirements,
+          checkRequirementDigest,
+          mainStart: mainBefore,
+          binding: expectedEvidence
+        };
         return db.prepare(`UPDATE integration_bindings SET
           evidence_json=?,evidence_digest=?,updated_at=?
           WHERE id=? AND state IN ('prepared','integrating')`).run(
-          canonicalJson({ schemaVersion:1,scope:integration.scope,
-            state:'integrating',mainStart:mainBefore,
-            binding:expectedEvidence }),
-          digest(expectedEvidence),now,integration.id
+          canonicalJson(evidence),
+          evidenceDigest(evidence),now,integration.id
         );
       });
       if (update.changes !== 1) {
@@ -2776,6 +3687,18 @@ export function createIntegrationManager({
         operation,lease,integration,managed,binding,context,inputSet,mainBefore
       });
     } catch (error) {
+      if (error?.code === 'TRUSTED_CHECK_CONFIGURATION_CHANGED'
+          && mainBefore) {
+        const currentIntegration = getIntegration(
+          integration.projectId, integration.missionId, integration.id
+        );
+        if (currentIntegration?.state === 'integrating') {
+          return recordRecheckRequired({
+            context, inputSet, integration: currentIntegration,
+            managed, mainBefore, operation, lease, error
+          });
+        }
+      }
       const current = worktreeManager.getOperationById(operation.id);
       if (current && !['committed','manual'].includes(current.state)) {
         worktreeManager.releaseOperation(operation.id, lease.owner, {
@@ -2926,6 +3849,24 @@ export function createIntegrationManager({
     const old = getIntegration(projectId,missionId,integrationId);
     if (!old) throw integrationError('INTEGRATION_NOT_READY','Integration 不存在',{},404);
     if (old.state === 'superseded') {
+      const keyedOperation = worktreeManager.getOperationByKey(
+        projectId, missionId, null, owner, key
+      );
+      if (keyedOperation) {
+        if (keyedOperation.kind !== 'rollback'
+            || keyedOperation.parameters?.integrationId !== old.id) {
+          throw integrationError('IDEMPOTENCY_KEY_CONFLICT',
+            '相同命令键已用于其他回滚对象或操作类型', {
+              existingKind: keyedOperation.kind
+            });
+        }
+        if (keyedOperation.state === 'committed') {
+          const receipt = keyedOperation.evidence?.receipt;
+          if (!receipt) throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+            '已有回滚操作缺少可核查回执');
+          return { ...receipt, replayed: true };
+        }
+      }
       const rollbackId = old.evidence?.rollback?.newIntegrationId;
       const existing = rollbackId
         ? getIntegration(projectId,missionId,rollbackId) : null;
@@ -2938,7 +3879,7 @@ export function createIntegrationManager({
         integrationId:existing.id,workspaceId:existing.workspaceId,
         branch:managed?.branch ?? null,commit:existing.currentCommit,
         lastSuccessCommit:existing.lastSuccessCommit,state:existing.state,
-        rollbackOf:old.id,reused:true
+        rollbackOf:old.id,reused:true,replayed:false
       };
     }
     if (!['conflict','checks_failed','failed','manual'].includes(old.state)) {
@@ -2979,6 +3920,68 @@ export function createIntegrationManager({
         throw integrationError('WORKTREE_RECOVERY_REQUIRED',
           '最近成功 Integration 提交缺少可证明 mapping，拒绝回滚切换');
       }
+    }
+    const retainedProofs = [];
+    let proofParent = old.baseCommit;
+    const inputBySource = new Map(inputSet.commits.map(commit =>
+      [commit.oid, commit]));
+    for (const mapping of retainedMappings) {
+      const source = inputBySource.get(mapping.sourceCommit);
+      if (!source || source.sequence !== mapping.sequence
+          || source.workstreamKey !== mapping.workstreamKey
+          || source.runId !== mapping.runId
+          || source.snapshotId !== mapping.snapshotId
+          || mapping.beforeCommit !== proofParent
+          || !mapping.integrationCommit || !mapping.treeOid) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          '保留 mapping 与当前源提交链或父提交不一致', {
+            sequence: mapping.sequence,
+            sourceCommit: mapping.sourceCommit
+          });
+      }
+      const commitObject = await inspectCommitObject(
+        context.missionBinding.repositoryRealPath,
+        mapping.integrationCommit
+      );
+      if (commitObject.parents.length !== 1
+          || commitObject.parents[0] !== mapping.beforeCommit
+          || commitObject.tree !== mapping.treeOid) {
+        throw integrationError('WORKTREE_RECOVERY_REQUIRED',
+          '保留 Integration 提交的父链或目标树无法证明', {
+            sequence: mapping.sequence,
+            integrationCommit: mapping.integrationCommit
+          });
+      }
+      const oldCheckRows = db.prepare(`SELECT * FROM integration_checks
+        WHERE integration_id=? AND phase='step' AND commit_oid=?
+        ORDER BY sequence,id`).all(old.id, mapping.integrationCommit);
+      retainedProofs.push({
+        schemaVersion: 1,
+        sequence: mapping.sequence,
+        sourceMappingId: mapping.id,
+        originalIntegrationId: old.id,
+        originalGeneration: old.generation,
+        workstreamKey: mapping.workstreamKey,
+        taskId: mapping.taskId,
+        runId: mapping.runId,
+        snapshotId: mapping.snapshotId,
+        sourceCommit: mapping.sourceCommit,
+        beforeCommit: mapping.beforeCommit,
+        integrationCommit: mapping.integrationCommit,
+        treeOid: mapping.treeOid,
+        checks: oldCheckRows.map(row => ({
+          checkId: row.id,
+          checkKey: row.check_key,
+          checkKind: row.check_kind,
+          phase: row.phase,
+          commitOid: row.commit_oid,
+          treeOid: mapping.treeOid,
+          status: row.status,
+          commandDigest: row.command_digest,
+          cwdIsWorkspace: Number(row.cwd_is_workspace) === 1
+        }))
+      });
+      proofParent = mapping.integrationCommit;
     }
     const maxGeneration = Number(db.prepare(`SELECT COALESCE(MAX(generation),0) n
       FROM integration_bindings WHERE project_id=? AND mission_id=? AND plan_id=?`)
@@ -3059,7 +4062,10 @@ export function createIntegrationManager({
         rollbackOf:old.id,targetCommit:old.lastSuccessCommit,
         baseCommit:old.baseCommit,inputDigest:inputSet.digest,finalTree:tree,
         sourceWorkspaceIds:inputSet.inputs.map(input => input.managed.id),
-        retainedSourceSequence:retainedMappings.map(mapping=>mapping.sequence)
+        checkRequirements,
+        checkRequirementDigest,
+        retainedSourceSequence:retainedMappings.map(mapping=>mapping.sequence),
+        retainedProofs
       };
       const result=transaction(()=>{
         assertOperationLease(operation.id, lease.owner, lease.generation);
@@ -3086,7 +4092,7 @@ export function createIntegrationManager({
         ) VALUES (?,?,?,?,?,?,?,?,?,'integrating',?,?,?,?,?,?,?,?,?)`).run(
           newId,projectId,missionId,old.planId,old.scope,old.targetTaskId,
           managed.id,operation.id,generation,old.baseCommit,
-          old.lastSuccessCommit,old.lastSuccessCommit,inputSet.digest,
+          old.lastSuccessCommit,old.baseCommit,inputSet.digest,
           evidenceDigest(newEvidence),canonicalJson(newEvidence),owner,now,now
         );
         for (const mapping of retainedMappings) {

@@ -162,6 +162,14 @@ function check(key, kind, source) {
   };
 }
 
+function completeFinalChecks() {
+  return [
+    check('final-test', 'test', 'process.exit(0)'),
+    check('final-build', 'build', 'process.exit(0)'),
+    check('final-lint', 'lint', 'process.exit(0)')
+  ];
+}
+
 async function freePort() {
   const server = createServer();
   server.listen(0, '127.0.0.1');
@@ -1001,7 +1009,7 @@ async function caseF06() {
     name: 'remediation-f06-expired',
     workstreams: current => [workstream(current, 'A')],
     stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-    finalChecks: [check('final-pass', 'test', 'process.exit(0)')],
+    finalChecks: completeFinalChecks(),
     integrationBeforeApply: async ({ integrationId }) => {
       if (takeoverDone) return;
       takeoverDone = true;
@@ -1040,7 +1048,7 @@ async function caseF06() {
         runtimeMatrix: expired.runtimeMatrix,
         worktreeManager: manager,
         stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-        finalChecks: [check('final-pass', 'test', 'process.exit(0)')],
+        finalChecks: completeFinalChecks(),
         clock: expired.clock
       });
       takeover = await integrationManager.prepareFullIntegration({
@@ -1275,7 +1283,7 @@ async function caseF07() {
 
 async function caseF08() {
   const failingStep = [check('reject', 'test', 'process.exit(7)')];
-  const passingFinal = [check('final-ok', 'test', 'process.exit(0)')];
+  const passingFinal = completeFinalChecks();
   const stepFailure = await createWorktreeFixture({
     name: 'remediation-f08-step-recovery',
     workstreams: current => [workstream(current, 'A')],
@@ -1341,7 +1349,7 @@ async function caseF08() {
     name: 'remediation-f08-amended-head',
     workstreams: current => [workstream(current, 'A')],
     stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-    finalChecks: [check('final-pass', 'test', 'process.exit(0)')]
+    finalChecks: completeFinalChecks()
   });
   try {
     await amended.executeRun(amended.taskByKey('A'));
@@ -1364,7 +1372,7 @@ async function caseF08() {
     assert.notEqual(git(amended, workspace.path, 'rev-parse', 'HEAD'), beforeAmend);
     reopenFixture(amended, {
       stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-      finalChecks: [check('final-pass', 'test', 'process.exit(0)')]
+      finalChecks: completeFinalChecks()
     });
     amended.database.exec(`
       DROP TRIGGER remediation_deferred_failure;
@@ -1394,7 +1402,7 @@ async function caseF08() {
     name: 'remediation-f08-check-missing',
     workstreams: current => [workstream(current, 'A')],
     stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-    finalChecks: [check('final-pass', 'test', 'process.exit(0)')]
+    finalChecks: completeFinalChecks()
   });
   try {
     await missingCheck.executeRun(missingCheck.taskByKey('A'));
@@ -1414,7 +1422,7 @@ async function caseF08() {
       `SELECT count(*) n FROM integration_checks WHERE phase='step'`).n, 0);
     reopenFixture(missingCheck, {
       stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-      finalChecks: [check('final-pass', 'test', 'process.exit(0)')]
+      finalChecks: completeFinalChecks()
     });
     missingCheck.database.exec(`
       DROP TRIGGER remediation_deferred_failure;
@@ -1432,7 +1440,7 @@ async function caseF08() {
     assert.equal(one(missingCheck, `SELECT count(*) n FROM integration_checks
       WHERE phase='step' AND status='passed'`).n, 1);
     assert.equal(one(missingCheck, `SELECT count(*) n FROM integration_checks
-      WHERE phase='final' AND status='passed'`).n, 1);
+      WHERE phase='final' AND status='passed'`).n, 3);
     assert.equal(one(missingCheck,
       `SELECT count(*) n FROM integration_commits`).n, 1);
   } finally {
@@ -1443,7 +1451,7 @@ async function caseF08() {
     name: 'remediation-f08-checkpoint',
     workstreams: current => [workstream(current, 'A')],
     stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-    finalChecks: [check('final-pass', 'test', 'process.exit(0)')]
+    finalChecks: completeFinalChecks()
   });
   try {
     await checkpoint.executeRun(checkpoint.taskByKey('A'));
@@ -1466,7 +1474,7 @@ async function caseF08() {
     checkpoint.database.exec('DROP TRIGGER block_checkpoint');
     reopenFixture(checkpoint, {
       stepChecks: [check('step-pass', 'test', 'process.exit(0)')],
-      finalChecks: [check('final-pass', 'test', 'process.exit(0)')]
+      finalChecks: completeFinalChecks()
     });
     const recovered = await checkpoint.integration.prepareFullIntegration({
       projectId: checkpoint.projectId,

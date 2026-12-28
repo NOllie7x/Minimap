@@ -1655,6 +1655,77 @@ export function createRepository({
     );
   }
 
+  function captureCleanupResolution({
+    projectId, missionId, type, outcome, resolution, capturedAt
+  }) {
+    if (outcome !== 'approved' || resolution === null
+        || !['final_acceptance', 'synthesis_exception'].includes(type)
+        || !Array.isArray(resolution.workspaceIds)
+        || resolution.workspaceIds.length === 0) {
+      return resolution;
+    }
+    if (!database.prepare(`SELECT 1 AS found FROM sqlite_master
+      WHERE type='table' AND name='managed_worktrees'`).get()) {
+      return resolution;
+    }
+    const workspaces = {};
+    for (const workspaceId of resolution.workspaceIds) {
+      if (typeof workspaceId !== 'string' || !workspaceId.trim()) continue;
+      const managed = database.prepare(`SELECT * FROM managed_worktrees
+        WHERE project_id=? AND mission_id=? AND id=?`).get(
+        projectId, missionId, workspaceId
+      );
+      if (!managed) {
+        workspaces[workspaceId] = null;
+        continue;
+      }
+      const run = managed.run_id
+        ? database.prepare(`SELECT id,attempt,lease_generation,state,head_commit
+            FROM agent_runs WHERE project_id=? AND mission_id=? AND id=?`).get(
+          projectId, missionId, managed.run_id
+        )
+        : null;
+      const finals = database.prepare(`SELECT id,head_commit,branch,attempt,
+          generation,verification_status,delivery_state,evidence_digest
+        FROM run_snapshots
+        WHERE project_id=? AND mission_id=? AND workspace_id=?
+          AND phase='final'
+        ORDER BY created_at,id`).all(projectId, missionId, workspaceId);
+      const verifiedFinal = finals.length === 1
+        && finals[0].verification_status === 'passed'
+        && ['deliverable', 'consumed'].includes(finals[0].delivery_state)
+        ? finals[0] : null;
+      workspaces[workspaceId] = {
+        schemaVersion: 1,
+        projectId,
+        missionId,
+        workspaceId,
+        ownerKind: managed.owner_kind,
+        runId: managed.run_id ?? null,
+        attempt: managed.attempt ?? run?.attempt ?? null,
+        generation: run?.lease_generation ?? null,
+        runStateAtResolution: run?.state ?? null,
+        version: verifiedFinal?.head_commit
+          ?? run?.head_commit ?? managed.base_commit,
+        branch: verifiedFinal?.branch ?? managed.branch,
+        snapshotId: verifiedFinal?.id ?? null,
+        snapshotVerificationStatus: verifiedFinal?.verification_status ?? null,
+        snapshotDeliveryState: verifiedFinal?.delivery_state ?? null,
+        snapshotEvidenceDigest: verifiedFinal?.evidence_digest ?? null,
+        capturedAt
+      };
+    }
+    const { cleanupBindings: _untrusted, ...baseResolution } = resolution;
+    return {
+      ...baseResolution,
+      cleanupBindings: {
+        schemaVersion: 1,
+        capturedBy: 'trusted-server-decision-transaction',
+        workspaces
+      }
+    };
+  }
+
   function decisionTransaction(operation, input, actor, work) {
     const { idempotencyKey, requestId = null, ...body } = input;
     if (requestId !== null) requireNonEmptyString(requestId, 'requestId', 'INVALID_DECISION');
@@ -2247,6 +2318,16 @@ export function createRepository({
           decisionId,
           expiresAt: current.expiresAt,
           resolvedAt
+        });
+      }
+      if (resolution !== null) {
+        resolution = captureCleanupResolution({
+          projectId,
+          missionId,
+          type: current.type,
+          outcome,
+          resolution,
+          capturedAt: resolvedAt
         });
       }
       const resolutionJson = resolution === null ? null : canonicalJson(resolution);

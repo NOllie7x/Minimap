@@ -284,7 +284,11 @@ try {
       name: 'integration-rollback',
       workstreams: current => [workstream(current, 'A')],
       stepChecks: [failCheck],
-      finalChecks: [{ ...failCheck, key: 'fixture-final' }]
+      finalChecks: [
+        { ...failCheck, key: 'fixture-final-test', kind: 'test' },
+        { ...failCheck, key: 'fixture-final-build', kind: 'build' },
+        { ...failCheck, key: 'fixture-final-lint', kind: 'lint' }
+      ]
     });
     try {
       const a = await setup.executeRun(setup.taskByKey('A'));

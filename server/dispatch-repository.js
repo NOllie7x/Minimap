@@ -1123,18 +1123,22 @@ export function createDispatchRepository({
             || !/^[a-f0-9]{64}$/.test(input.snapshotDigest)) {
           conflict('RUN_VERIFICATION_EVIDENCE_INVALID','验证快照摘要无效');
         }
-        snapshot = db.prepare(`SELECT * FROM run_snapshots
-          WHERE project_id=? AND mission_id=? AND run_id=? AND id=?
+        const finalSnapshots = db.prepare(`SELECT * FROM run_snapshots
+          WHERE project_id=? AND mission_id=? AND run_id=?
             AND workspace_id IN (SELECT id FROM managed_worktrees
               WHERE project_id=? AND mission_id=? AND run_id=?)
-            AND attempt=? AND generation=? AND phase='final'`).get(
-          run.project_id,run.mission_id,run.id,snapshotId,
+            AND attempt=? AND generation=? AND phase='final'
+          ORDER BY created_at,id`).all(
+          run.project_id,run.mission_id,run.id,
           run.project_id,run.mission_id,run.id,run.attempt,run.lease_generation
         );
-        if (!snapshot || snapshot.verification_status !== 'pending'
+        snapshot = finalSnapshots.length === 1 ? finalSnapshots[0] : null;
+        if (finalSnapshots.length > 1 || !snapshot
+            || snapshot.id !== snapshotId
+            || snapshot.verification_status !== 'pending'
             || snapshot.evidence_digest !== input.snapshotDigest) {
           conflict('RUN_VERIFICATION_EVIDENCE_INVALID',
-            '独立验证未绑定当前 Attempt 的未决最终快照');
+            '独立验证未绑定当前 Attempt 唯一的未决最终快照');
         }
       }
       const exitCandidate = input.exitEventId == null

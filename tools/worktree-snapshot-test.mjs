@@ -382,9 +382,9 @@ function approvedDecision(setup, resolution, suffix) {
       projectId: setup.projectId,
       missionId: setup.missionId,
       runId: b.created.runId,
-      phase: 'final',
+      phase: 'observation',
       actor: 'owner',
-      idempotencyKey: 'manual-unrelated-snapshot'
+      idempotencyKey: 'manual-unrelated-observation'
     });
     assert.equal(unrelated.deliveryState, 'not_deliverable');
     assert.equal(unrelated.reasonCode, 'BASE_NOT_ANCESTOR');

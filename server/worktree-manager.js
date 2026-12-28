@@ -316,6 +316,7 @@ function mapOperation(row) {
     evidence: JSON.parse(row.evidence_json),
     errorCode: row.error_code,
     errorSummary: row.error_summary,
+    createdBy: row.created_by,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -581,6 +582,37 @@ export function createWorktreeManager({
         AND operation_kind='read_only_access' AND state='committed'
       ORDER BY created_at DESC,id DESC LIMIT 1`).get(projectId, missionId, runId);
     return mapOperation(row);
+  }
+
+  function finalSnapshotRows({
+    projectId, missionId, runId, attempt = null, generation = null
+  }) {
+    const clauses = [
+      'project_id=?', 'mission_id=?', 'run_id=?', "phase='final'"
+    ];
+    const values = [projectId, missionId, runId];
+    if (attempt !== null) {
+      clauses.push('attempt=?');
+      values.push(positiveInteger(attempt, 'attempt'));
+    }
+    if (generation !== null) {
+      clauses.push('generation=?');
+      values.push(positiveInteger(generation, 'generation', 0));
+    }
+    return db.prepare(`SELECT * FROM run_snapshots
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY created_at,id`).all(...values);
+  }
+
+  function authoritativeFinalSnapshot(options, {
+    ambiguousCode = 'WORKTREE_RECOVERY_REQUIRED'
+  } = {}) {
+    const rows = finalSnapshotRows(options);
+    if (rows.length > 1) {
+      throw managerError(ambiguousCode,
+        'Run Attempt 存在多个最终快照，不能按时间或随机 ID 猜选');
+    }
+    return rows[0] || null;
   }
 
   function existingCommandReceipt({
@@ -2995,7 +3027,9 @@ export function createWorktreeManager({
     else if (!status.clean) reasonCode = 'DIRTY_WORKTREE';
     else if (commits.length === 0) reasonCode = 'NO_COMMITTED_DELIVERY';
     else reasonCode = 'DELIVERABLE';
-    if (phase === 'observation') reasonCode = 'STOP_NOT_CONFIRMED';
+    if (phase === 'observation' && reasonCode === 'DELIVERABLE') {
+      reasonCode = 'STOP_NOT_CONFIRMED';
+    }
     let deliverable = phase === 'final' && reasonCode === 'DELIVERABLE';
     const evidence = {
       schemaVersion: 1,
@@ -3156,36 +3190,46 @@ export function createWorktreeManager({
           operationId: prior.id, state: prior.state
         });
     }
-    let existingFinalSnapshot = false;
     if (requestedPhase === 'final') {
-      const existingFinals = db.prepare(`SELECT * FROM run_snapshots
-        WHERE project_id=? AND mission_id=? AND run_id=?
-          AND attempt=? AND generation=? AND phase='final'
-        ORDER BY created_at,id`).all(
-        projectId, missionId, runId, run.attempt, run.lease_generation
-      );
-      if (existingFinals.length > 1) {
-        throw managerError('WORKTREE_RECOVERY_REQUIRED',
-          '当前 Attempt 存在多个最终快照，无法唯一认定结束证据');
+      const existingFinal = authoritativeFinalSnapshot({
+        projectId, missionId, runId,
+        attempt: run.attempt, generation: run.lease_generation
+      });
+      if (existingFinal) {
+        throw managerError('SNAPSHOT_INVALID',
+          '当前 Run/Attempt 已有唯一最终快照；后续诊断只能记录为 observation', {
+            snapshotId: existingFinal.id
+          });
       }
-      existingFinalSnapshot = existingFinals.length === 1;
     }
     const captured = await captureSnapshots({
       projectId, missionId, runId, phase: requestedPhase,
       actor: owner, idempotencyKey: key
     });
-    if (existingFinalSnapshot && captured.deliverable) {
-      throw managerError('SNAPSHOT_INVALID',
-        '当前 Attempt 已有不可变最终快照，不能以新幂等键重新冻结可交付证据');
-    }
     const effectiveDeliverable = requestedPhase === 'final'
       && captured.deliverable;
-    const effectiveReason = requestedPhase === 'observation'
-      ? 'STOP_NOT_CONFIRMED' : captured.reasonCode;
+    const effectiveReason = captured.reasonCode;
     return transaction(() => {
-      const existingOperation = prior
-        ? getOperationById(prior.id)
-        : null;
+      let existingOperation = null;
+      const keyedOperation = getOperationByKey(
+        projectId, missionId, null, owner, key
+      );
+      if (keyedOperation) {
+        if (keyedOperation.kind !== 'snapshot'
+            || keyedOperation.requestHash !== expectedHash) {
+          throw managerError('IDEMPOTENCY_KEY_CONFLICT',
+            '相同快照请求键已用于其他操作或不同内容');
+        }
+        existingOperation = getOperationById(keyedOperation.id);
+        if (existingOperation?.state === 'committed') {
+          return { ...existingOperation.evidence.receipt, replayed: true };
+        }
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          '快照操作存在未提交历史，拒绝覆盖', {
+            operationId: existingOperation?.id ?? keyedOperation.id,
+            state: existingOperation?.state ?? keyedOperation.state
+          });
+      }
       requireRepositoryAuthorization({
         projectId, missionId,
         repositoryPath: captured.managed
@@ -3193,8 +3237,17 @@ export function createWorktreeManager({
           : '',
         action: 'record-snapshot-commit'
       });
-      if (existingOperation?.state === 'committed') {
-        return { ...existingOperation.evidence.receipt, replayed: true };
+      if (requestedPhase === 'final') {
+        const existingFinal = authoritativeFinalSnapshot({
+          projectId, missionId, runId,
+          attempt: run.attempt, generation: run.lease_generation
+        });
+        if (existingFinal) {
+          throw managerError('SNAPSHOT_INVALID',
+            '并发提交检测到已有唯一最终快照，拒绝写入第二个权威记录', {
+              snapshotId: existingFinal.id
+            });
+        }
       }
       const now = nowIso(clock);
       const duplicate = db.prepare(`SELECT * FROM run_snapshots
@@ -3312,12 +3365,9 @@ export function createWorktreeManager({
     if (!['passed', 'failed'].includes(outcome)) {
       throw managerError('SNAPSHOT_INVALID', '验证 outcome 无效');
     }
-    const snapshot = db.prepare(`SELECT * FROM run_snapshots
-      WHERE project_id=? AND mission_id=? AND run_id=? AND attempt=? AND generation=?
-        AND phase='final'
-      ORDER BY created_at DESC,id DESC LIMIT 1`).get(
+    const snapshot = authoritativeFinalSnapshot({
       projectId, missionId, runId, attempt, generation
-    );
+    });
     if (!snapshot) throw managerError('SNAPSHOT_INVALID',
       'Run 没有可用于独立验证的最终快照');
     if (snapshot.verification_status !== 'pending') {
@@ -3419,27 +3469,11 @@ export function createWorktreeManager({
   function getFinalSnapshot({
     projectId, missionId, runId, attempt = null, generation = null
   }) {
-    const clauses = [
-      'project_id=?', 'mission_id=?', 'run_id=?', "phase='final'"
-    ];
-    const args = [projectId, missionId, runId];
-    if (attempt !== null) {
-      clauses.push('attempt=?');
-      args.push(positiveInteger(attempt, 'attempt'));
-    }
-    if (generation !== null) {
-      clauses.push('generation=?');
-      args.push(positiveInteger(generation, 'generation', 0));
-    }
-    const rows = db.prepare(`SELECT id FROM run_snapshots
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY created_at,id`).all(...args);
-    if (rows.length > 1) {
-      throw managerError('WORKTREE_RECOVERY_REQUIRED',
-        'Run Attempt 存在多个最终快照，无法唯一绑定验证证据');
-    }
-    return rows.length
-      ? getSnapshot({ projectId, missionId, snapshotId: rows[0].id })
+    const row = authoritativeFinalSnapshot({
+      projectId, missionId, runId, attempt, generation
+    });
+    return row
+      ? getSnapshot({ projectId, missionId, snapshotId: row.id })
       : null;
   }
 
@@ -3551,13 +3585,15 @@ export function createWorktreeManager({
       throw managerError('INTEGRATION_INPUT_INVALID',
         '只有 completed Run 可以进入 Synthesis');
     }
-    const snapshot = db.prepare(`SELECT * FROM run_snapshots
-      WHERE project_id=? AND mission_id=? AND run_id=? AND phase='final'
-        AND verification_status='passed' AND delivery_state='deliverable'
-      ORDER BY created_at DESC,id DESC LIMIT 1`).get(projectId, missionId, runId);
-    if (!snapshot) {
+    const snapshot = authoritativeFinalSnapshot({
+      projectId, missionId, runId,
+      attempt: run.attempt, generation: run.lease_generation
+    });
+    if (!snapshot
+        || snapshot.verification_status !== 'passed'
+        || !['deliverable', 'consumed'].includes(snapshot.delivery_state)) {
       throw managerError('INTEGRATION_INPUT_INVALID',
-        'Run 缺少通过独立验证且可交付的最终快照');
+        'Run 缺少通过独立验证且可交付的唯一最终快照');
     }
     const managed = getManagedById(snapshot.workspace_id, projectId, missionId);
     const binding = getBinding(projectId, missionId);
@@ -3703,7 +3739,53 @@ export function createWorktreeManager({
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         '清理 Decision 的预期版本 OID 无效');
     }
-    return { decision: row, resolution, expectedVersion };
+    const cleanupBindings = resolution.cleanupBindings;
+    if (!isJsonObject(cleanupBindings)
+        || cleanupBindings.schemaVersion !== 1
+        || cleanupBindings.capturedBy
+          !== 'trusted-server-decision-transaction'
+        || !isJsonObject(cleanupBindings.workspaces)) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 缺少受信服务在决策时冻结的版本绑定', {
+          decisionId: row.id
+        });
+    }
+    const missingBindings = resolution.workspaceIds.filter(workspaceId =>
+      !Object.hasOwn(cleanupBindings.workspaces, workspaceId)
+      || !isJsonObject(cleanupBindings.workspaces[workspaceId]));
+    if (missingBindings.length) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的目标版本不全，不能部分执行或事后补齐', {
+          decisionId: row.id,
+          missingWorkspaceIds: missingBindings.slice(0, 16)
+        });
+    }
+    const bound = cleanupBindings.workspaces[managed.id];
+    if (bound.workspaceId !== managed.id
+        || bound.projectId !== projectId
+        || bound.missionId !== missionId
+        || bound.ownerKind !== managed.ownerKind
+        || (bound.runId ?? null) !== (managed.runId ?? null)
+        || !HASH_PATTERN.test(bound.version || '')
+        || bound.branch !== managed.branch
+        || typeof bound.capturedAt !== 'string'
+        || !bound.capturedAt) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 的版本绑定与目标 Worktree 不一致', {
+          decisionId: row.id,
+          workspaceId: managed.id
+        });
+    }
+    if (expectedVersion !== null && expectedVersion !== bound.version) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 声明的预期版本与决策时冻结版本不一致');
+    }
+    if (resolution.snapshotId !== undefined
+        && resolution.snapshotId !== bound.snapshotId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 声明的快照不是决策时冻结的那一份');
+    }
+    return { decision: row, resolution, expectedVersion, binding: bound };
   }
 
   async function inspectBranchForCleanup(binding, branch) {
@@ -3925,58 +4007,77 @@ export function createWorktreeManager({
     assertCleanupActorAuthorized(projectId, owner);
     const managed = getManagedById(workspaceId, projectId, missionId);
     if (!managed) throw managerError('WORKTREE_BINDING_MISSING', 'Worktree 不存在');
-    const { decision, resolution, expectedVersion } = cleanupDecision({
+    const keyedOperation = getOperationByKey(
+      projectId, missionId, null, owner, key
+    );
+    if (keyedOperation && (
+      keyedOperation.kind !== 'cleanup'
+      || keyedOperation.parameters?.workspaceId !== workspaceId
+      || keyedOperation.parameters?.decisionId !== decisionId
+    )) {
+      throw managerError('IDEMPOTENCY_KEY_CONFLICT',
+        '相同清理命令键已用于其他资源或操作类型', {
+          existingKind: keyedOperation.kind
+        });
+    }
+    const {
+      resolution, expectedVersion, binding: frozenVersion
+    } = cleanupDecision({
       projectId, missionId, decisionId, managed
     });
     const deleteBranches = resolution.deleteBranches === true;
     let snapshot = null;
+    let run = null;
     if (managed.runId) {
-      const run = readRun(projectId, missionId, managed.runId);
+      run = readRun(projectId, missionId, managed.runId);
       if (!['completed','cancelled','failed'].includes(run.state)) {
         throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
           'Run 尚未结束或仍在等待核实，不能清理 Worktree', {
             runState: run.state
           });
       }
-      snapshot = db.prepare(`SELECT * FROM run_snapshots
-        WHERE workspace_id=? AND phase='final'
-        ORDER BY created_at DESC,id DESC LIMIT 1`).get(managed.id) || null;
-      if (run.state === 'completed'
-          && (!snapshot || snapshot.verification_status !== 'passed')) {
+      if (frozenVersion.runId !== run.id
+          || frozenVersion.attempt !== managed.attempt
+          || frozenVersion.generation !== run.lease_generation) {
         throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
-          '已完成 Run 缺少通过验证的最终快照，不能视为已验收版本');
+          '清理 Decision 冻结的 Run、Attempt 或代际与当前版本不一致');
       }
-      if (snapshot && decision.resolved_at
-          && snapshot.verified_at
-          && snapshot.verified_at > decision.resolved_at) {
+      snapshot = authoritativeFinalSnapshot({
+        projectId, missionId, runId: run.id,
+        attempt: managed.attempt, generation: run.lease_generation
+      });
+      if (run.state === 'completed') {
+        if (!snapshot
+            || snapshot.verification_status !== 'passed'
+            || !['deliverable', 'consumed'].includes(snapshot.delivery_state)) {
+          throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+            '已完成 Run 没有通过验证的唯一最终快照，不能视为已验收版本');
+        }
+        if (frozenVersion.snapshotId !== snapshot.id
+            || frozenVersion.snapshotVerificationStatus !== 'passed'
+            || frozenVersion.snapshotEvidenceDigest !== snapshot.evidence_digest
+            || frozenVersion.version !== snapshot.head_commit) {
+          throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+            '清理 Decision 未在决策时绑定当前通过的最终快照版本');
+        }
+      } else if (frozenVersion.snapshotId !== null) {
+        if (!snapshot
+            || frozenVersion.snapshotId !== snapshot.id
+            || frozenVersion.version !== snapshot.head_commit
+            || frozenVersion.snapshotEvidenceDigest !== snapshot.evidence_digest) {
+          throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+            '清理 Decision 冻结的快照已不再对应目标版本');
+        }
+      } else if (snapshot && snapshot.verification_status === 'passed'
+          && ['deliverable', 'consumed'].includes(snapshot.delivery_state)) {
         throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
-          '清理 Decision 早于当前通过验证的版本，不能复用于后续修订');
-      }
-      if (snapshot && resolution.snapshotId !== undefined
-          && resolution.snapshotId !== snapshot.id) {
-        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
-          '清理 Decision 绑定的快照版本与当前最终快照不一致');
+          '目标在清理决策之后出现了新的已验收快照，必须重新批准');
       }
     }
-    const expectedHead = expectedVersion
-      || snapshot?.head_commit
-      || managed.baseCommit;
-    if (snapshot && expectedHead !== snapshot.head_commit
-        && managed.runId) {
+    const expectedHead = frozenVersion.version;
+    if (expectedVersion !== null && expectedHead !== expectedVersion) {
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
-        '清理 Decision 接受的版本与最终快照 HEAD 不一致');
-    }
-    if (managed.state === 'cleaned' && managed.cleanupOperationId) {
-      const operationRow = getOperationById(managed.cleanupOperationId);
-      const existing = operationRow?.evidence?.receipt;
-      if (!existing) throw managerError('WORKTREE_RECOVERY_REQUIRED',
-        'Worktree 已清理但缺少可核查回执');
-      return {
-        ...existing,
-        cleanupOperationId: managed.cleanupOperationId,
-        replayed: true,
-        reused: true
-      };
+        '清理 Decision 的预期版本与决策时冻结版本不一致');
     }
     const parameters = {
       projectId, missionId, workspaceId, decisionId,
@@ -3984,11 +4085,51 @@ export function createWorktreeManager({
       taskId: managed.taskId, runId: managed.runId,
       integrationId: managed.integrationId,
       attempt: managed.attempt,
-      snapshotId: snapshot?.id ?? null,
+      snapshotId: frozenVersion.snapshotId,
       expectedHead,
       expectedBranchOid: deleteBranches ? expectedHead : null
     };
     const requestHash = digestJson({ operation: 'cleanup', parameters });
+    if (keyedOperation) {
+      if (keyedOperation.kind !== 'cleanup'
+          || keyedOperation.parameters?.decisionId !== decisionId
+          || keyedOperation.requestHash !== requestHash) {
+        throw managerError('IDEMPOTENCY_KEY_CONFLICT',
+          '相同清理命令键已用于其他操作、决策或版本');
+      }
+      if (keyedOperation.state === 'committed') {
+        const receipt = keyedOperation.evidence?.receipt;
+        if (!receipt) {
+          throw managerError('WORKTREE_RECOVERY_REQUIRED',
+            '清理已提交但缺少可核查回执');
+        }
+        return { ...receipt, replayed: true, reused: true };
+      }
+    }
+    if (managed.state === 'cleaned' && managed.cleanupOperationId) {
+      const operationRow = getOperationById(managed.cleanupOperationId);
+      const existing = operationRow?.evidence?.receipt;
+      if (!existing || operationRow.state !== 'committed') {
+        throw managerError('WORKTREE_RECOVERY_REQUIRED',
+          'Worktree 已清理但缺少已提交的可核查回执');
+      }
+      if (operationRow.createdBy !== owner) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '已清理资源的回执只能由原始操作者按同一请求复用', {
+            cleanupOperationId: managed.cleanupOperationId
+          });
+      }
+      if (operationRow.requestHash !== requestHash) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          'Worktree 已按另一份决策或版本清理，不能用新请求覆盖历史');
+      }
+      return {
+        ...existing,
+        cleanupOperationId: managed.cleanupOperationId,
+        replayed: false,
+        reused: true
+      };
+    }
     const reserved = reserveOperation({
       projectId, missionId, runId: managed.runId, kind: 'cleanup', actor: owner,
       idempotencyKey: key, requestHash, parameters,
