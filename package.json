@@ -28,6 +28,7 @@
     "worktree:joint:test": "node tools/worktree-joint-test.mjs",
     "worktree:remediation:test": "node tools/worktree-remediation-test.mjs",
     "worktree:second-remediation:test": "node tools/worktree-second-remediation-test.mjs",
+    "worktree:third-remediation:test": "node tools/worktree-third-remediation-test.mjs",
     "test": "node tools/test-all.mjs",
     "tasks": "node tools/tasks.mjs",
     "integration": "node tools/integration.mjs",

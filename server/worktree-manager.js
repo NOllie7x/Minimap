@@ -3729,16 +3729,20 @@ export function createWorktreeManager({
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         '清理 Decision 的 Attempt 绑定与目标资源不一致');
     }
-    const expectedVersion = resolution.workspaceVersions?.[managed.id]
-      ?? resolution.expectedHeads?.[managed.id]
-      ?? resolution.expectedHead
-      ?? null;
-    if (expectedVersion !== null
-        && (typeof expectedVersion !== 'string'
-          || !HASH_PATTERN.test(expectedVersion))) {
+    const declaredRequestedVersions = [];
+    for (const value of [
+      resolution.workspaceVersions?.[managed.id],
+      resolution.expectedHeads?.[managed.id],
+      resolution.expectedHead
+    ]) {
+      if (value !== undefined) declaredRequestedVersions.push(value);
+    }
+    if (declaredRequestedVersions.some(value =>
+      typeof value !== 'string' || !HASH_PATTERN.test(value))) {
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         '清理 Decision 的预期版本 OID 无效');
     }
+    const expectedVersion = declaredRequestedVersions[0] ?? null;
     const cleanupBindings = resolution.cleanupBindings;
     if (!isJsonObject(cleanupBindings)
         || cleanupBindings.schemaVersion !== 1
@@ -3760,6 +3764,34 @@ export function createWorktreeManager({
           missingWorkspaceIds: missingBindings.slice(0, 16)
         });
     }
+    const assertDeclaredVersions = (map, field) => {
+      if (!Object.hasOwn(resolution, field)) return;
+      if (!isJsonObject(map)) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          `清理 Decision 的 ${field} 必须是按 Workspace 列出的版本映射`);
+      }
+      for (const [workspaceId, declaredVersion] of Object.entries(map)) {
+        if (!resolution.workspaceIds.includes(workspaceId)) {
+          throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+            '清理 Decision 的版本声明包含未批准目标', {
+              field,
+              workspaceId
+            });
+        }
+        if (typeof declaredVersion !== 'string'
+            || !HASH_PATTERN.test(declaredVersion)
+            || cleanupBindings.workspaces[workspaceId].version
+              !== declaredVersion) {
+          throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+            '清理 Decision 的显式版本与决策时冻结版本不一致', {
+              field,
+              workspaceId
+            });
+        }
+      }
+    };
+    assertDeclaredVersions(resolution.workspaceVersions, 'workspaceVersions');
+    assertDeclaredVersions(resolution.expectedHeads, 'expectedHeads');
     const bound = cleanupBindings.workspaces[managed.id];
     if (bound.workspaceId !== managed.id
         || bound.projectId !== projectId
@@ -3768,6 +3800,10 @@ export function createWorktreeManager({
         || (bound.runId ?? null) !== (managed.runId ?? null)
         || !HASH_PATTERN.test(bound.version || '')
         || bound.branch !== managed.branch
+        || (Object.hasOwn(bound, 'path') && bound.path !== managed.path)
+        || (Object.hasOwn(bound, 'pathKey') && bound.pathKey !== managed.pathKey)
+        || (Object.hasOwn(bound, 'gitAdminPath')
+          && (bound.gitAdminPath ?? null) !== (managed.gitAdminPath ?? null))
         || typeof bound.capturedAt !== 'string'
         || !bound.capturedAt) {
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
@@ -3780,12 +3816,216 @@ export function createWorktreeManager({
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         '清理 Decision 声明的预期版本与决策时冻结版本不一致');
     }
+    if (declaredRequestedVersions.some(value => value !== bound.version)) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 对同一目标声明了相互矛盾的预期版本');
+    }
     if (resolution.snapshotId !== undefined
         && resolution.snapshotId !== bound.snapshotId) {
       throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         '清理 Decision 声明的快照不是决策时冻结的那一份');
     }
-    return { decision: row, resolution, expectedVersion, binding: bound };
+    return {
+      decision: row,
+      resolution,
+      expectedVersion,
+      binding: bound,
+      workspaceIds: resolution.workspaceIds,
+      workspaceBindings: cleanupBindings.workspaces
+    };
+  }
+
+  function assertCleanupTargetDisposable({
+    projectId, missionId, decisionId, workspaceId, bound, alreadyCleaned = false
+  }) {
+    const row = db.prepare(`SELECT * FROM managed_worktrees
+      WHERE project_id=? AND mission_id=? AND id=?`).get(
+      projectId, missionId, workspaceId
+    );
+    if (!row) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 已批准的目标当前不存在', {
+          decisionId,
+          workspaceId
+        });
+    }
+    const target = mapManaged(row);
+    if (bound.workspaceId !== target.id
+        || bound.projectId !== projectId
+        || bound.missionId !== missionId
+        || bound.ownerKind !== target.ownerKind
+        || (bound.runId ?? null) !== (target.runId ?? null)
+        || bound.branch !== target.branch
+        || (Object.hasOwn(bound, 'path') && bound.path !== target.path)
+        || (Object.hasOwn(bound, 'pathKey') && bound.pathKey !== target.pathKey)
+        || (Object.hasOwn(bound, 'gitAdminPath')
+          && (bound.gitAdminPath ?? null) !== (target.gitAdminPath ?? null))) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '清理 Decision 批准的目标身份已变化，拒绝部分清理', {
+          decisionId,
+          workspaceId
+        });
+    }
+    if (target.state === 'cleaned' || alreadyCleaned) {
+      const cleanupOperationId = target.cleanupOperationId || null;
+      const operation = cleanupOperationId
+        ? getOperationById(cleanupOperationId) : null;
+      if (!operation || operation.kind !== 'cleanup'
+          || operation.state !== 'committed'
+          || operation.evidence?.receipt?.decisionId !== decisionId) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '批准集合中的目标已由其他决定清理或缺少可核查回执', {
+            decisionId,
+            workspaceId
+          });
+      }
+      return { managed: target, alreadyCleaned: true };
+    }
+    if (!['active', 'snapshot_ready', 'failed'].includes(target.state)) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中存在尚未稳定建树或需要人工恢复的目标', {
+          decisionId,
+          workspaceId,
+          state: target.state
+        });
+    }
+    if (!target.runId) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中的目标缺少可核验 Run 归属', {
+          decisionId,
+          workspaceId
+        });
+    }
+    const run = readRun(projectId, missionId, target.runId);
+    if ((bound.attempt ?? null) !== (target.attempt ?? run.attempt ?? null)
+        || (bound.generation ?? null) !== (run.lease_generation ?? null)
+        || run.worktree_path !== target.path
+        || run.branch !== target.branch) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中的 Run、Attempt 或代际已与决策时绑定不一致', {
+          decisionId,
+          workspaceId
+        });
+    }
+    if (!['completed', 'cancelled', 'failed'].includes(run.state)) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中的目标尚未结束，不能解释为已授权处置', {
+          decisionId,
+          workspaceId,
+          runState: run.state
+        });
+    }
+    const finals = finalSnapshotRows({
+      projectId, missionId, runId: run.id,
+      attempt: target.attempt ?? run.attempt,
+      generation: run.lease_generation
+    });
+    if (finals.length > 1) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中的目标存在多个最终快照，无法唯一核验', {
+          decisionId,
+          workspaceId
+        });
+    }
+    const final = finals[0] || null;
+    const verifiedFinal = final
+      && final.verification_status === 'passed'
+      && ['deliverable', 'consumed'].includes(final.delivery_state)
+      ? final : null;
+    if (run.state === 'completed' && !verifiedFinal) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中的已完成 Run 缺少唯一通过的最终快照', {
+          decisionId,
+          workspaceId
+        });
+    }
+    if (bound.snapshotId !== null) {
+      if (!verifiedFinal
+          || bound.snapshotId !== verifiedFinal.id
+          || bound.version !== verifiedFinal.head_commit
+          || bound.branch !== verifiedFinal.branch
+          || bound.snapshotVerificationStatus
+            !== verifiedFinal.verification_status
+          || bound.snapshotDeliveryState !== verifiedFinal.delivery_state
+          || bound.snapshotEvidenceDigest !== verifiedFinal.evidence_digest) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '批准集合中的目标最终快照已不再对应决策时冻结的证据', {
+            decisionId,
+            workspaceId
+          });
+      }
+    } else {
+      if (verifiedFinal) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '目标在清理决策之后出现了新的已验收快照，必须重新批准', {
+            decisionId,
+            workspaceId
+          });
+      }
+      const currentVersion = run.head_commit ?? target.baseCommit;
+      if (bound.version !== currentVersion) {
+        throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+          '批准集合中的目标版本已在决策之后变化', {
+            decisionId,
+            workspaceId
+          });
+      }
+    }
+    const activeWork = db.prepare(`SELECT 1 FROM agent_runs
+      WHERE project_id=? AND mission_id=?
+        AND (id=? OR worktree_path=?)
+        AND (lease_owner IS NOT NULL
+          OR state NOT IN ('pending','completed','failed','cancelled')
+          OR EXISTS (
+            SELECT 1 FROM run_dispatches d WHERE d.run_id=agent_runs.id
+              AND d.status IN ('claimed','starting','running','uncertain')
+          ))
+      LIMIT 1`).get(projectId, missionId, target.runId, target.path);
+    if (activeWork) {
+      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
+        '批准集合中的目标仍关联活动租约、恢复或未结束 Run', {
+          decisionId,
+          workspaceId
+        });
+    }
+    assertNoIntegrationOccupiesSource(projectId, missionId, target.id);
+    return { managed: target, alreadyCleaned: false };
+  }
+
+  function assertCleanupCollectionDisposable({
+    projectId, missionId, decisionId, workspaceIds, bindings
+  }) {
+    return workspaceIds.map(workspaceId => assertCleanupTargetDisposable({
+      projectId,
+      missionId,
+      decisionId,
+      workspaceId,
+      bound: bindings[workspaceId]
+    }));
+  }
+
+  async function inspectCleanupCollectionIdentity({
+    repositoryBinding, workspaceBindings, targets
+  }) {
+    for (const target of targets) {
+      if (target.alreadyCleaned) continue;
+      const bound = workspaceBindings[target.managed.id];
+      await inspectExistingManaged(target.managed, repositoryBinding, {
+        requireClean: true,
+        expectedHead: bound.version,
+        expectedBranch: bound.branch,
+        purpose: 'cleanup-approved-set'
+      });
+      const ignored = await inspectStatus(target.managed.path, { includeIgnored: true });
+      if (!ignored.cleanIncludingIgnored || ignored.truncated) {
+        throw managerError('WORKTREE_NOT_CLEAN',
+          '批准集合中的目标在清理前仍包含 tracked、untracked 或 ignored 变化', {
+            workspaceId: target.managed.id,
+            categories: ignored.categories,
+            truncated: ignored.truncated
+          });
+      }
+    }
   }
 
   async function inspectBranchForCleanup(binding, branch) {
@@ -4021,7 +4261,8 @@ export function createWorktreeManager({
         });
     }
     const {
-      resolution, expectedVersion, binding: frozenVersion
+      resolution, expectedVersion, binding: frozenVersion,
+      workspaceIds, workspaceBindings
     } = cleanupDecision({
       projectId, missionId, decisionId, managed
     });
@@ -4130,6 +4371,21 @@ export function createWorktreeManager({
         reused: true
       };
     }
+    const binding = getBinding(projectId, missionId);
+    if (!binding) throw managerError('WORKTREE_BINDING_MISSING',
+      'Worktree 缺少 Mission Git 绑定');
+    const approvedTargets = assertCleanupCollectionDisposable({
+      projectId,
+      missionId,
+      decisionId,
+      workspaceIds,
+      bindings: workspaceBindings
+    });
+    await inspectCleanupCollectionIdentity({
+      repositoryBinding: binding,
+      workspaceBindings,
+      targets: approvedTargets
+    });
     const reserved = reserveOperation({
       projectId, missionId, runId: managed.runId, kind: 'cleanup', actor: owner,
       idempotencyKey: key, requestHash, parameters,
@@ -4143,6 +4399,13 @@ export function createWorktreeManager({
         assertNoIntegrationOccupiesSource(
           projectId, missionId, workspaceId
         );
+        assertCleanupCollectionDisposable({
+          projectId,
+          missionId,
+          decisionId,
+          workspaceIds,
+          bindings: workspaceBindings
+        });
       }
     });
     if (reserved.replayed) return { ...reserved.receipt, replayed: true };
@@ -4158,9 +4421,18 @@ export function createWorktreeManager({
     const lease = claimOperation(operation.id, `${owner}:${randomUUID()}`);
     let progressed = false;
     try {
-      const binding = getBinding(projectId, missionId);
-      if (!binding) throw managerError('WORKTREE_BINDING_MISSING',
-        'Worktree 缺少 Mission Git 绑定');
+      const recheckedTargets = assertCleanupCollectionDisposable({
+        projectId,
+        missionId,
+        decisionId,
+        workspaceIds,
+        bindings: workspaceBindings
+      });
+      await inspectCleanupCollectionIdentity({
+        repositoryBinding: binding,
+        workspaceBindings,
+        targets: recheckedTargets
+      });
       const activeWork = db.prepare(`SELECT 1 FROM agent_runs
         WHERE project_id=? AND mission_id=?
           AND (id=? OR worktree_path=?)
