@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
+  rmdirSync, rmSync, symlinkSync, unlinkSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,14 +20,23 @@ import {
 } from './runtime-integration-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./mission-cli-fixture.mjs', import.meta.url));
-const ROOT = mkdtempSync(path.join(tmpdir(), 'minimap-runtime-adapter-'));
+const ROOT = realpathSync(mkdtempSync(path.join(tmpdir(), 'minimap-runtime-adapter-')));
 let scenarioNumber = 0;
 
 function newRoot(name) {
   scenarioNumber += 1;
   const directory = path.join(ROOT, `${scenarioNumber}-${name}`);
   mkdirSync(directory, { recursive: true });
-  return directory;
+  return realpathSync(directory);
+}
+
+function directoryLinkType() {
+  return process.platform === 'win32' ? 'junction' : 'dir';
+}
+
+function removeDirectoryLink(target) {
+  if (process.platform === 'win32') rmdirSync(target);
+  else unlinkSync(target);
 }
 
 function decodeFixtureRecord(raw) {
@@ -340,10 +352,22 @@ async function cliCases() {
       const envReport = JSON.parse(readFileSync(
         path.join(run.worktreePath, 'src', 'fixture-env.json'), 'utf8'
       ));
-      for (const key of [
+      const commonEnvKeys = [
         'MINIMAP_LEASE_GENERATION', 'MINIMAP_MISSION_ID', 'MINIMAP_PROJECT_ID',
-        'MINIMAP_PROTOCOL', 'MINIMAP_RUN_ID', 'MINIMAP_WORKSPACE', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR'
-      ]) assert.ok(envReport.envKeys.includes(key), `child missing ${key}`);
+        'MINIMAP_PROTOCOL', 'MINIMAP_RUN_ID', 'MINIMAP_WORKSPACE', 'TEMP', 'TMP', 'TMPDIR'
+      ];
+      const platformEnvKeys = process.platform === 'win32'
+        ? ['SystemRoot', 'WINDIR', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH', 'SYSTEMDRIVE']
+        : [];
+      const forbiddenPlatformEnvKeys = process.platform === 'win32'
+        ? []
+        : ['SystemRoot', 'WINDIR'];
+      for (const key of [...commonEnvKeys, ...platformEnvKeys]) {
+        assert.ok(envReport.envKeys.includes(key), `child missing ${key}`);
+      }
+      for (const key of forbiddenPlatformEnvKeys) {
+        assert.equal(envReport.envKeys.includes(key), false, `child inherited platform key ${key}`);
+      }
       assert.equal(envReport.envKeys.includes('MINIMAP_TEST_PARENT_CANARY'), false);
       assert.equal(envReport.envKeys.some(key => /(?:api_?key|token|secret|password|credential)/i.test(key)), false);
       assert.equal(envReport.credentialPresent, false);
@@ -1003,10 +1027,75 @@ async function apiTimeoutAndLateResultCases() {
   console.log('ok: API timeout/cancel lock the cause, keep unknown results uncertain and prevent duplicate calls');
 }
 
+async function workspacePathCases() {
+  const identity = fixtureIdentity();
+  const matrix = createFixtureRuntimeMatrix({ statuses: completeSupportedStatuses() });
+  assert.equal(ROOT, realpathSync(ROOT));
+  {
+    const target = newRoot('junction-target');
+    const alias = path.join(ROOT, `junction-alias-${scenarioNumber + 1}`);
+    scenarioNumber += 1;
+    symlinkSync(target, alias, directoryLinkType());
+    let prepared = null;
+    try {
+      const root = realpathSync(alias);
+      assert.equal(root, target);
+      prepared = createPreparedRun({ root, runtimeMatrix: matrix, identity });
+      const adapter = cliAdapter();
+      const launcher = createMissionRunLauncher({
+        repository: prepared.repository, runtimeMatrix: matrix, adapters: [adapter]
+      });
+      const result = await launcher.launch(context(), launchRequest(prepared.run.id));
+      assert.equal(result.exitCode, 0);
+      assert.equal(adapter.calls, 1);
+    } finally {
+      closePreparedRun(prepared);
+      removeDirectoryLink(alias);
+    }
+  }
+  {
+    const replacement = createPreparedRun({
+      root: newRoot('replacement-root'), runtimeMatrix: matrix, identity
+    });
+    const external = path.join(ROOT, `outside-${scenarioNumber + 1}`);
+    scenarioNumber += 1;
+    mkdirSync(external, { recursive: true });
+    const saved = `${replacement.mission.workspaceRoot}-saved`;
+    renameSync(replacement.mission.workspaceRoot, saved);
+    symlinkSync(external, replacement.mission.workspaceRoot, directoryLinkType());
+    const adapter = cliAdapter();
+    const launcher = createMissionRunLauncher({
+      repository: replacement.repository, runtimeMatrix: matrix, adapters: [adapter]
+    });
+    try {
+      await assert.rejects(
+        launcher.launch(context(), launchRequest(replacement.run.id)),
+        error => error?.code === 'PATH_OUTSIDE_WORKSPACE'
+          && ['MISSION_ROOT_LINK', 'MISSION_ROOT_REBOUND'].includes(error?.details?.reason)
+      );
+      assert.equal(adapter.calls, 0);
+      const run = replacement.repository.getAgentRun({
+        projectId: 'p', missionId: 'm', id: replacement.run.id
+      });
+      assert.notEqual(run.state, 'running');
+      const events = replacement.repository.listRunEventsAfterCursor({
+        projectId: 'p', missionId: 'm', runId: replacement.run.id, limit: 200
+      });
+      assert.equal(events.filter(event => event.type === 'run.launch_requested').length, 0);
+    } finally {
+      removeDirectoryLink(replacement.mission.workspaceRoot);
+      renameSync(saved, replacement.mission.workspaceRoot);
+      closePreparedRun(replacement);
+    }
+  }
+  console.log('ok: canonical test roots, Junction aliases and post-binding replacement');
+}
+
 try {
   await profileContractCases();
   await capabilityGateCases();
   await cliCases();
+  await workspacePathCases();
   await apiCases();
   await apiTimeoutAndLateResultCases();
   console.log('Runtime Profile and Adapter contract passed');
