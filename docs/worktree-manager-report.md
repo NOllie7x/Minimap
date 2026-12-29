@@ -367,3 +367,118 @@ H01～H06 之外另补 `COMBINED`（`tools/worktree-third-remediation-test.mjs:2
 - 首轮原脚本的 #03/#07/#15 仍由新的项目仓库授权边界提前阻断；第二轮授权场景已覆盖目标分支，最终 `round2` 26/26，未通过扩大默认授权让旧脚本表面变绿。
 - 生产 Integration 检查注册为空，因此生产完整集成仍只能 `pending_verification`；§6.0 测试效率、前端 A、阶段 5、真实 Provider/模型/凭证/远端/外部 MCP/原生 Subagent 均未启动或验证。M06 正向继续留阶段 8。
 - 本节仅是 DeepSeek Flash CLI 实施者自测。第三次独立复验未通过的历史保留；等待架构师在固定新提交执行第四次独立复验，阶段 4 验收和产品最终验收均未自行宣布通过。
+
+## 16. 第四次独立复验 R4-CI01/02、R4-K01～K04 定向返修（2026-12-29）
+
+### 16.1 起点、提交与交付边界
+
+- 本轮起点为 `8196c59a83d447b54054658f67fa5926ed26007d`。起点工作区保留用户既有清单修改、`AGENTS.md`、开发指令目录和既有讨论材料；这些文件未暂存、未提交，也未作为本批实现依据修改。
+- 本轮本地提交：
+
+| 提交 | 内容 |
+| --- | --- |
+| `f9b0ecdafe0e76ddbd14d07594fe057edd09324d` | Runtime Adapter 测试临时根与跨平台环境断言（CI01/CI02） |
+| `9d0b17d7bba31c998f63106d507d1861cea7e7c4` | Lifecycle/Launcher 共用依赖证明能力判据（K02） |
+| `4d962009c0bce8b3b2851baca5b6577952e62a60` | 清理提交失败后的原键对账与启动恢复（K01） |
+| `977951664e09493b72b58799d8c2455fb30f7f28` | 完整集成前驱复核与不可变回滚复用（K03/K04） |
+| `1e864ab7cf62e0afaaba0f6642316fd8508bacfb` | 第四轮仓内回归与注册（最终代码/测试受测提交） |
+| `2a15dc3e8730f1fe23c5cf99638a17a860e7c4cf` | ADR-0007 第四轮决定记录（仅文档） |
+
+- 最终代码/测试受测提交为 `1e864ab7cf62e0afaaba0f6642316fd8508bacfb`；`2a15dc3` 只修改 ADR。包含本节后的文档提交为本批交付 HEAD。未 Push，未重触发 GitHub Actions。
+- 既有 39 套回归入口及断言保持；新增 `tools/worktree-fourth-remediation-test.mjs`，并在 `tools/test-all.mjs:43` 注册为第 40 套。新增套件包含 K01、K02、K03、K04 与一组未列出的清理跨模块组合。
+- 范围止于清单 §5.4。不启动 §6.0、前端 A 或阶段 5；M06 正向继续留阶段 8。
+
+### 16.2 六项正式任务
+
+| 任务 | 状态 | 根因与实现 | 修前复现 / 修后验证 |
+| --- | --- | --- | --- |
+| R4-CI01 P1 | 实施者自测通过；Linux 待远端 | `tools/runtime-adapter-test.mjs:359` 将公共隔离键与平台键分开。Windows 要求 `SystemRoot`、`WINDIR`、`LOCALAPPDATA`、`HOMEDRIVE`、`HOMEPATH`、`SYSTEMDRIVE`；非 Windows 仅要求公共键，并断言不出现 `SystemRoot`/`WINDIR`。父进程 canary、凭证、空 `PATH`、临时 `HOME` 与通用身份断言保留，生产 `childEnvFor` 未改。 | 修前 Ubuntu CI 在原断言报 `child missing SystemRoot`；Windows 本地 `runtime-adapter-test` 通过。本机未安装可用 Linux/WSL，未安装环境，也未伪造非 Windows 实跑；已静态核对条件分支并保留原 Ubuntu 日志。 |
+| R4-CI02 P1 | Windows 本地通过；Ubuntu 待远端 | `tools/runtime-adapter-test.mjs:23,1030` 在测试自建根创建后先取真实路径，再构造 Mission；显式覆盖普通/联接合法别名和绑定后 Junction 替换越界。未放宽生产 `inspectRunWorkspaceRoot` 或重新绑定身份。 | 用无法解析为真实路径的 Junction 作为 `TEMP/TMP/TMPDIR` 运行 `8196c59` 归档，退出 1，命中 `PATH_OUTSIDE_WORKSPACE / MISSION_ROOT_REBOUND`（`ci02-baseline.log`）。最终版本同环境退出 0，输出 `canonical test roots, Junction aliases and post-binding replacement`，执行器调用与清理均通过（`ci02-fixed-junction.log`）。 |
+| R4-K01 P1 | 实施者自测通过 | `server/worktree-manager.js:4124,4536,5031` 将新删除前的整组现场核验与已发生效果的原键补记分开：首次授权变更和仍需物理动作时才检查尚未处置目标；纯对账只认领原操作、核验进度/目录/登记/branch 并补记一次。启动与直接重试共用缺失 branch 结果解释；启动扫描在“效果已证明、回执 COMMIT 再次失败”时保留 `git_applied`，不再直接转人工。 | 修前 #75/#76 原键均 `WORKTREE_IDENTITY_MISMATCH`，事件 0；#77 启动可补记，#78 重建分支保留现场。修前失败记录见 `R4-fourth/evidence/recover.log` 与本轮 `MR4-110c4746`。修后 #75/#76 直接重试均补记一次，`branchDeleted` 分别 true/false；#77/#78 保持。仓内另覆盖双连接、局部删除后重试、组合目标、启动 COMMIT 再失败、同名同 OID 分支重建和兄弟目标变脏（K01/CROSS）。 |
+| R4-K02 P1 | 实施者自测通过 | `server/run-lifecycle-policy.js:98` 统一判定“写型 execution Run 有持久化依赖或依赖基线绑定”；`server/mission-run-lifecycle-service.js:548,592,641` 与 `server/mission-run-launcher.js:162` 在各自受信入口拒绝缺失 Integration Manager。历史回执先于新建效果判断；无依赖、只读、非 execution 与正常重建保留。 | 修前 #71（源脏）和 #72（源干净）均成功入队、领取并执行 1 次，之后才 blocked。修后两者均 `DEPENDENCY_BASELINE_REQUIRED`，派发/领取/启动事件为 0，Adapter 增量 0。仓内 K02 分别覆盖两者漏配、仅 Lifecycle 漏配、仅 Launcher 漏配、历史键回放、缺配拒绝后正常重建、无依赖控制与只读/非 execution 判据；H04 继续覆盖许可前后前驱失效。 |
+| R4-K03 P0 | 实施者自测通过 | `server/integration-manager.js:1205,1443,1827,2017,3600,4070,4194` 保留并递归复核本次消费的传递前驱 Integration、代次、来源/证据摘要、冻结绑定和父链。每个回调、应用边界、检查前后、恢复、复用和最终事务均重新解析当前证明；业务短事务内再次核对来源 Run、快照、绑定及最新前驱代次。最终证据持久化本次实际使用的 `predecessorProofs`。 | 修前 #73 前驱集成目录在回调后变脏仍完成 2 mapping/5 checks 并 verified；#79 新失败代次仍通过；#80 最后 lint 写入前驱目录仍发布通过。修后依次为：回调后 `WORKTREE_NOT_CLEAN`、0 mapping/0 check，文件保留；新失败代次 `DEPENDENCY_BASELINE_REQUIRED`、0 mapping/0 check；最后 lint 后失败、2 mapping/4 checks、不发布通过，文件保留；#74 正常对照保持 2 mapping/5 checks。仓内 K03 另覆盖多层级、重开复用和最终检查漂移。 |
+| R4-K04 P1 | 实施者自测通过 | `server/integration-manager.js:5062,5222` 从唯一 committed 物理回滚操作、旧 Integration 的冻结映射/保留证明及原目标树构造不可变回执；新逻辑键记录 `originalOperationId`、原/现 actor、目标提交、树、映射数和请求指纹。当前活动 Integration 的后续 HEAD/状态不再进入旧回滚结果，也不再次触发 Git 回退。 | 修前 #81 后续集成推进到 `27ba595` 后，新键回执的 `targetCommit` 为原目标而 `receipt.commit` 为当前 HEAD，退出 1。修后 #81 原键、早期复用键与新键都返回原回滚目标；回执 `commit/lastSuccessCommit/finalTree/mappingCount/state/operation` 一致，逻辑操作已提交，绑定仍只有两代，Git 分支未回退。仓内 K04 覆盖继续集成、重开、并发新键、回执 COMMIT 故障及异操作冲突；H05 继续覆盖撤权与历史键。 |
+
+### 16.3 四主题系统性审查
+
+| 入口与调用位置 | 适用配置 / 共同规则 | 复核时点与失效动作 | 可能外部效果 / 拒绝或恢复后状态 | 证据与未验项 |
+| --- | --- | --- | --- | --- |
+| 写 Run 建树、入队、领取、Launcher preflight | Lifecycle 与 Launcher 独立装配；R4-K02 共用判据 | 新效果前识别持久化依赖/冻结依赖基线；缺 Integration Manager 立即拒绝；历史回执只读重放 | 零派发、零领取、零许可、零 Adapter/用量/事件；claim 后拒绝许可时原租约/队列事实保留 | K02、H04、J01～J05；真实生产装配 `server/index.js:546` 已注入，本地只测正常与受测漏配 |
+| Integration 输入解析与复用 | 完整/前驱/回滚；批准图、传递前驱、源快照和等价重验链 | 解析、复用验证、回调后、恢复均重新验证源与前驱现场；异步观察后在短事务复核 DB 代次 | 不消费陈旧/失败/新代次证明；已有失败现场保留，不重复应用；历史同键回执可只读重放 | K03、H03/H04、COMBINED 与第三轮 #51/#52/#56～58/#60 |
+| 提交应用、回调与 mapping | 完整/前驱；Git 事务外、SQLite 短事务内 | `beforeApply` 后、post-tree、Git commit 后、mapping 提交前重新观察；mapping 事务复核观察令牌 | 拒绝时保留源区、主区和 Integration 现场；已生成 Git commit 但未记 mapping 时保留恢复证据，不重复 cherry-pick | K03 #73/#79/#80、H06、F08；不包含最后检查到宿主机 Git 动作间不可消除 TOCTOU |
+| 受信步级/最终检查与发布 | 完整/前驱；固定命令、已通过检查配置 | 每个子进程前后复核源/前驱/Integration/主区；记录检查、推进成功点与最终发布事务再次核对代次 | 检查副作用导致漂移时保留已发生 mapping/已完成检查，不记录漂移后的通过；最终状态停在 `failed`/`pending_verification` 或保留冲突现场 | K03 #74/#80、H02/H03/H06 与 F09；生产检查注册为空，未验证真实项目命令 |
+| 启动恢复与集成 head 对账 | 服务重开、租约过期后；原操作、冻结身份、当前代次 | 启动或直接重试先按原操作认领；恢复 Git 前进链前复核当前输入证明，mapping 前再次观察 | 证据不足转 `manual`，不盲删/盲建/前进；证明完整才补记一次；回执 COMMIT 再失败保留可重试状态 | K01/K03/K04、F06/F07/F08/H02/H04/H06、K02；外部删除与宿主机并发仍按保守恢复处理 |
+| 清理首次执行与中断补记 | 已验收且当前授权；完整批准集合 | 首次删除/分支删除前验证完整未处置集合；已发生效果的原键重试先认领，纯补记不重新产生删除；仍需物理动作时重新核验 | 目录/登记/branch 实际结果沿用一次；其他目标后续变化不污染历史；同名重建、异决定、未授权或证据不足保留现场 | K01 #75～78、H01、F07、CROSS；本地覆盖双连接、局部效果和启动 COMMIT 故障 |
+| 回滚创建、恢复与复用 | 失败/冲突现场；原成功点、旧映射与前驱证明 | 回滚前验当前来源；物理回滚事务原子切换；已 superseded 历史只从原物理回滚回执和冻结映射复用 | 不再执行 Git 回退；同键/并发新键只追加逻辑回执；跨操作、撤权或证据不符拒绝，旧/新工作区按既有转移规则保留 | K04 #81、H05、I07/G03/G05；不自动删除旧冲突现场 |
+| Runtime CLI 子进程与测试路径 | Provider/Runtime 绑定、本地 CLI Adapter；平台隔离白名单 | 发许可前检查 Run 根；子进程启动按平台构造环境；测试绑定前只规范化自建临时根 | 父进程变量/凭证不进入子进程；PATH 为空；非 Windows 不出现 Windows 专用键；Junction 替换和越界拒绝，Adapter 零调用 | CI01/CI02、Runtime security/joint；Ubuntu 与新版远端行为未在本地实跑 |
+
+审查中主动发现并修复的两处同类问题：
+
+1. 启动扫描原先不接受 `worktree_remove_intended + 目录与登记均已消失`，而直接重试接受，证据判据不一致；现共享路径/分支结果解释，仅完整证明后补记。
+2. 启动扫描在效果已证明但回执 COMMIT 再次失败时会把操作转 `manual`；现保留 `git_applied`，允许后续同键或启动恢复继续补记，不把瞬时提交故障升级为人工归属。
+
+### 16.4 J05 两轮自审与未列出组合
+
+- 第一轮从 Lifecycle、Launcher、Worktree Manager、Integration Manager 到 Git、文件系统与 SQLite 追踪首次效果、历史读取和补记入口，确认所有依赖写 Run 入口共用判据；顺带发现启动/直接清理证据不一致与启动提交失败误转人工，并在本批修复。
+- 第二轮先写预期，再设计架构师未列出的 `CROSS`：同一最终验收决定批准 A、B 两棵 Worktree；A 安全删除后事件提交失败，解除故障后让 B 变脏。预期是 A 的原键仍可仅凭已生效证据补记一次，但 B 的新键必须因仍需物理删除而拒绝，不能借 A 的缺目录或同一决定删除 B。实测 A 补为 `cleaned` 且一个事件，B 保持 `snapshot_ready`、原目录和文件字节不变，退出 0。
+- K03 的 #73/#79/#80 与仓内多层级场景覆盖“回调后、子进程后、最终发布前”；K01 覆盖双连接和局部删除后重试；K04 覆盖并发新键和回执提交故障。第一轮审查结果已用于指导实现，第二轮组合已保留为仓内回归。
+
+### 16.5 第四轮 11 个场景与历史回归
+
+| 场景 | 最终结果 | 关键现场 |
+| --- | --- | --- |
+| #71 | PASS | 源 A 脏、两服务缺 Integration Manager；`enqueued=false`、`claimed=false`、启动事件空、Adapter 增量 0，`DEPENDENCY_BASELINE_REQUIRED` |
+| #72 | PASS | 源 A 干净、同样缺服务；同样拒绝且零执行 |
+| #73 | PASS | 回调在完整集成前污染前驱集成目录；回调 1 次、目录文件保留、完整集成 `failed`、0 mapping/0 check |
+| #74 | PASS | 正常对照；2 mapping、5 checks、`completed/verified=true`，新消费成功复用 |
+| #75 | PASS | 目录删除、删除分支后事件 COMMIT 失败；原键直接重试补记一次、`branchDeleted=true`、事件 1 |
+| #76 | PASS | 保留分支的提交失败；直接重试 `branchPreserved=true`，ref 仍指向原 OID、事件 1 |
+| #77 | PASS | 先重开并启动扫描；补记一次、`branchDeleted=true`、事件 1，原键重放为历史 |
+| #78 | PASS | 删除后同名同 OID 分支重建；拒绝并保留新 ref，事件 0、managed 未伪报 cleaned |
+| #79 | PASS | 回调创建失败的新前驱代次；整批 `failed`、0 mapping/0 check，不发布通过 |
+| #80 | PASS | 最后 lint 写脏前驱目录；保留 2 mapping/4 checks 与文件，不发布最后检查或整体通过 |
+| #81 | PASS | 继续集成后新回滚键仍返回原目标 `39693191…`；参数目标与回执一致，两代绑定未增，Git 分支未回退 |
+
+第四轮入口退出 0，11/11，耗时 389,947 ms；原始日志 `MR4-delivery-23d2c794/fourth-review.log`。修前同一入口在 `8196c59` 为 3/11，8 例失败，原始输出见本轮 `MR4-110c4746`（与架构师存档一致）。
+
+历史外部回归（均按原 SHA-256 核对脚本、在 `1e864ab` 归档运行）：
+
+| 入口 | 退出码 | 耗时（ms） | 结果与边界 |
+| --- | --- | --- | --- |
+| 第三轮 `R4-third/replay.ps1` | 0 | 1,014,328 | 23/23：混合 6、历史 2、门禁 5、边界 6、组合 4 |
+| 第二轮 `round2-cf56a73/replay.ps1` | 0 | 886,861 | 26/26：authorized 7、checks 6、inputs 5、rollback 3、lifetime 5 |
+| 首轮 `round1-230c99c/replay.ps1` | 1 | 848,211 | 原样 26/29；仍仅 `#03/#07/#15` 在项目仓库授权边界提前阻断，未修改脚本或扩大默认授权 |
+| `R35-independent-v1.mjs` | 0 | 15,560 | 17/17，SHA-256 匹配 |
+| `R35-independent-v2.mjs` | 0 | 1,212 | 15/15，SHA-256 匹配 |
+| `R35-independent-v3.mjs` | 0 | 1,601 | 13/13，SHA-256 匹配 |
+| `R35-independent-v4.mjs` | 0 | 6,518 | 9/9，SHA-256 匹配 |
+
+日志分别为 `third-replay.log`、`round2-replay.log`、`round1-replay.log`、`V-*.log`、`W-*.log`、`X-*.log`、`Y-*.log`，均在 `C:\Users\olive\AppData\Local\Temp\MR4-delivery-23d2c794\`。
+
+### 16.6 完整回归、持久化、Runtime 与 Git 检查
+
+环境：Windows NT 10.0.26300.0、PowerShell 7.7.0、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。测试使用临时仓库、临时 SQLite、本机回环 HTTP、本地 Adapter/验证器/受信检查替身；未启用真实模型、凭证、外部 MCP 或生产 Adapter。
+
+| 命令 | 退出码 | 耗时（ms） | 结果与日志 |
+| --- | --- | --- | --- |
+| `npm.cmd test` | 0 | 4,381,183 | 注册/执行 40/40，无失败、跳过、漏跑或超时；原 39 套 + 第四轮 5 组；`npm-test.log` |
+| `npm.cmd run verify:persistence` | 0 | 2,716 | v11 恢复完整性 ok、外键 0、摘要一致；v11→v12 7 表/18 守卫、迁移幂等、恢复 27 表摘要一致；`verify-persistence.log` |
+| `npm.cmd run runtime:matrix -- --json` | 0 | 1,104 | 3×16 能力矩阵；仅两条 Codex 的 `mcp_config` 为 supported；`runtime-matrix.log` |
+| `node tools/runtime-adapter-test.mjs` | 0 | 18,766 | 平台、路径、CLI/API、超时/取消与恢复断言全过；`runtime-adapter.log` |
+| `git diff --check`（工作区/暂存区/`8196c59..HEAD`） | 0/0/0 | — | 无空白错误；暂存区为空；工作区仅保留用户既有材料 |
+
+完整回归逐一套件标题与 `tools/test-all.mjs` 注册顺序一致，共 40/40；最后一套为 `Worktree fourth remediation`，最终 `executed=5, failed=0`。本轮仅执行一次最终 `npm.cmd test`，首次即退出 0；未用重复执行替代首次结果。
+
+### 16.7 两个 CI 平台情况
+
+- **Windows 本地**：CI02 原提交归档在 Junction 临时根下稳定复现（退出 1，`PATH_OUTSIDE_WORKSPACE` / `MISSION_ROOT_REBOUND`）；最终代码在同一 Junction 环境退出 0。CI01 的 Windows 必需键与隔离断言通过。新增合法 Junction 别名和绑定后替换越界用例均通过，执行器调用分别为 1 与 0，损坏现场测试后已恢复并由测试夹具清理。
+- **Ubuntu**：本机没有可用 Linux/WSL 环境（`wsl.exe -l -q` 确认未安装），未安装环境、未伪造通过。静态审查确认非 Windows 分支只要求公共键、不注入 `SystemRoot`/`WINDIR`，并继续验证禁止平台变量和全部隔离项。原 Ubuntu 日志中的首错 `child missing SystemRoot` 不再由该断言产生。
+- **待远端确认**：本轮提交未 Push、未重触发 GitHub Actions；新版 Ubuntu/Windows 实际远端结果需下一代有权限的 CI 运行确认，不能据本地 Windows 结果宣称两平台远端已通过。
+
+### 16.8 残余风险、未验证项与交付结论
+
+- SQLite、Git 与文件系统仍不是单一事务。最后受信观察到实际外部命令之间仍存在宿主机 TOCTOU 窗口；本批通过多时点复核、短事务令牌复核与保守恢复缩小窗口，但不能宣称完全消除并发物理竞态。
+- Ubuntu 实跑、新版 GitHub Actions、真实模型/凭证/生产 Adapter/外部 MCP 未验证；生产 Integration 检查注册为空，因此生产完整集成仍保持 `pending_verification`，阶段 8 再注入项目受信检查。M06 正向留阶段 8。
+- 首轮原脚本 #03/#07/#15 继续受独立项目仓库授权边界提前阻断；第二轮授权版 26/26 与仓内 F/G/H 覆盖对应目标，未通过放宽生产授权换通过数。
+- 新增前驱证明复核使跨多前驱的 Integration 场景显著增加 Git 检查次数；这是证据有效性优先于速度的本轮取舍。未启动 §6.0 效率改造，也未设置额外耗时目标。
+- 未发现需要在实施阶段裁决的新产品语义冲突。实现者自测及全部规定本地验证通过；第四轮历史不通过记录保留，本批等待首席架构师第五次独立复验，不自行宣布阶段 4 或产品验收通过。
