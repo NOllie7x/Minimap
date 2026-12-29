@@ -4154,16 +4154,24 @@ export function createWorktreeManager({
     if (progress?.initialBranchExisted === false) {
       return { deleted: false, alreadyMissing: true };
     }
-    const recorded = progress?.branchResult;
-    if (recorded && typeof recorded === 'object') {
+    // A missing branch is ambiguous while the operation is only at
+    // branch_delete_intended: a user may have renamed it after this process
+    // exited. Only the recorded result written after the physical delete
+    // (or an initial missing observation) is durable proof for a replay.
+    if (progress?.stage !== 'branch_removed') return null;
+    const recorded = progress.branchResult;
+    const deleted = typeof progress.branchResultDeleted === 'boolean'
+      ? progress.branchResultDeleted
+      : recorded && typeof recorded === 'object' ? recorded.deleted : null;
+    const alreadyMissing = typeof progress.branchResultAlreadyMissing === 'boolean'
+      ? progress.branchResultAlreadyMissing
+      : recorded && typeof recorded === 'object' ? recorded.alreadyMissing : null;
+    if (typeof deleted === 'boolean' && typeof alreadyMissing === 'boolean'
+        && deleted !== alreadyMissing) {
       return {
-        deleted: recorded.deleted === true,
-        alreadyMissing: recorded.alreadyMissing === true
+        deleted,
+        alreadyMissing
       };
-    }
-    if (['branch_delete_intended', 'branch_removed']
-      .includes(progress?.stage)) {
-      return { deleted: true, alreadyMissing: false };
     }
     return null;
   }
@@ -4199,10 +4207,20 @@ export function createWorktreeManager({
       });
       const existing = operationLeaseEvidence(operationId, lease);
       const now = nowIso(clock);
+      const branchResult = progress?.branchResult;
+      const normalizedProgress = branchResult && typeof branchResult === 'object'
+        ? {
+            ...progress,
+            ...(typeof branchResult.deleted === 'boolean'
+              ? { branchResultDeleted: branchResult.deleted } : {}),
+            ...(typeof branchResult.alreadyMissing === 'boolean'
+              ? { branchResultAlreadyMissing: branchResult.alreadyMissing } : {})
+          }
+        : progress;
       const next = {
         ...existing,
         cleanupProgress: {
-          ...progress,
+          ...normalizedProgress,
           updatedAt: now
         }
       };
