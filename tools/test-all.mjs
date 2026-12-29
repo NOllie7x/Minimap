@@ -39,7 +39,8 @@ const tests = [
   ['Worktree joint acceptance', 'tools/worktree-joint-test.mjs', 900000],
   ['Worktree remediation', 'tools/worktree-remediation-test.mjs', 900000],
   ['Worktree second remediation', 'tools/worktree-second-remediation-test.mjs', 900000],
-  ['Worktree third remediation', 'tools/worktree-third-remediation-test.mjs', 1200000]
+  ['Worktree third remediation', 'tools/worktree-third-remediation-test.mjs', 1200000],
+  ['Worktree fourth remediation', 'tools/worktree-fourth-remediation-test.mjs', 1800000]
 ];
 
 for (const [name, script, timeout = 300000] of tests) {
