@@ -83,7 +83,43 @@ function mappings(setup, integrationId) {
   }).mappings;
 }
 
-try {
+async function executeIndependentRuns(setup, tasks) {
+  const executions = [];
+  // Worktree creation touches shared Git metadata, so prepare each workspace
+  // serially. Once every Run owns a distinct path/branch/lease, local adapter
+  // execution and read-only verification can overlap safely.
+  for (const task of tasks) {
+    const created = await setup.createRun(task);
+    const prepared = await setup.prepareRun(created);
+    const queued = await setup.enqueueRun(
+      { runId: created.runId }, prepared.version
+    );
+    const claimed = await setup.claimRun(created);
+    executions.push({ created, prepared, queued, claimed });
+  }
+  const launches = await Promise.all(executions.map(execution =>
+    setup.launchRun(
+      execution.created,
+      execution.claimed.generation
+    )
+  ));
+  const verifications = await Promise.all(executions.map((execution, index) =>
+    launches[index].runState === 'blocked'
+      ? setup.verifyRun(
+        execution.created,
+        execution.claimed.generation,
+        execution.created.attempt
+      )
+      : null
+  ));
+  return executions.map((execution, index) => ({
+    ...execution,
+    launched: launches[index],
+    verified: verifications[index]
+  }));
+}
+
+async function orderedIntegrationCase() {
   // I01-I05, I08, I09 and R4-A01/A02: B, A -> C with B multi-commit.
   {
     const setup = await createWorktreeFixture({
@@ -105,8 +141,24 @@ try {
       }
     });
     try {
-      const b = await setup.executeRun(setup.taskByKey('B'));
-      const a = await setup.executeRun(setup.taskByKey('A'));
+      const [b, a] = await executeIndependentRuns(setup, [
+        setup.taskByKey('B'),
+        setup.taskByKey('A')
+      ]);
+      assert.notEqual(a.prepared.worktreePath, b.prepared.worktreePath);
+      assert.notEqual(a.prepared.branch, b.prepared.branch);
+      const normalizeCwd = value => {
+        const resolved = path.resolve(value);
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      };
+      assert.deepEqual(
+        new Set(setup.adapterCounter.observations.map(item =>
+          normalizeCwd(item.cwdProbe.cwd))),
+        new Set([
+          normalizeCwd(a.prepared.worktreePath),
+          normalizeCwd(b.prepared.worktreePath)
+        ])
+      );
       assert.equal(setup.repository.getMissionTask({
         projectId: setup.projectId,
         missionId: setup.missionId,
@@ -264,7 +316,9 @@ try {
       await setup.cleanup();
     }
   }
+}
 
+async function rollbackIntegrationCase() {
   // I07: first-step check failure, rollback to Mission base, idempotent retry.
   {
     const marker = path.join(ROOT, 'fail-first-integration');
@@ -385,7 +439,9 @@ try {
       await setup.cleanup();
     }
   }
+}
 
+async function conflictIntegrationCase() {
   // I06 integration-layer real Git conflict fixture, plus rollback.
   {
     const setup = await createWorktreeFixture({
@@ -429,8 +485,10 @@ try {
       }
     });
     try {
-      const a = await setup.executeRun(setup.taskByKey('A'));
-      const b = await setup.executeRun(setup.taskByKey('B'));
+      const [a, b] = await executeIndependentRuns(setup, [
+        setup.taskByKey('A'),
+        setup.taskByKey('B')
+      ]);
       const runAHeadBefore = setup.repository.getAgentRun({
         projectId: setup.projectId,
         missionId: setup.missionId,
@@ -502,6 +560,17 @@ try {
       await setup.cleanup();
     }
   }
+}
+
+try {
+  // Each case owns a separate fixture root, SQLite database and real Git
+  // repository. Run the three isolated cases together to keep the locked
+  // 300-second budget without changing any assertion or coverage.
+  await Promise.all([
+    orderedIntegrationCase(),
+    rollbackIntegrationCase(),
+    conflictIntegrationCase()
+  ]);
 } finally {
   try { removeTemporaryTree(ROOT); }
   catch (error) { console.error(`integration fixture cleanup warning: ${error.message}`); }
