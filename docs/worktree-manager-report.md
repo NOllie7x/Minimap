@@ -1,8 +1,8 @@
 # Minimap v0.3 阶段 4 Worktree Manager 与代码隔离实施报告
 
-更新日期：2026-12-28
+更新日期为 2026-12-29，最新交付见 §18。
 
-角色：DeepSeek Flash CLI 实施工程师。产品最终验收由产品负责人决定，本报告只记录实施者自测，不代替原生 Codex 独立复验。两次独立复验均未通过；R4-F01～F10 与第二次返修的 R4-G01～G05 已完成实施者自测，等待下一次独立复验。
+§1～17 保留 DeepSeek Flash CLI 的历次实施记录。§18 记录原生 Codex 接手第六次定向返修后的实施与验证。各轮结论仅适用于当时受测版本，产品最终验收由产品负责人决定。
 
 ## 1. 基线、范围与执行顺序
 
@@ -594,3 +594,58 @@ H01～H06 之外另补 `COMBINED`（`tools/worktree-third-remediation-test.mjs:2
 - 服务在 `branch_delete_intended` 且分支仍存在时重开，启动扫描继续保守转人工且不执行新的删除；占用解除后同键直接续删已由仓内回归覆盖。这是 K01 对启动恢复不产生新外部效果的既有边界。
 - Ubuntu/其他平台、真实 Provider/模型/凭证、外部 MCP、生产 Adapter 与远端 CI 未运行；本轮无 Schema/迁移改动。未发现与本轮范围冲突的新产品决策。
 - L01 实现、仓内回归、指定外置反例及正常路径、关联专项、持久化、Runtime 和最终完整回归均已完成。交付状态为“阶段 4 第五次定向返修已完成并集中交付，等待架构师第六次独立复验”，不自行宣布阶段 4 或产品验收通过。
+
+## 18. 原生 Codex 第六次定向返修 R4-M01（2026-12-29）
+
+### 18.1 固定版本与修前复现
+
+产品负责人将本轮实施和验证交给原生 Codex。起点为 `8c68e28872ce30ab2be0c1dd6ad0c12723800743`。代码 `b2cf7560beb148e8308c990ff229056e707a92f9`，测试与注册 `1728a4e18ae2c2be5e6f03882be715f484e75d42`，共 5 文件 +673/−135。保留原 41 套、原超时和失败传播，新增第 42 套 [Worktree branch ownership](../tools/worktree-branch-ownership-test.mjs)。本节和 [ADR-0007 §16](adr/0007-worktree-manager.md#L168) 单独交付。用户已有清单及未跟踪资料均不在受测归档内。
+
+- M01a 在起点重放第六轮原 `review.ps1 -Revision 8c68e28`，退出 1，191,036 ms。#87～92 为 1/6，#93～95 为 1/3，#96～97 为 1/2。#90、95、97 正常。其余 8 例均到达目标，实测误删、悬空引用误补记和集成主区污染。见 baseline.log。
+- 新增三项对照。把新测试脚本放到同一起点的临时归档，分别运行 `node tools/worktree-branch-ownership-test.mjs 98`、`99` 和 `callback`。执行许可前新增检出、删除受阻后只改名、beforeApply 新增检出均未按预期拒绝。首次退出码依次为 1/1/1，见 baseline98、baseline99、baselineCallback。修后专项 newCases、callback 退出 0。脚本使用真实 Git 工作树，beforeApply 和 Adapter 预检为进程内受信测试钩子。
+- 开发期先跑原 L01，6/6。用原三个仓外 mjs 复测 #87～97，6/6、3/3、2/2，见 devL01、devRefs、devOwnership、devResume。此后增加写前复查及新测试，以固定提交的最终回归为准。
+
+### 18.2 实现、职责与自审
+
+第一轮沿调用方核查新动作、补记和历史重放。第二轮在原反例之外复核启动许可、清理失败后的用户改名及集成回调中新增占用。共享判断仅提供事实，具体拒绝、进度与回执由各服务负责。
+
+| 任务及入口 | 证据和检查时点 | 拒绝、恢复及对照 |
+| --- | --- | --- |
+| M01b [Git 归属检查](../server/git-branch-ownership.js) | 检查 common-dir、登记完整性、受管路径、直接引用及真实文件身份。主区与 linked worktree 的 rebase、update-refs、bisect 记录也参与判断。保留 Git 读取限制 | 不跟随符号引用。相同对象可由独立分支或普通 detached HEAD 引用。#87～93、95～97 |
+| M01b [写 Run](../server/worktree-manager.js#L2000) 和 [Launcher](../server/mission-run-launcher.js#L468) | 建树前核对引用缺失、授权与租约。已有工作树在许可、执行和交付证据消费时共用身份检查。读取未经递归解析的 HEAD | #98 预检钩子到达后新增第二个检出，许可事件、启动事件、Adapter 执行均为 0，原 Run 仍 dispatching |
+| M01c [清理](../server/worktree-manager.js#L4349) 和 [物理删除](../server/worktree-manager.js#L3756) | 冻结决定和全体目标检查仍有效。首次移除前绑定分支连续性，删分支前复查项目、当前 actor、租约、批准集合、OID、使用者和连续性。以不解引用的旧值条件删除 | #93 不移除原树。续删遇到冲突保留已发生进度，事件 0。#94 保留重建分支，#95 打包后正常重放。L01 占用解除后恢复 |
+| M01c [缺失判断](../server/worktree-manager.js#L4150)、[提交](../server/worktree-manager.js#L4222) 和 [启动扫描](../server/worktree-manager.js#L4889) | 原键及启动扫描识别悬空引用和明确遭拒的删除尝试。补记前核验授权、原操作、目录和分支结果，最终事务检查当前成员和租约，提交状态、回执、事件 | #91、92、99 不写成功。启动不发起删除，缺证转人工。旧进度无 branchProof 时不续删。已提交历史按键及权限读取，保留分支不增加删除动作 |
+| M01d [集成身份](../server/integration-manager.js#L2702)、[恢复](../server/integration-manager.js#L3378) 及 [写前检查](../server/integration-manager.js#L3596) | 继续前、回调后、cherry-pick 前及更新受管完整引用前复核。使用旧 OID 条件、当前租约、授权与输入证明，映射提交保留代次和来源检查。回滚的新目录也经过集成身份检查 | #96 和 callback 拒绝时主区、目标 HEAD、索引及文件不变，新增映射和检查均为 0。#97 独立 personal 正常完成 1 映射、4 检查，主区未变 |
+
+### 18.3 最终验证
+
+受测归档为 `1728a4e`。Windows 10.0.26300.0、PowerShell 7.7.0、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。测试使用一次性目录、真实 Git 和 SQLite、回环 HTTP、本地进程、测试 Adapter 与受信检查替身。证据目录为 `%TEMP%\MR6-Codex-8c68e28`。日志同名 txt 记录命令、时间、实际退出码和耗时。各组部分并行，外部重放与全量使用不同归档。
+
+下表所有命令均亲自执行。仓外 PowerShell 入口从项目根运行并传入 `-Revision 1728a4e18ae2c2be5e6f03882be715f484e75d42`。脚本位置和散列见 scripts.log，轮次区分同名入口。其余命令从该提交的干净归档运行。
+
+| 命令或入口 | 日志名 | 退出码 | 耗时 ms | 核验结果 |
+| --- | --- | --- | --- | --- |
+| `npm.cmd run verify:persistence` | persistence | 0 | 1,897 | v11 到 v12，7 表、18 触发器，恢复 27 表摘要相同 |
+| `npm.cmd run runtime:matrix -- --json` | matrix | 0 | 540 | 3 个 Runtime 各 16 项，仅两项 Codex mcp_config 为 supported |
+| `node tools/runtime-adapter-test.mjs` | adapter | 0 | 18,207 | 本地进程、路径别名、替换与注入 API 超时取消 |
+| `node R35-independent-vN.mjs`，N 为 1～4 | v1～v4 | 均 0 | 16,249 / 1,483 / 1,730 / 6,525 | V/W/X/Y 分别 17、15、13、9，共 54/54 |
+| 第一轮 `replay.ps1 -Cases 16,20,27` | first | 0 | 185,601 | 3/3，三写并发与审批顺序、依赖顺序、历史键与新消费 |
+| 第二轮 `replay.ps1 -Cases 15,26,45` | second | 0 | 52,398 | 3/3，提交失败补记、首映射前保护、重建保护 |
+| 第三轮 `replay.ps1 -Cases 48,49,50,69` | third | 0 | 67,550 | 4/4，批准集合、待决、版本及冲突对照 |
+| 第四轮 `review.ps1` | fourth | 0 | 554,683 | #71～81 共 11/11，前置证明、清理恢复、集成与回滚回执 |
+| 第五轮 `replay.ps1 -Cases 82,83,84,85` 和 `rollback.ps1` | fifth、again | 0 / 0 | 77,389 / 45,948 | 4/4 和 1/1，续删时两种占用、空闲、同 OID 独立分支及两次物理回滚 |
+| 第六轮 `review.ps1` | sixth | 0 | 240,425 | #87～97 共 11/11。原 8 个失败点均已进入目标并拒绝，3 个正常对照通过。前后 OID、登记、主区签名及数据库状态见原始日志 |
+| `node "$env:TEMP\MR6-Codex-8c68e28\extra.mjs"` | extra | 0 | 3,819 | 真实 Git 的 bisect 占用与解除、pack-refs 后连续性、rebase --update-refs 的第二分支保留。另用输出替身验证截断和重复登记拒绝 |
+| 首次 `npm.cmd test` | full | 1 | 803,458 | 前 34 套完成，第 35 套 ETIMEDOUT，后 7 套未启动。该次不通过 |
+| `node tools/worktree-integration-test.mjs` | integrationSolo | 0 | 227,953 | I01～I09、A01/A02，含真实冲突与回滚 |
+| 从头重跑 `npm.cmd test` | fullSolo | 0 | 4,173,949 | 42/42，2026-12-29 16:50:21 至 17:59:55（UTC+8）。注册和实跑顺序逐项相同，无跳过、漏跑、超时或失败 |
+
+首次全量在第 35 套输出步骤失败回滚的 I07 后触及原 300 秒上限，未见断言错误。当时仓外真实 Git 重放也在运行，负载可能有关，无法确认唯一原因。保留 full.log 和 timeout-fixtures.log。自动审批策略拒绝清除两个超时夹具，保留在 `%TEMP%\minimap-integration-conflict-WeI6W3` 和 `%TEMP%\minimap-worktree-integration-Ps4Fqd`。待并发任务结束，先单跑失败套件，再在原归档从头运行全量。没有改代码、注册、超时或断言。
+
+### 18.4 M01e 交付与结论
+
+- 最终全量中，第 32～36 套依次为预检、管理、快照与清理、集成、联合验收。J01～J05 包含真实冲突、并发互斥、Git 已写而映射提交失败后的补记及两轮自审。第 37～42 套 F、G、H、K、L、M 依次通过 10/10、5/5、7/7、5/5、6/6、14/14。覆盖 F07、G04、H01、FIRST、ADVANCED 和 M01 的新增组合。#88、93、96、98 与 callback 均在 Windows 实际建立大小写别名。六轮仓外共 37/37，与仓内有重叠，分开统计。
+- audit.log 列出全部实跑顺序和 Git 检查。重导提交与 fixed.zip 散列相同，运行后核对归档中全部 174 个文件，内容未变。scripts.log 的 12 个仓外入口散列复核一致。`git diff --check` 覆盖工作区、暂存区、8c68e28 与 d526307 至受测提交，均退出 0，工作区仅有换行转换提示。
+- 证据根目录见 §18.3。runs.csv 汇总含修前失败和开发期测试在内的 29 条运行记录。SHA256SUMS.txt 覆盖证据目录顶层除自身外 67 个文件，逐项校验通过。索引 SHA-256 为 `A4605248694162B04CF6097D526BAFEE2CD1230F7BD15581ADF5CC79D8BCB72A`。
+- **本轮实施验证通过。** 第六次独立复验对 8c68e28 的判退保留。原生 Codex 实施并亲自复核 1728a4e，在约定的 Windows 本地范围未发现剩余阻断项。同一实施者的复核不另计一次独立复验，未代替产品负责人验收。
+- 剩余边界见 ADR-0007 §16。外部 Git 并发改变相同 OID 引用仍有检查与写入的时间窗口。连续性缺证时保留现场。未改 Schema、迁移或生产检查门禁。未验证 Ubuntu、远端 CI、真实模型及凭证、外部 MCP 和生产 Adapter。未 Push 或发布。
