@@ -402,9 +402,15 @@ export function parseWorktreeList(buffer) {
     const value = space < 0 ? '' : token.slice(space + 1);
     if (key === 'worktree') {
       if (current?.worktree) records.push(current);
-      current = { worktree: value, head: null, branch: null, detached: false, bare: false };
+      current = {
+        worktree: value, head: null, branch: null, branchRef: null,
+        detached: false, bare: false
+      };
     } else if (current && key === 'HEAD') current.head = value;
-    else if (current && key === 'branch') current.branch = value.replace(/^refs\/heads\//, '');
+    else if (current && key === 'branch') {
+      current.branchRef = value;
+      current.branch = value.replace(/^refs\/heads\//, '');
+    }
     else if (current && key === 'detached') current.detached = true;
     else if (current && key === 'bare') current.bare = true;
   }
