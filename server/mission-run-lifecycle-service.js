@@ -10,7 +10,7 @@ import {
 } from './mission-run-launcher.js';
 import {
   acceptanceEvidenceProblem, buildBoundExecutionPolicy, digestJson,
-  verificationArtifactSetDigest
+  runRequiresDependencyProof, verificationArtifactSetDigest
 } from './run-lifecycle-policy.js';
 import {
   inspectRunWorkspaceRoot, prepareVerificationWorkspace,
@@ -545,6 +545,26 @@ export function createMissionRunLifecycleService({
     });
   }
 
+  function assertDependencyProofCapability({
+    projectId, missionId, run, stage
+  }) {
+    const requirement = runRequiresDependencyProof({
+      repository,
+      worktreeManager,
+      projectId,
+      missionId,
+      run
+    });
+    if (requirement.required && !integrationManager) {
+      throw lifecycleError('DEPENDENCY_BASELINE_REQUIRED',
+        '依赖前驱的写 Run 需要受信前驱证明服务，当前服务实例未配置', {
+          stage,
+          ...requirement
+        });
+    }
+    return requirement;
+  }
+
   function enqueueExecutionRun(trustedInput, rawInput) {
     const trusted = requireTrustedMissionRunContext(trustedInput,'enqueue-run',MANAGERS);
     const input = pick(rawInput,[
@@ -566,17 +586,22 @@ export function createMissionRunLifecycleService({
         runId,expectedVersion:positiveInteger(input.expectedVersion,'expectedVersion')
       })
     );
-    if (!worktreeManager) return dispatch();
+    const run = repository.getAgentRun({
+      projectId:trusted.projectId,missionId,id:runId
+    });
+    assertDependencyProofCapability({
+      projectId:trusted.projectId, missionId, run, stage:'enqueue'
+    });
+    if (!worktreeManager && !integrationManager) return dispatch();
     return (async () => {
-      const run = repository.getAgentRun({
-        projectId:trusted.projectId,missionId,id:runId
-      });
-      await worktreeManager.verifyRunWorkspace({
-        projectId:trusted.projectId,missionId,runId,
-        purpose:'dispatch',requireClean:run?.workspaceMode !== 'read_only',
-        expectedHead:run?.baseCommit ?? null,
-        requireActive:run?.workspaceMode !== 'read_only'
-      });
+      if (worktreeManager) {
+        await worktreeManager.verifyRunWorkspace({
+          projectId:trusted.projectId,missionId,runId,
+          purpose:'dispatch',requireClean:run?.workspaceMode !== 'read_only',
+          expectedHead:run?.baseCommit ?? null,
+          requireActive:run?.workspaceMode !== 'read_only'
+        });
+      }
       if (integrationManager) {
         await integrationManager.assertRunBaselineCurrent({
           projectId:trusted.projectId,
@@ -610,17 +635,22 @@ export function createMissionRunLifecycleService({
         runId,ttlSeconds:positiveInteger(input.ttlSeconds,'ttlSeconds')
       })
     );
-    if (!worktreeManager) return claim();
+    const run = repository.getAgentRun({
+      projectId:trusted.projectId,missionId,id:runId
+    });
+    assertDependencyProofCapability({
+      projectId:trusted.projectId, missionId, run, stage:'claim'
+    });
+    if (!worktreeManager && !integrationManager) return claim();
     return (async () => {
-      const run = repository.getAgentRun({
-        projectId:trusted.projectId,missionId,id:runId
-      });
-      await worktreeManager.verifyRunWorkspace({
-        projectId:trusted.projectId,missionId,runId,
-        purpose:'claim',requireClean:run?.workspaceMode !== 'read_only',
-        expectedHead:run?.baseCommit ?? null,
-        requireActive:run?.workspaceMode !== 'read_only'
-      });
+      if (worktreeManager) {
+        await worktreeManager.verifyRunWorkspace({
+          projectId:trusted.projectId,missionId,runId,
+          purpose:'claim',requireClean:run?.workspaceMode !== 'read_only',
+          expectedHead:run?.baseCommit ?? null,
+          requireActive:run?.workspaceMode !== 'read_only'
+        });
+      }
       if (integrationManager) {
         await integrationManager.assertRunBaselineCurrent({
           projectId:trusted.projectId,

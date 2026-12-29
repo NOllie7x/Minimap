@@ -95,6 +95,34 @@ export function digestJson(value) {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 }
 
+export function runRequiresDependencyProof({
+  repository, worktreeManager = null, projectId, missionId, run
+}) {
+  if (!run
+      || (run.runType ?? run.run_type) !== 'execution'
+      || (run.workspaceMode ?? run.workspace_mode) === 'read_only') {
+    return { required: false, dependencyCount: 0 };
+  }
+  const planId = run.planId ?? run.plan_id ?? null;
+  const taskId = run.taskId ?? run.task_id ?? null;
+  const dependencies = planId && taskId && repository
+    ? repository.listMissionTaskDependencies(projectId, missionId, planId)
+      .filter(edge => edge.taskId === taskId)
+    : [];
+  const managed = taskId && worktreeManager
+    ? worktreeManager.getManagedByRun(projectId, missionId, run.id)
+    : null;
+  const frozenDependency =
+    managed?.baselineKind === 'dependency_integration';
+  return {
+    required: dependencies.length > 0 || frozenDependency,
+    dependencyCount: dependencies.length,
+    taskId: taskId ?? null,
+    baselineKind: managed?.baselineKind ?? null,
+    baselineIntegrationId: managed?.baselineIntegrationId ?? null
+  };
+}
+
 function decodedArtifactJson(artifact, camel, jsonColumn) {
   if (Object.hasOwn(artifact, camel)) return artifact[camel] ?? null;
   const raw = artifact[jsonColumn];

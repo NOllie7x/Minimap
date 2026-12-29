@@ -15,7 +15,9 @@ import {
 } from './runtime-errors.js';
 import { assertWorkspacePermissions } from './security-policy.js';
 import { authorizeMissionRunRequest } from './mission-run-access.js';
-import { classifyAdapterOutcome } from './run-lifecycle-policy.js';
+import {
+  classifyAdapterOutcome, runRequiresDependencyProof
+} from './run-lifecycle-policy.js';
 import {
   inspectRunWorkspaceRoot, sameRunWorkspaceRoot
 } from './run-verification-evidence.js';
@@ -158,7 +160,26 @@ export function createMissionRunLauncher({
   const active = new Map();
 
   async function assertRunBaselineCurrent(trusted, run, stage) {
-    if (!integrationManager || !run) return;
+    if (!run) return;
+    const requirement = runRequiresDependencyProof({
+      repository,
+      worktreeManager,
+      projectId: trusted.projectId,
+      missionId: trusted.missionId,
+      run
+    });
+    if (!integrationManager) {
+      if (requirement.required) {
+        throw createRuntimeError('DEPENDENCY_BASELINE_REQUIRED',
+          '依赖前驱的写 Run 需要受信前驱证明服务，当前服务实例未配置', {
+            details: {
+              stage,
+              ...requirement
+            }
+          });
+      }
+      return;
+    }
     await integrationManager.assertRunBaselineCurrent({
       projectId: trusted.projectId,
       missionId: trusted.missionId,
