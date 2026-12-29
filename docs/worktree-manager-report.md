@@ -483,3 +483,114 @@ H01～H06 之外另补 `COMBINED`（`tools/worktree-third-remediation-test.mjs:2
 - 首轮原脚本 #03/#07/#15 继续受独立项目仓库授权边界提前阻断；第二轮授权版 26/26 与仓内 F/G/H 覆盖对应目标，未通过放宽生产授权换通过数。
 - 新增前驱证明复核使跨多前驱的 Integration 场景显著增加 Git 检查次数；这是证据有效性优先于速度的本轮取舍。未启动 §6.0 效率改造，也未设置额外耗时目标。
 - 未发现需要在实施阶段裁决的新产品语义冲突。实现者自测及全部规定本地验证通过；第四轮历史不通过记录保留，本批等待首席架构师第五次独立复验，不自行宣布阶段 4 或产品验收通过。
+
+## 17. 第五次独立复验 R4-L01 定向返修（2026-12-29）
+
+### 17.1 起点、提交与范围
+
+- 起点为 `5f6510369cccc7dd4ca485b56faaeb1a323207de`。核对时工作区只有用户既有开发清单修改、`AGENTS.md`、开发指令目录和既有讨论材料；本轮未修改、暂存或提交这些文件。
+- 本轮代码与测试提交：
+
+| 提交 | 内容 |
+| --- | --- |
+| `5273208` | 保留 worktree 完整 branch ref；清理前唯一占用复核；物理删分支前实时仓库身份、授权、OID 与占用判断；阻塞续删保留 `git_applied` 进度 |
+| `65274cc` | 新增第 41 套 `tools/worktree-fifth-remediation-test.mjs`，覆盖 #82～#85 与两组关联组合，并注册到 `tools/test-all.mjs:44` |
+
+- 最终代码与测试受测提交为 `65274cc7399c4c53020eece67df9a7ac9d2375ef`。包含本节和 ADR-0007 更新的文档提交位于其后，不再改变代码、测试、配置或运行环境。
+- 范围仅处理 R4-L01。未重复第四次返修、未启动 §6.0、前端 A 或阶段 5，M06 正向继续留阶段 8；未调用真实模型、未 Push、未重跑远端 CI、未打标签或创建 Release。
+
+### 17.2 根因、实现与关键取舍
+
+**根因。** `deleteBranchCas` 原实现只按 `show-ref` 读取当前 OID 并用 `update-ref -d <ref> <old-oid>` 删除。OID 未变化不能证明分支使用者未变化：受管目录移除后，用户可以在主工作区或另一 linked worktree 检出同一 branch；plumbing `update-ref` 不做工作树占用保护，因此旧值 CAS 仍会删除用户正在使用的引用。
+
+**实现。**
+
+- `server/git-runtime.js:390` 的 `parseWorktreeList` 保留原始 `branchRef`，现有 `branch` 字段语义不变。
+- `server/worktree-manager.js:1999` 的 `inspectExistingManaged` 要求目标完整 branch ref 只由当前受管路径检出；首次清理在移除目录前遇到额外占用即拒绝，避免先产生不必要的目录删除。
+- `server/worktree-manager.js:3720` 的 `assertBranchDeleteRepository` 在实际删除前重新检查当前项目仓库授权、不可变仓库绑定及主仓库/Git common-dir 文件系统身份。
+- `server/worktree-manager.js:3756` 的 `inspectBranchOccupants` 要求实时 `worktree list --porcelain -z` 成功、输出完整且包含批准的仓库主工作区，再按完整 `refs/heads/<branch>` 查找占用者。
+- `server/worktree-manager.js:3782` 的 `deleteBranchCas` 依次验证仓库、当前 ref 与预期 OID，执行实时占用检查，最后才调用旧 OID 条件的 `update-ref -d`。占用时返回 `WORKTREE_CLEANUP_UNAVAILABLE`（`reason=BRANCH_CHECKED_OUT`、`branchRef`、`occupantCount`），不执行其他 Git 动作。
+- `server/worktree-manager.js:4888` 将 `branch_delete_intended` 纳入已可能产生外部效果的状态。占用拒绝发生中断续删时，操作保持 `git_applied`，原进度、目录效果和同键恢复资格不丢失。
+- `tools/worktree-fifth-remediation-test.mjs` 与 `tools/test-all.mjs` 注册第 41 套回归；既有清理专项未改断言，新增套件等价覆盖 #82～#85 并检查完整工作树签名、索引、文件、登记、DB 状态、回执与事件。
+
+**取舍。** 只修改唯一物理删分支收口及其前置身份规则，不重写操作调度、数据库或 Integration。不能仅比较 OID，也不能恢复“目录缺失就一律拒绝”的旧行为；空闲分支的合法续删继续完成。删除前仍保留 OID CAS，用于拒绝并发 ref 前进；一次预查不构成 Git 外部并发互斥。
+
+### 17.3 #82～#85 修前与修后对照
+
+修前起点 `5f65103` 的未修改外置第五轮脚本执行 #82～#85，退出 1，耗时 53,238 ms；`independent.mjs` 2/3、`primary.mjs` 0/1。两例失败均真实删除用户分支并把用户 HEAD 变为不可解析，同时错误落为 `cleaned / committed`、事件 1。
+
+| 编号 | 修前结果 | 修后结果（提交 `65274cc`） |
+| --- | --- | --- |
+| #82 空闲续删 | PASS：分支删除一次、事件 1、重放无新效果 | PASS：保持同样结果；原键重放 `replayed=true`、事件仍 1 |
+| #83 同 OID 的另一分支 | PASS：仍只删受管分支，`personal` 未变 | PASS：`personal` 的 HEAD、符号引用、分支 OID、文件、索引与登记均未变 |
+| #84 linked worktree 直接检出目标分支 | FAIL：分支被删，用户 `HEAD` 从有效 OID 变为退出 128/全零 | PASS：返回 `WORKTREE_CLEANUP_UNAVAILABLE / BRANCH_CHECKED_OUT`；分支与用户 HEAD、符号引用、索引、文件、登记不变，事件 0，操作保持 `git_applied / branch_delete_intended`，managed 仍为 `snapshot_ready` |
+| #85 主工作区检出目标分支 | FAIL：分支被删，主区 `HEAD` 从有效 OID 变为退出 128/全零 | PASS：同样拒绝；分支、主区 HEAD、符号引用、索引、`local.txt`、登记、操作进度和事件数均保持 |
+
+修后原样重放外置 `replay.ps1 -Revision HEAD -Cases 82,83,84,85` 退出 0，耗时 55,438 ms，4/4；独立归档为 `MR5-6d557364`。脚本 SHA-256 保持 `replay.ps1=E9388481…`、`independent.mjs=F965DE2B…`、`primary.mjs=34D18311…`、`rollback.ps1=70590E27…`、`again.mjs=B72D6488…`，未修改仓外脚本。
+
+### 17.4 正常清理、中断恢复、用户占用保护与实际效果
+
+| 路径 | 实际 Git / DB 效果与边界 |
+| --- | --- |
+| 空闲分支首次或中断续删 | 干净受管目录及登记按既有流程移除；仅在仓库、授权、OID、完整 ref 与实时登记全部通过后删除空 branch；提交回执、`managed=cleaned`、一次 `worktree.cleaned` 事件；原键重放不新增效果 |
+| 其他分支同 OID（#83） | 只按受管 branch 精确删除；使用不同 branch ref 的工作树 HEAD、索引、文件与登记保持 |
+| linked worktree 占用目标（#84） | 拒绝新分支删除；用户工作树与 DB 进度保持，事件 0。仓内回归随后由用户将其他工作树 detached，再以原键重试：分支安全删除一次、事件 1，用户 detached HEAD/索引/文件保持 |
+| 主工作区占用目标（#85） | 拒绝新分支删除；主区 HEAD/符号引用/索引/追踪文件/未跟踪文件/登记及原操作进度均不变 |
+| 首次清理前已经有第二登记占用（`FIRST`，未列出组合） | 在 `reserveOperation` 和目录移除前以 `WORKTREE_IDENTITY_MISMATCH / BRANCH_CHECKED_OUT` 拒绝；受管目录和 ref 均保留，cleanup 操作 0、事件 0。解除占用后同键正常清理一次 |
+| 占用期间分支前进（`ADVANCED`，未列出组合） | 用户在占用工作树提交后，占用时和解除占用后的重试均返回 `WORKTREE_NOT_CLEAN`；新提交 OID、用户文件/HEAD/登记和事件 0 保持，不删除演进后的分支 |
+| 保留分支、纯补记和启动恢复 | `deleteBranches=false` 不增加占用删除动作；branch 已缺时仅按原进度补记；启动扫描本就不执行新的分支删除。K01 的原键对账、幂等回执与一次事件语义保留 |
+
+首次清理与实际删除前复核失败可能已进入 `branch_delete_intended`（目录移除已经发生）时，只保留该既有外部效果；不把批次误报为失败后重放，也不删除用户分支。
+
+### 17.5 系统性自审与新增组合
+
+- 生产代码只有一个物理删 branch 点：`server/worktree-manager.js` 的 `deleteBranchCas` 内 `update-ref -d`；清理主路径唯一调用点位于持久化 `branch_delete_intended` 之后。Integration 的隔离检查只移除自建 detached worktree，Rollback 只创建新目录/ref 并保留冲突现场，不存在第二个 branch 删除入口。
+- 核对首次清理、同键续删、启动补记、保留分支、活动授权/租约、完整批准集合、结果回执与事件。共享规则放在物理删除函数内，因此首次删除和续删不会因分支不同而绕过；实时 OID 校验继续防止并发 ref 前进。
+- 自审发现并修复了直接关联的状态问题：中断续删处于 `branch_delete_intended` 时被占用拒绝，原异常路径会把已发生目录删除效果的操作从 `git_applied` 误降为 `failed`。加入该阶段后，拒绝保留既有进度，占用解除后原键可以安全续删。
+- 新增仓内组合除 #82～#85 外，还包括 `FIRST`（首次清理前第二登记占用及解除恢复）与 `ADVANCED`（占用分支前进后拒绝删除）。完整第五轮仓内套件 6/6、耗时 91,213 ms。
+
+### 17.6 专项与外部回归
+
+所有外部归档均指向提交 `65274cc`；仓内专项在该代码/测试内容上执行，之后仅新增文档提交。
+
+| 命令 / 入口 | 退出码 | 耗时（ms） | 结果与证据 |
+| --- | --- | --- | --- |
+| 修前外置 #82～#85 | 1 | 53,238 | 2/3 + 0/1，保留为 `baseline-82-85-direct.log` 与 `MR5-a14b534c` |
+| 修后外置 #82～#85 | 0 | 55,438 | 4/4，`fixed-external-82-85.log`、`MR5-6d557364` |
+| 外置 `R4-fourth/review.ps1 -Cases @('75','76','77','78')` | 0 | 59,602 | 4/4；K01 原键补记、保留分支、启动对账和同名重建保护，`fixed-external-75-78.log` |
+| 外置第五轮 `rollback.ps1`（#86） | 0 | 40,482 | 1/1；连续两次物理回滚与三代绑定未重放，`fixed-external-86.log` |
+| 外置第二轮 `15,26,45`（F07/G04 关联） | 0 | 68,089 | 3/3；真实 COMMIT 失败同键清理、活动源拒绝、同名分支保护，`fixed-external-round2-15-26-45.log` |
+| 外置第三轮 `48,49,50,69`（H01 关联） | 0 | 86,236 | 4/4；批准集合、错误版本、正常对照和同目标冲突，`fixed-external-round3-48-49-50-69.log` |
+| `node tools/worktree-fifth-remediation-test.mjs` | 0 | 91,213 | 6/6，`fifth-suite.log` |
+| `node tools/worktree-fourth-remediation-test.mjs K01` | 0 | 67,708 | 1/1，`fourth-k01.log` |
+| `node tools/worktree-remediation-test.mjs R4-F07` | 0 | 110,931 | 1/1，`fixed-inrepo-F07.log` |
+| `node tools/worktree-second-remediation-test.mjs R4-G04` | 0 | 96,104 | 1/1，`fixed-inrepo-G04.log` |
+| `node tools/worktree-third-remediation-test.mjs H01` | 0 | 136,898 | 1/1，`fixed-inrepo-H01.log` |
+| `node tools/worktree-manager-test.mjs` | 0 | 80,718 | W01～W11（W11 与 Preflight 共用），`fixed-worktree-manager.log` |
+| `R35-independent-v1/v2/v3/v4.mjs` | 0/0/0/0 | 15,593 / 1,422 / 1,625 / 6,516 | 17/17、15/15、13/13、9/9；四个 SHA-256 与历史记录一致 |
+
+本轮没有改动的首轮 29 项、第二轮其余编号、第三轮其余编号和第四轮 #71～#74、#79～#81 未再次通过外置脚本运行；它们依赖的底层代码除完整 `parseWorktreeList` 增加字段外未改，最终完整回归覆盖了仓内 F/G/H/K/J/A、Integration、Rollback 与清理相关路径。此处明确区分，未把未跑项目计入通过数。
+
+### 17.7 完整回归、持久化、Runtime 与 Git 检查
+
+环境：Windows NT 10.0.26300.0、PowerShell 7.7.0、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。测试使用临时 Git 仓库、临时 SQLite、本机回环 HTTP 与本地 Adapter/验证器/受信检查替身；未启用真实模型、托管凭证、外部 MCP 或生产 Adapter。
+
+| 命令 | 退出码 | 耗时（ms） | 结果与日志 |
+| --- | --- | --- | --- |
+| `npm.cmd test`（`65274cc`，唯一最终完整执行） | 0 | 3,901,638 | 注册与实跑 41/41；`final-npm-test.log` 中有 41 个顺序一致的套件标题，最后一套 `Worktree fifth remediation` 6/6；无失败、跳过、漏跑或超时 |
+| `npm.cmd run verify:persistence` | 0 | 1,697 | v11 恢复完整、外键 0、摘要一致；v11→v12 7 表/18 守卫、迁移幂等、恢复 27 表摘要一致；`final-verify-persistence.log` |
+| `npm.cmd run runtime:matrix -- --json` | 0 | 459 | 3×16 能力矩阵；仅两条 Codex 的 `mcp_config` 为 supported；`final-runtime-matrix.log` |
+| `node tools/runtime-adapter-test.mjs` | 0 | 16,887 | Profile、路径/Junction、CLI/API、超时/取消、恢复断言全过；`final-runtime-adapter.log` |
+| `git diff --check`（工作区、暂存区、起点至交付 HEAD） | 0/0/0 | — | 无空白错误；暂存区为空；工作区只保留用户既有材料 |
+
+完整回归首次执行即退出 0，没有最终版失败或超时，因此没有用重复全量覆盖首次记录。早期仓内 `FIRST` 组首次执行暴露的是测试期望错误：它在正常清理后比较了包含受管 Worktree 移除的全局登记。删除该错误期望后定向重跑通过，产品清理行为当时已正确；首次失败 `fifth-first.log`（退出 1，19,386 ms）和修复重跑 `fifth-first-rerun.log`（退出 0，13,033 ms）均保留。首次尝试用 `pwsh -File` 传递逗号数组时在参数校验阶段退出、未执行任何外置用例，亦保留为 `baseline-82-85.log`。
+
+本轮证据根目录为 `C:\Users\olive\AppData\Local\Temp\MR5-delivery-20261229-L01`。日志索引 `SHA256SUMS.txt` 的 SHA-256 为 `B5C56015ECD4A28918F5044E08756823B4A083D8EE5987E8783F2B54F7CCE337`（28 个日志条目）。
+
+### 17.8 剩余风险、未验证项与交付结论
+
+- 外部 Git 并发窗口未消除：实时 `worktree list` 与 `update-ref -d` 之间，Git 没有原子化“确认无占用并删除”的原语。目标 ref 前进会被旧 OID CAS 拒绝；恰在两者之间完成的同 OID 符号 HEAD 切换或同 OID 删除/重建（ABA）仍可能绕过本次预查。该限制已写入 ADR-0007 §15。
+- 保障基于可信 Git 对当前仓库的实时登记。Git 命令失败、输出不完整、缺少批准主工作区或无法验证仓库/common-dir 身份均拒绝删除；若仓库自身元数据已损坏到 Git 完全不报告某占用，本实现无法凭空发现该隐藏登记。
+- 服务在 `branch_delete_intended` 且分支仍存在时重开，启动扫描继续保守转人工且不执行新的删除；占用解除后同键直接续删已由仓内回归覆盖。这是 K01 对启动恢复不产生新外部效果的既有边界。
+- Ubuntu/其他平台、真实 Provider/模型/凭证、外部 MCP、生产 Adapter 与远端 CI 未运行；本轮无 Schema/迁移改动。未发现与本轮范围冲突的新产品决策。
+- L01 实现、仓内回归、指定外置反例及正常路径、关联专项、持久化、Runtime 和最终完整回归均已完成。交付状态为“阶段 4 第五次定向返修已完成并集中交付，等待架构师第六次独立复验”，不自行宣布阶段 4 或产品验收通过。
