@@ -4121,6 +4121,24 @@ export function createWorktreeManager({
     return { exists: true, oid };
   }
 
+  function cleanupBranchResultWhenMissing(progress) {
+    if (progress?.initialBranchExisted === false) {
+      return { deleted: false, alreadyMissing: true };
+    }
+    const recorded = progress?.branchResult;
+    if (recorded && typeof recorded === 'object') {
+      return {
+        deleted: recorded.deleted === true,
+        alreadyMissing: recorded.alreadyMissing === true
+      };
+    }
+    if (['branch_delete_intended', 'branch_removed']
+      .includes(progress?.stage)) {
+      return { deleted: true, alreadyMissing: false };
+    }
+    return null;
+  }
+
   function cleanupOperationLease(operationId, lease) {
     const row = db.prepare(`SELECT state,lease_owner,lease_generation,
         lease_expires_at,evidence_json FROM worktree_operations WHERE id=?`).get(
@@ -4401,7 +4419,11 @@ export function createWorktreeManager({
     if (keyedOperation) {
       if (keyedOperation.kind !== 'cleanup'
           || keyedOperation.parameters?.decisionId !== decisionId
-          || keyedOperation.requestHash !== requestHash) {
+          || keyedOperation.requestHash !== requestHash
+          || keyedOperation.createdBy !== owner
+          || keyedOperation.runId !== (managed.runId ?? null)
+          || (keyedOperation.resourceKey !== null
+            && keyedOperation.resourceKey !== `cleanup:${workspaceId}`)) {
         throw managerError('IDEMPOTENCY_KEY_CONFLICT',
           '相同清理命令键已用于其他操作、决策或版本');
       }
@@ -4463,18 +4485,20 @@ export function createWorktreeManager({
     const binding = getBinding(projectId, missionId);
     if (!binding) throw managerError('WORKTREE_BINDING_MISSING',
       'Worktree 缺少 Mission Git 绑定');
-    const approvedTargets = assertCleanupCollectionDisposable({
-      projectId,
-      missionId,
-      decisionId,
-      workspaceIds,
-      bindings: workspaceBindings
-    });
-    await inspectCleanupCollectionIdentity({
-      repositoryBinding: binding,
-      workspaceBindings,
-      targets: approvedTargets
-    });
+    if (!keyedOperation) {
+      const approvedTargets = assertCleanupCollectionDisposable({
+        projectId,
+        missionId,
+        decisionId,
+        workspaceIds,
+        bindings: workspaceBindings
+      });
+      await inspectCleanupCollectionIdentity({
+        repositoryBinding: binding,
+        workspaceBindings,
+        targets: approvedTargets
+      });
+    }
     const reserved = reserveOperation({
       projectId, missionId, runId: managed.runId, kind: 'cleanup', actor: owner,
       idempotencyKey: key, requestHash, parameters,
@@ -4509,8 +4533,10 @@ export function createWorktreeManager({
     const operation = reserved.operation;
     const lease = claimOperation(operation.id, `${owner}:${randomUUID()}`);
     let progressed = false;
-    try {
-      const recheckedTargets = assertCleanupCollectionDisposable({
+    const assertCollectionCurrentForPhysicalAction = async ({
+      skipInspectionWorkspaceId = null
+    } = {}) => {
+      const currentTargets = assertCleanupCollectionDisposable({
         projectId,
         missionId,
         decisionId,
@@ -4520,8 +4546,25 @@ export function createWorktreeManager({
       await inspectCleanupCollectionIdentity({
         repositoryBinding: binding,
         workspaceBindings,
-        targets: recheckedTargets
+        targets: currentTargets.filter(target =>
+          target.managed.id !== skipInspectionWorkspaceId)
       });
+    };
+    try {
+      if (!keyedOperation) {
+        const recheckedTargets = assertCleanupCollectionDisposable({
+          projectId,
+          missionId,
+          decisionId,
+          workspaceIds,
+          bindings: workspaceBindings
+        });
+        await inspectCleanupCollectionIdentity({
+          repositoryBinding: binding,
+          workspaceBindings,
+          targets: recheckedTargets
+        });
+      }
       const activeWork = db.prepare(`SELECT 1 FROM agent_runs
         WHERE project_id=? AND mission_id=?
           AND (id=? OR worktree_path=?)
@@ -4614,6 +4657,7 @@ export function createWorktreeManager({
           throw managerError('WORKTREE_NOT_CLEAN',
             '清理前包含 ignored 文件在内仍不干净，拒绝强删');
         }
+        await assertCollectionCurrentForPhysicalAction();
         progress = writeCleanupProgress(operation.id, lease, {
           ...progress,
           stage: 'worktree_remove_intended',
@@ -4663,13 +4707,6 @@ export function createWorktreeManager({
       const branchBefore = await inspectBranchForCleanup(binding, managed.branch);
       let branchResult;
       if (deleteBranches) {
-        if (progress.initialBranchExisted
-            && !branchBefore.exists
-            && !['branch_delete_intended','branch_removed','branch_preserved']
-              .includes(progress.stage)) {
-          throw managerError('WORKTREE_RECOVERY_REQUIRED',
-            'branch 在删除意图落盘前消失，归属不明');
-        }
         if (branchBefore.exists) {
           if (['branch_removed','branch_preserved'].includes(progress.stage)) {
             throw managerError('WORKTREE_RECOVERY_REQUIRED',
@@ -4678,6 +4715,18 @@ export function createWorktreeManager({
           if (branchBefore.oid !== expectedHead) {
             throw managerError('WORKTREE_NOT_CLEAN',
               'branch 已指向清理 Decision 接受的版本之外，拒绝删除');
+          }
+          await assertCollectionCurrentForPhysicalAction({
+            skipInspectionWorkspaceId: managed.id
+          });
+          const branchReady = await inspectBranchForCleanup(
+            binding, managed.branch
+          );
+          if (!branchReady.exists || branchReady.oid !== expectedHead) {
+            throw managerError('WORKTREE_RECOVERY_REQUIRED',
+              'branch 在删除前复核时消失或指向其他版本', {
+                branchState: branchReady.exists ? 'moved' : 'missing'
+              });
           }
           progress = writeCleanupProgress(operation.id, lease, {
             ...progress,
@@ -4701,12 +4750,11 @@ export function createWorktreeManager({
             branchResult
           });
         } else {
-          if (!['branch_delete_intended','branch_removed','branch_preserved']
-            .includes(progress.stage)) {
+          branchResult = cleanupBranchResultWhenMissing(progress);
+          if (!branchResult) {
             throw managerError('WORKTREE_RECOVERY_REQUIRED',
               'branch 缺失但缺少可核验的删除进度');
           }
-          branchResult = { deleted: false, alreadyMissing: true };
           progress = writeCleanupProgress(operation.id, lease, {
             ...progress,
             stage: 'branch_removed',
@@ -4754,6 +4802,8 @@ export function createWorktreeManager({
       const currentOperation = getOperationById(operation.id);
       const latestProgress = currentOperation?.evidence?.cleanupProgress || null;
       const externalEffectsPossible = progressed
+        || latestProgress?.stage === 'worktree_remove_intended'
+        || latestProgress?.stage === 'worktree_removed'
         || latestProgress?.stage === 'branch_removed'
         || latestProgress?.stage === 'branch_preserved'
         || latestProgress?.stage === 'completed';
@@ -4978,6 +5028,7 @@ export function createWorktreeManager({
         }
         const leaseOwner = `startup:${randomUUID()}`;
         let lease = null;
+        let completionProofVerified = false;
         try {
           lease = claimOperation(operation.id, leaseOwner);
           const claim = await inspectFilesystemClaim({
@@ -4987,14 +5038,7 @@ export function createWorktreeManager({
           let branchResult = null;
           if (progress.deleteBranches) {
             if (!branch.exists) {
-              if (['branch_delete_intended','branch_removed']
-                .includes(progress.stage)) {
-                const recorded = progress.branchResult || null;
-                branchResult = {
-                  deleted: recorded ? recorded.deleted === true : true,
-                  alreadyMissing: recorded ? recorded.alreadyMissing === true : false
-                };
-              }
+              branchResult = cleanupBranchResultWhenMissing(progress);
             }
           } else if (branch.exists
               && branch.oid === progress.expectedHead) {
@@ -5005,7 +5049,7 @@ export function createWorktreeManager({
           }
           const pathProven = claim.pathState === 'missing'
             && !claim.registered
-            && ['worktree_removed','branch_delete_intended',
+            && ['worktree_remove_intended','worktree_removed','branch_delete_intended',
               'branch_removed','branch_preserved'].includes(progress.stage);
           if (!pathProven || !branchResult) {
             throw managerError('WORKTREE_RECOVERY_REQUIRED',
@@ -5030,6 +5074,7 @@ export function createWorktreeManager({
             completedAt: nowIso(clock),
             recoveredOnStartup: true
           };
+          completionProofVerified = true;
           completeCleanupOperation({
             operation, lease, managed,
             decisionId: operation.parameters.decisionId,
@@ -5042,7 +5087,7 @@ export function createWorktreeManager({
         } catch (error) {
           if (lease) {
             releaseOperation(operation.id, lease.owner, {
-              state: 'manual',
+              state: completionProofVerified ? 'git_applied' : 'manual',
               evidence: {
                 ...(getOperationById(operation.id)?.evidence || {}),
                 failureCode: error?.code || 'CLEANUP_RECOVERY_AMBIGUOUS',
@@ -5051,7 +5096,7 @@ export function createWorktreeManager({
               },
               errorCode: error?.code || 'CLEANUP_RECOVERY_AMBIGUOUS',
               errorSummary: error?.message || '清理恢复需人工核查',
-              nextManagedState: 'manual'
+              nextManagedState: completionProofVerified ? null : 'manual'
             });
           }
           blocked.push({
