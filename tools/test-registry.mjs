@@ -76,7 +76,10 @@ export const registeredTests = Object.freeze([
   suite('S39', 'Worktree third remediation', 'tools/worktree-third-remediation-test.mjs', 1200000),
   suite('S40', 'Worktree fourth remediation', 'tools/worktree-fourth-remediation-test.mjs', 1800000),
   suite('S41', 'Worktree fifth remediation', 'tools/worktree-fifth-remediation-test.mjs', 1800000),
-  suite('S42', 'Worktree branch ownership', 'tools/worktree-branch-ownership-test.mjs', 900000)
+  suite('S42', 'Worktree branch ownership', 'tools/worktree-branch-ownership-test.mjs', 900000),
+  suite('S43', 'Test runner self-test', 'tools/test-runner-test.mjs'),
+  suite('S44', 'Controllable clock', 'tools/test-clock-test.mjs'),
+  suite('S45', 'Worktree fixture template isolation', 'tools/worktree-fixture-template-test.mjs')
 ]);
 
 export function cloneRegisteredTests(manifest = registeredTests) {
