@@ -257,7 +257,29 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行原有 31 组回归，以及 Worktree Preflight、Manager、Snapshot、Integration、联合验收、首轮 remediation 和第二轮 remediation 7 组阶段 4 专项，共 38 组；前 31 组保持原有覆盖，新增专项只使用隔离临时 SQLite 与真实临时 Git 仓库。Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、19 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+`npm test` 通过唯一注册清单按稳定 ID 运行 45 套隔离回归：原 42 套保持名称、入口、串行顺序与超时，新增运行器自测、可控时钟和工作区夹具模板隔离 3 套。默认仍完整串行；需要排查时可显式运行串行回退、白名单并行、单套/组合或保存结构化报告：
+
+```powershell
+npm.cmd test
+npm.cmd test -- --mode=serial
+npm.cmd test -- --mode=parallel --jobs=2
+npm.cmd test -- --suite=S35,S42
+npm.cmd test -- --report=C:\temp\minimap-regression.json
+```
+
+每套子进程独占环境和日志，终端打印开始、结束、单调时钟耗时、退出码/信号、失败原因和日志位置；结束后输出注册、选中、范围外、通过、失败、跳过、未运行、并发峰值、最慢项和墙钟/各套耗时之和。JSON 报告记录逐 ID 结果、首因、实际重叠区间与输出路径。未知 ID、空选择、非法并发度、重复/缺失注册、脚本缺失或冲突参数会在启动前非零退出；部分运行会逐项列出范围外 ID，且 `complete_registry_run=false`，不能作为完整回归记录。首败立即停止派发；Windows 使用独立 Job Object 回收受管进程树，非 Windows 使用独立进程组，超时/中断仍等待输出与进程关闭后才写汇总。未在本地实测非 Windows 回收路径。
+
+只有同批提交、未提交差异、注册、依赖/配置和运行环境一致，且无跳过/漏跑/失败的完整成功报告才可引用。可由报告生成可核验记录：
+
+```powershell
+node tools/test-evidence-record.mjs --report=C:\temp\minimap-regression.json `
+  --output=C:\temp\minimap-regression-record.json --executor=CLI `
+  --command="npm.cmd test" --reason="最终同版完整回归"
+```
+
+证据工具会拒绝失败、跳过、范围外或环境已变化的报告。工作区模板默认用只读 Git/SQLite 模板完整复制出独立可写夹具；回退命令为 `$env:MINIMAP_TEST_TEMPLATE_CACHE='0'`。需要拆分夹具成本时，可用 `$env:MINIMAP_TEST_METRICS='1'` 与 `$env:MINIMAP_TEST_METRICS_FILE=<仓外JSONL路径>` 开启测试侧观测，正式计时默认关闭。实现与原始证据见 [§6.0 测试效率报告](docs/test-efficiency-report.md)。
+
+测试使用隔离端口、临时目录、真实临时 Git 仓库和 SQLite；不连接真实模型、生产 Adapter 或外部 MCP。GitHub Actions 在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一串行完整回归和持久化演练，作业时限 120 分钟；远端两平台结果仍须各自核验。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 
