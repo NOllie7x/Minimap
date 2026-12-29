@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,57 +20,125 @@ import { createMissionRunLifecycleService } from '../server/mission-run-lifecycl
 import { createMissionRunRecoveryService } from '../server/mission-run-recovery.js';
 import { createWorktreeManager } from '../server/worktree-manager.js';
 import { createIntegrationManager } from '../server/integration-manager.js';
+import { createTrustedGitRuntime } from '../server/git-runtime.js';
 import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
+import { createFixtureMetrics } from './fixture-metrics.mjs';
+import { resolveTestGitExecutable } from './test-git-executable.mjs';
 
 export const FIXTURE_NOW = '2026-12-27T12:00:00.000Z';
+
+const repositoryTemplates = new Map();
+let fixtureTemplateRoot = null;
+let fixtureDatabaseTemplate = null;
+
+function templatesEnabled() {
+  return process.env.MINIMAP_TEST_TEMPLATE_CACHE !== '0';
+}
+
+function ensureTemplateRoot() {
+  if (fixtureTemplateRoot) return fixtureTemplateRoot;
+  fixtureTemplateRoot = mkdtempSync(path.join(tmpdir(), 'minimap-fixture-templates-'));
+  process.once('exit', () => {
+    try { removeTemporaryTree(fixtureTemplateRoot); } catch { /* OS test temp cleanup */ }
+  });
+  return fixtureTemplateRoot;
+}
+
+function repositoryTemplate(gitExecutable, metrics) {
+  const key = `${process.platform}:${path.resolve(gitExecutable)}`;
+  const cached = repositoryTemplates.get(key);
+  if (cached) {
+    metrics.count('template_cache', 'repository_hit');
+    return cached;
+  }
+  metrics.count('template_cache', 'repository_miss');
+  const root = ensureTemplateRoot();
+  const initialized = initializeRepository(
+    root,
+    gitExecutable,
+    `repository-${process.pid}`,
+    { metrics }
+  );
+  repositoryTemplates.set(key, initialized);
+  return initialized;
+}
+
+function databaseTemplate(metrics) {
+  if (fixtureDatabaseTemplate) {
+    metrics.count('template_cache', 'database_hit');
+    return fixtureDatabaseTemplate;
+  }
+  metrics.count('template_cache', 'database_miss');
+  const root = ensureTemplateRoot();
+  const templateDirectory = path.join(root, 'database');
+  mkdirSync(templateDirectory, { recursive: true });
+  const file = path.join(templateDirectory, 'minimap.db');
+  const database = metrics.measureSync('sqlite', 'template_open', () =>
+    new DatabaseSync(file));
+  try {
+    metrics.measureSync('sqlite', 'template_pragmas', () =>
+      database.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;'));
+    const schema = metrics.measureSync('filesystem', 'template_read_schema', () =>
+      readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
+    metrics.measureSync('sqlite', 'template_apply_schema', () =>
+      database.exec(schema));
+    metrics.measureSync('migrations', 'template_run_migrations', () =>
+      runMigrations(database, { through: 12 }));
+    database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+  } finally {
+    database.close();
+  }
+  fixtureDatabaseTemplate = { file };
+  return fixtureDatabaseTemplate;
+}
 
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
 export function resolveGitExecutable() {
-  if (process.env.MINIMAP_GIT_EXECUTABLE) {
-    return path.resolve(process.env.MINIMAP_GIT_EXECUTABLE);
-  }
-  const lookup = process.platform === 'win32'
-    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
-    : spawnSync('which', ['git'], { encoding: 'utf8' });
-  const found = String(lookup.stdout || '').split(/\r?\n/).find(Boolean)?.trim();
-  if (!found || !path.isAbsolute(found)) {
-    throw new Error('Worktree 测试需要受信 Git 绝对路径');
-  }
-  return found;
+  return resolveTestGitExecutable();
 }
 
 export function gitRun(gitExecutable, args, cwd, {
-  allowFailure = false, env = null, input = null
+  allowFailure = false, env = null, input = null, metrics = null
 } = {}) {
-  const result = spawnSync(gitExecutable, args, {
-    cwd,
-    input,
-    encoding: 'utf8',
-    shell: false,
-    windowsHide: true,
-    timeout: 30000,
-    maxBuffer: 16 * 1024 * 1024,
-    env: {
-      SystemRoot: process.env.SystemRoot,
-      WINDIR: process.env.WINDIR || process.env.SystemRoot,
-      PATH: `${path.dirname(gitExecutable)}${path.delimiter}`
-        + path.join(process.env.SystemRoot || '', 'System32'),
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-      GIT_TERMINAL_PROMPT: '0',
-      LANG: 'C',
-      LC_ALL: 'C',
-      ...(env || {})
-    }
-  });
+  const run = () => spawnSync(gitExecutable, args, {
+      cwd,
+      input,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      timeout: 30000,
+      maxBuffer: 16 * 1024 * 1024,
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        WINDIR: process.env.WINDIR || process.env.SystemRoot,
+        PATH: `${path.dirname(gitExecutable)}${path.delimiter}`
+          + path.join(process.env.SystemRoot || '', 'System32'),
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_TERMINAL_PROMPT: '0',
+        LANG: 'C',
+        LC_ALL: 'C',
+        ...(env || {})
+      }
+    });
+  const operation = args[0] === '-c' ? (args[2] || args[0])
+    : args.find(item => !item.startsWith('-')) || args[0] || 'unknown';
+  const result = metrics
+    ? metrics.measureSync('fixture_git', operation, run)
+    : run();
   if (!allowFailure && result.status !== 0) {
-    throw new Error(`git ${args.join(' ')} failed: ${result.stderr || result.stdout}`);
+    const detail = result.error
+      ? `${result.error.code || 'SPAWN_ERROR'}: ${result.error.message}`
+      : result.stderr || result.stdout || `status=${result.status} signal=${result.signal || 'none'}`;
+    throw new Error(
+      `git ${args.join(' ')} failed: ${detail}; executable=${gitExecutable}; cwd=${cwd}`
+    );
   }
   return result;
 }
@@ -122,25 +190,31 @@ export function removeTemporaryTree(directory) {
 }
 
 export function initializeRepository(ROOT, gitExecutable, name, {
-  branch = 'main', feature = false
+  branch = 'main', feature = false, metrics = null
 } = {}) {
   const repositoryPath = path.join(ROOT, name);
-  mkdirSync(repositoryPath, { recursive: true });
-  gitRun(gitExecutable, ['init', '-b', branch], repositoryPath);
-  gitRun(gitExecutable, ['config', 'user.name', 'Minimap Test'], repositoryPath);
-  gitRun(gitExecutable, ['config', 'user.email', 'minimap@example.invalid'], repositoryPath);
-  writeFileSync(path.join(repositoryPath, 'README.md'), '# Worktree fixture\n', 'utf8');
-  mkdirSync(path.join(repositoryPath, 'src'), { recursive: true });
-  writeFileSync(path.join(repositoryPath, 'src', '.keep'), '', 'utf8');
-  gitRun(gitExecutable, ['add', '--', 'README.md', 'src/.keep'], repositoryPath);
-  gitRun(gitExecutable, ['commit', '-m', 'base'], repositoryPath);
-  const head = gitRun(gitExecutable, ['rev-parse', 'HEAD'], repositoryPath).stdout.trim();
+  const fileOperation = (operation, task) => metrics
+    ? metrics.measureSync('filesystem', operation, task)
+    : task();
+  fileOperation('repository_mkdir', () =>
+    mkdirSync(repositoryPath, { recursive: true }));
+  gitRun(gitExecutable, ['init', '-b', branch], repositoryPath, { metrics });
+  gitRun(gitExecutable, ['config', 'user.name', 'Minimap Test'], repositoryPath, { metrics });
+  gitRun(gitExecutable, ['config', 'user.email', 'minimap@example.invalid'], repositoryPath, { metrics });
+  fileOperation('repository_seed_write', () => {
+    writeFileSync(path.join(repositoryPath, 'README.md'), '# Worktree fixture\n', 'utf8');
+    mkdirSync(path.join(repositoryPath, 'src'), { recursive: true });
+    writeFileSync(path.join(repositoryPath, 'src', '.keep'), '', 'utf8');
+  });
+  gitRun(gitExecutable, ['add', '--', 'README.md', 'src/.keep'], repositoryPath, { metrics });
+  gitRun(gitExecutable, ['commit', '-m', 'base'], repositoryPath, { metrics });
+  const head = gitRun(gitExecutable, ['rev-parse', 'HEAD'], repositoryPath, { metrics }).stdout.trim();
   gitRun(gitExecutable,
-    ['update-ref', 'refs/remotes/origin/main', head], repositoryPath);
+    ['update-ref', 'refs/remotes/origin/main', head], repositoryPath, { metrics });
   gitRun(gitExecutable,
     ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'],
-    repositoryPath);
-  if (feature) gitRun(gitExecutable, ['switch', '-c', 'feature'], repositoryPath);
+    repositoryPath, { metrics });
+  if (feature) gitRun(gitExecutable, ['switch', '-c', 'feature'], repositoryPath, { metrics });
   return { repositoryPath, head };
 }
 
@@ -219,7 +293,8 @@ export function localCommitAdapter({
   mutatePath = null,
   afterCommit = null,
   barrier = null,
-  preflight = null
+  preflight = null,
+  metrics = null
 }) {
   const identity = fixtureIdentity();
   const counter = {
@@ -259,11 +334,22 @@ export function localCommitAdapter({
         const lower = pathKeyByWorkstream[key] || key.toLowerCase();
         const childScript = `
           const {spawnSync}=require('node:child_process');
+          const {performance}=require('node:perf_hooks');
           const git=process.env.MINIMAP_TEST_GIT;
-          const top=spawnSync(git,['rev-parse','--show-toplevel'],{cwd:process.cwd(),encoding:'utf8'});
-          const head=spawnSync(git,['rev-parse','HEAD'],{cwd:process.cwd(),encoding:'utf8'});
-          const branch=spawnSync(git,['branch','--show-current'],{cwd:process.cwd(),encoding:'utf8'});
-          process.stdout.write(JSON.stringify({cwd:process.cwd(),top:top.stdout.trim(),head:head.stdout.trim(),branch:branch.stdout.trim()}));
+          const run=(args)=>{
+            const started=performance.now();
+            const result=spawnSync(git,args,{cwd:process.cwd(),encoding:'utf8'});
+            return {...result,git_ms:performance.now()-started,git_operation:args[0]};
+          };
+          const top=run(['rev-parse','--show-toplevel']);
+          const head=run(['rev-parse','HEAD']);
+          const branch=run(['branch','--show-current']);
+          process.stdout.write(JSON.stringify({
+            cwd:process.cwd(),top:top.stdout.trim(),head:head.stdout.trim(),branch:branch.stdout.trim(),
+            git_timings:[top,head,branch].map(item=>({
+              operation:item.git_operation,duration_ms:item.git_ms,status:item.status
+            }))
+          }));
         `.replace(/\n\s*/g, '');
         const observed = spawnSync(process.execPath, ['-e', childScript], {
           cwd: context.workspacePath,
@@ -280,6 +366,12 @@ export function localCommitAdapter({
           throw new Error(`cwd probe failed: ${observed.stderr}`);
         }
         const cwdProbe = JSON.parse(observed.stdout);
+        for (const timing of cwdProbe.git_timings || []) {
+          metrics?.recordElapsed('fixture_git', timing.operation, timing.duration_ms, {
+            source: 'adapter_probe_child',
+            status: timing.status
+          });
+        }
         counter.observations.push({ runId: context.runId, cwdProbe });
         await context.onStarted({
           runtimeSessionId: `session-${context.runId}`,
@@ -309,9 +401,13 @@ export function localCommitAdapter({
         }
         const relative = `src/${lower}/output.txt`;
         const target = path.join(context.workspacePath, ...relative.split('/'));
-        mkdirSync(path.dirname(target), { recursive: true });
         const bytes = Buffer.from(`workstream ${key} run ${context.runId}\n`, 'utf8');
-        writeFileSync(target, bytes);
+        const writeTarget = () => {
+          mkdirSync(path.dirname(target), { recursive: true });
+          writeFileSync(target, bytes);
+        };
+        if (metrics) metrics.measureSync('filesystem', 'adapter_write_target', writeTarget);
+        else writeTarget();
         try {
           if (mutatePath) {
             await mutatePath({
@@ -321,11 +417,16 @@ export function localCommitAdapter({
           if (!existsSync(target)) {
             throw new Error(`fixture target missing after mutation: ${relative}`);
           }
-          gitRun(gitExecutable, ['add', '--', relative], context.workspacePath);
+          gitRun(
+            gitExecutable,
+            ['add', '--', relative],
+            context.workspacePath,
+            { metrics }
+          );
           gitRun(gitExecutable, [
             '-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'),
             'commit', '-m', `implement ${key} for ${context.runId}`
-          ], context.workspacePath);
+          ], context.workspacePath, { metrics });
         } catch (error) {
           counter.lastError = {
             code: error?.code ?? null,
@@ -451,17 +552,52 @@ export async function createWorktreeFixture({
   verifier = null,
   adapterOptions = {}
 } = {}) {
+  const metrics = createFixtureMetrics({ label: `worktree:${name}` });
   const tempRoot = root || mkdtempSync(path.join(tmpdir(), `minimap-${name}-`));
   const ownedRoot = root === null;
   const dataDir = path.join(tempRoot, 'data');
   const worktreeRoot = path.join(tempRoot, 'managed');
-  mkdirSync(dataDir, { recursive: true });
-  const repoInfo = initializeRepository(tempRoot, gitExecutable, 'repo');
+  metrics.measureSync('filesystem', 'fixture_directories', () => {
+    mkdirSync(dataDir, { recursive: true });
+  });
+  const useTemplates = templatesEnabled();
+  metrics.count('fixture', 'repository_create');
+  let repoInfo;
+  if (useTemplates) {
+    const template = repositoryTemplate(gitExecutable, metrics);
+    const repositoryPath = path.join(tempRoot, 'repo');
+    metrics.measureSync('filesystem', 'copy_repository_template', () =>
+      cpSync(template.repositoryPath, repositoryPath, {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+        preserveTimestamps: true
+      }));
+    repoInfo = { repositoryPath, head: template.head };
+  } else {
+    repoInfo = initializeRepository(tempRoot, gitExecutable, 'repo', { metrics });
+  }
   const databaseFile = path.join(dataDir, 'minimap.db');
-  const database = new DatabaseSync(databaseFile);
-  database.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
-  database.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
-  runMigrations(database, { through: 12 });
+  let database;
+  if (useTemplates) {
+    const template = databaseTemplate(metrics);
+    metrics.measureSync('filesystem', 'copy_database_template', () =>
+      copyFileSync(template.file, databaseFile));
+    database = metrics.measureSync('sqlite', 'open', () =>
+      new DatabaseSync(databaseFile));
+    metrics.measureSync('sqlite', 'pragmas', () =>
+      database.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;'));
+  } else {
+    database = metrics.measureSync('sqlite', 'open', () =>
+      new DatabaseSync(databaseFile));
+    metrics.measureSync('sqlite', 'pragmas', () =>
+      database.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;'));
+    const schema = metrics.measureSync('filesystem', 'read_schema', () =>
+      readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
+    metrics.measureSync('sqlite', 'apply_schema', () => database.exec(schema));
+    metrics.measureSync('migrations', 'run_migrations', () =>
+      runMigrations(database, { through: 12 }));
+  }
   const clock = () => new Date(FIXTURE_NOW);
   const identity = fixtureIdentity();
   const runtimeMatrix = createFixtureRuntimeMatrix({
@@ -568,6 +704,9 @@ export async function createWorktreeFixture({
       ).startsWith(`..${path.sep}`),
     configuredPath: path.resolve(repositoryPath)
   });
+  const observedGitRuntime = metrics.enabled
+    ? metrics.wrapGitRuntime(createTrustedGitRuntime({ gitExecutable }), 'manager_git')
+    : null;
   const manager = createWorktreeManager({
     database,
     repository,
@@ -582,7 +721,8 @@ export async function createWorktreeFixture({
     ],
     minFreeBytes: 1n,
     minFreePercent: 0,
-    clock
+    clock,
+    ...(observedGitRuntime ? { runtime: observedGitRuntime } : {})
   });
   const defaultTrustedCheck = {
     key: 'fixture-src-check',
@@ -615,6 +755,7 @@ export async function createWorktreeFixture({
     projectId,
     missionId,
     repositoryPath: repoInfo.repositoryPath,
+    metrics,
     ...adapterOptions
   });
   const governance = createMissionGovernanceService({
@@ -629,6 +770,7 @@ export async function createWorktreeFixture({
   const setup = {
     name, root: tempRoot, ownedRoot, owned: ownedRoot,
     dataDir, worktreeRoot, databaseFile, database, repository,
+    metrics,
     projectId, prefix, missionId, mission, planner, worker,
     runtimeMatrix, identity, clock, gitExecutable,
     projectRepositoryAuthorizer,
@@ -783,22 +925,25 @@ export async function createWorktreeFixture({
     return { created, prepared, queued, claimed, launched, verified };
   };
   setup.cleanup = async () => {
-    for (const connection of new Set([database, setup.database])) {
-      try { connection?.close(); } catch { /* already closed */ }
-    }
-    if (setup.owned) {
-      // Let pending child-process and SQLite close completions release their
-      // Windows directory handles before removing this fixture-owned tree.
-      await new Promise(resolve => setTimeout(resolve, 50));
-      try {
-        removeTemporaryTree(tempRoot);
-        if (existsSync(tempRoot)) {
-          throw new Error(`fixture directory remains after cleanup: ${tempRoot}`);
-        }
-      } catch (error) {
-        console.error(`fixture cleanup warning: ${error.message}`);
+    await metrics.measureAsync('cleanup', 'fixture_cleanup', async () => {
+      for (const connection of new Set([database, setup.database])) {
+        try { connection?.close(); } catch { /* already closed */ }
       }
-    }
+      if (setup.owned) {
+        // Let pending child-process and SQLite close completions release their
+        // Windows directory handles before removing this fixture-owned tree.
+        await new Promise(resolve => setTimeout(resolve, 50));
+        try {
+          removeTemporaryTree(tempRoot);
+          if (existsSync(tempRoot)) {
+            throw new Error(`fixture directory remains after cleanup: ${tempRoot}`);
+          }
+        } catch (error) {
+          console.error(`fixture cleanup warning: ${error.message}`);
+        }
+      }
+    });
+    metrics.emit({ fixture: name });
   };
   return setup;
 }

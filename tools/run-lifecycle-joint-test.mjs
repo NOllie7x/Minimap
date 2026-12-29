@@ -16,6 +16,7 @@ import {
 import {
   baseExecutionPolicy, completeSupportedStatuses, createFixtureRuntimeMatrix, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
+import { resolveTestGitExecutable } from './test-git-executable.mjs';
 import { createRepository } from '../server/repository.js';
 import { runMigrations } from '../server/migrations.js';
 import { createWorktreeManager } from '../server/worktree-manager.js';
@@ -30,15 +31,7 @@ const ROOT = isMainThread ? mkdtempSync(path.join(tmpdir(),'minimap-run-joint-')
 let caseCounter = 0;
 
 function jointGitExecutable() {
-  if (process.env.MINIMAP_GIT_EXECUTABLE) {
-    return path.resolve(process.env.MINIMAP_GIT_EXECUTABLE);
-  }
-  const lookup = process.platform === 'win32'
-    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
-    : spawnSync('which', ['git'], { encoding: 'utf8' });
-  const found = String(lookup.stdout || '').split(/\r?\n/).find(Boolean)?.trim();
-  if (!found) throw new Error('HTTP lifecycle tests require Git');
-  return path.resolve(found);
+  return resolveTestGitExecutable();
 }
 
 const JOINT_GIT = jointGitExecutable();

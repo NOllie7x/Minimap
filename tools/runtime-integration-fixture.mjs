@@ -6,6 +6,8 @@ import { createRepository } from '../server/repository.js';
 import { runMigrations } from '../server/migrations.js';
 import { PLAN_VALIDATOR_VERSION } from '../server/mission-plan-validator.js';
 import { digestJson } from '../server/run-lifecycle-policy.js';
+import { createFixtureMetrics } from './fixture-metrics.mjs';
+import { createControllableClock } from './controllable-clock.mjs';
 
 export const TEST_NOW = '2099-01-01T00:00:00.000Z';
 export const testDocumentation = {
@@ -188,15 +190,17 @@ export function createPreparedRun({
   boundRuntime = true
 } = {}) {
   if (!root) throw new Error('createPreparedRun 需要临时 root');
-  const database = open(databasePath);
-  if (databasePath === ':memory:') {
-    database.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
-    runMigrations(database);
-  } else {
-    database.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
-    runMigrations(database);
-  }
-  const clock = () => new Date(TEST_NOW);
+  const metrics = createFixtureMetrics({
+    label: 'runtime_prepared_run',
+    autoEmit: true
+  });
+  const database = metrics.measureSync('sqlite', 'open', () => open(databasePath));
+  const schema = metrics.measureSync('filesystem', 'read_schema', () =>
+    readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
+  metrics.measureSync('sqlite', 'apply_schema', () => database.exec(schema));
+  metrics.measureSync('migrations', 'run_migrations', () => runMigrations(database));
+  const testClock = createControllableClock(TEST_NOW);
+  const clock = testClock.clock;
   const repository = createRepository({ database, clock, runtimeMatrix });
   database.prepare('INSERT INTO projects(id,prefix,title,owner,created_at) VALUES (?,?,?,?,?)')
     .run('p', 'FIX', 'Fixture', 'owner', TEST_NOW);
@@ -297,6 +301,7 @@ export function createPreparedRun({
   });
   return {
     database, repository, clock, runtimeMatrix, profile, mission, plan, taskId,
+    metrics, testClock,
     run: repository.getAgentRun({ projectId: 'p', missionId: 'm', id: run.id }),
     dispatch: repository.getRunDispatch({ projectId: 'p', missionId: 'm', runId: run.id }),
     lease, actor, identity
@@ -305,6 +310,7 @@ export function createPreparedRun({
 
 export function closePreparedRun(prepared) {
   prepared?.database?.close();
+  prepared?.metrics?.emit();
 }
 
 export function appendFixtureExecutionPolicy(repository, {

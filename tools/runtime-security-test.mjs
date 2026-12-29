@@ -27,6 +27,7 @@ import { createClient } from '../mcp/client.mjs';
 import { invokeTool } from '../mcp/tools.mjs';
 import { runMigrations } from '../server/migrations.js';
 import { createWorktreeManager } from '../server/worktree-manager.js';
+import { resolveTestGitExecutable } from './test-git-executable.mjs';
 import {
   baseBudget, basePermission, closePreparedRun, completeSupportedStatuses,
   createFixtureRuntimeMatrix, createPreparedRun, fixtureIdentity
@@ -554,13 +555,7 @@ async function mcpMissionAuthorizationCases() {
     ...ids, runId: prepared.run.id, actor: 'fixture-worker', expectedGeneration: 1,
     idempotencyKey: 'fixture-started', executorSessionId: 'fixture-session', processId: 4242
   });
-  const lookup = process.platform === 'win32'
-    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
-    : spawnSync('which', ['git'], { encoding: 'utf8' });
-  const gitExecutable = path.resolve(
-    process.env.MINIMAP_GIT_EXECUTABLE
-      || String(lookup.stdout || '').split(/\r?\n/).find(Boolean).trim()
-  );
+  const gitExecutable = resolveTestGitExecutable();
   const runGit = (args, cwd) => {
     const result = spawnSync(gitExecutable, args, {
       cwd,

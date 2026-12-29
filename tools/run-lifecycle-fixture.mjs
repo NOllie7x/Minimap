@@ -16,14 +16,28 @@ import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
+import { createFixtureMetrics } from './fixture-metrics.mjs';
+import { createControllableClock } from './controllable-clock.mjs';
 
 export const FIXTURE_NOW = '2026-12-27T08:00:00.000Z';
 
-export function openLifecycleDatabase(file = ':memory:') {
-  const database = new DatabaseSync(file);
-  database.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  database.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
-  runMigrations(database);
+export function openLifecycleDatabase(file = ':memory:', { metrics = null } = {}) {
+  const openDatabase = () => new DatabaseSync(file);
+  const database = metrics
+    ? metrics.measureSync('sqlite', 'open', openDatabase)
+    : openDatabase();
+  const execPragmas = () =>
+    database.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  if (metrics) metrics.measureSync('sqlite', 'pragmas', execPragmas);
+  else execPragmas();
+  const readSchema = () => readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+  const schema = metrics
+    ? metrics.measureSync('filesystem', 'read_schema', readSchema)
+    : readSchema();
+  if (metrics) metrics.measureSync('sqlite', 'apply_schema', () => database.exec(schema));
+  else database.exec(schema);
+  if (metrics) metrics.measureSync('migrations', 'run_migrations', () => runMigrations(database));
+  else runMigrations(database);
   return database;
 }
 
@@ -194,9 +208,10 @@ export function createRunFixture({
   mkdirSync(root,{ recursive:true });
   const file = databaseFile === ':memory:' ? ':memory:' : path.resolve(databaseFile);
   if (file !== ':memory:') mkdirSync(path.dirname(file),{ recursive:true });
-  const database = openLifecycleDatabase(file);
-  let nowValue = FIXTURE_NOW;
-  const clock = () => new Date(nowValue);
+  const metrics = createFixtureMetrics({ label: `run:${name}` });
+  const database = openLifecycleDatabase(file, { metrics });
+  const testClock = createControllableClock(FIXTURE_NOW);
+  const clock = testClock.clock;
   const identity = suppliedIdentity || fixtureIdentity();
   const runtimeMatrix = suppliedRuntimeMatrix || createFixtureRuntimeMatrix({
     identity,statuses:capabilityStatuses
@@ -206,13 +221,13 @@ export function createRunFixture({
   const missionId = `${projectId}_mission`;
   const prefix = `F${sha256(projectId).slice(0,5).toUpperCase()}`;
   database.prepare(`INSERT INTO projects(id,prefix,title,owner,created_at)
-    VALUES (?,?,?,?,?)`).run(projectId,prefix,'Run lifecycle fixture','owner',nowValue);
+    VALUES (?,?,?,?,?)`).run(projectId,prefix,'Run lifecycle fixture','owner',FIXTURE_NOW);
   for (const [id,subject,role] of [
     [`${projectId}_owner`,'owner','manager'],
     [`${projectId}_worker`,'worker','writer']
   ]) {
     database.prepare(`INSERT INTO memberships(id,project_id,subject_id,role,status,created_at)
-      VALUES (?,?,?,?,?,?)`).run(id,projectId,subject,role,'active',nowValue);
+      VALUES (?,?,?,?,?,?)`).run(id,projectId,subject,role,'active',FIXTURE_NOW);
   }
   repository.createProjectCharterVersion({
     projectId,expectedCurrentVersion:null,schemaVersion:1,
@@ -267,8 +282,9 @@ export function createRunFixture({
   });
   const setup = {
     name,root,file,database,repository,identity,runtimeMatrix,
+    metrics,
     projectId,prefix,planner,worker,governance,context,mission,
-    clock,setNow:value => { nowValue = value; }
+    clock,setNow:testClock.set,testClock
   };
   governance.startPlanning(context,{
     missionId,idempotencyKey:'fixture-start-planning',reason:'fixture planning'
@@ -313,7 +329,7 @@ export function createRunFixture({
   });
   const tasks = repository.listMissionTasks(projectId,missionId);
   const launcher = createMissionRunLauncher({
-    repository,runtimeMatrix,adapters,currentTime:() => nowValue
+    repository,runtimeMatrix,adapters,currentTime:() => testClock.readIso()
   });
   const lifecycle = createMissionRunLifecycleService({
     repository,runtimeMatrix,launcher,verifier,clock
@@ -339,6 +355,7 @@ export function createRunFixture({
     cleanup() {
       try { database.close(); } catch { /* already closed */ }
       if (directory === null) rmSync(root,{ recursive:true,force:true });
+      metrics.emit({ fixture: name });
     }
   };
 }

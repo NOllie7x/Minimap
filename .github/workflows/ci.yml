@@ -12,7 +12,10 @@ jobs:
   test:
     name: Node 24 / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Local Windows history is about 67 minutes for the serial suite plus the
+    # persistence drill. Keep the job-level budget at 120 minutes until each
+    # hosted platform has an independent measured run; Ubuntu stays serial.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

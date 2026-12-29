@@ -21,21 +21,14 @@ import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
+import { resolveTestGitExecutable } from './test-git-executable.mjs';
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
 function resolveGitExecutable() {
-  if (process.env.MINIMAP_GIT_EXECUTABLE) {
-    return path.resolve(process.env.MINIMAP_GIT_EXECUTABLE);
-  }
-  const lookup = process.platform === 'win32'
-    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
-    : spawnSync('which', ['git'], { encoding: 'utf8' });
-  const found = String(lookup.stdout || '').split(/\r?\n/).find(Boolean)?.trim();
-  if (!found || !path.isAbsolute(found)) throw new Error('测试需要受信 Git 绝对路径');
-  return found;
+  return resolveTestGitExecutable();
 }
 
 const GIT = resolveGitExecutable();
