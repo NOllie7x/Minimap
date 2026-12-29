@@ -649,3 +649,54 @@ H01～H06 之外另补 `COMBINED`（`tools/worktree-third-remediation-test.mjs:2
 - 证据根目录见 §18.3。runs.csv 汇总含修前失败和开发期测试在内的 29 条运行记录。SHA256SUMS.txt 覆盖证据目录顶层除自身外 67 个文件，逐项校验通过。索引 SHA-256 为 `A4605248694162B04CF6097D526BAFEE2CD1230F7BD15581ADF5CC79D8BCB72A`。
 - **本轮实施验证通过。** 第六次独立复验对 8c68e28 的判退保留。原生 Codex 实施并亲自复核 1728a4e，在约定的 Windows 本地范围未发现剩余阻断项。同一实施者的复核不另计一次独立复验，未代替产品负责人验收。
 - 剩余边界见 ADR-0007 §16。外部 Git 并发改变相同 OID 引用仍有检查与写入的时间窗口。连续性缺证时保留现场。未改 Schema、迁移或生产检查门禁。未验证 Ubuntu、远端 CI、真实模型及凭证、外部 MCP 和生产 Adapter。未 Push 或发布。
+
+## 19. 第七次独立复验 R7-B01 定向返修（2026-12-29）
+
+### 19.1 起点、提交与范围
+
+- 起点为 `8de413d70b5715b20d21fa03aa59aa434cd6b1a4`。代码提交 `2cfaf44`，测试与注册提交 `d204195`；代码与测试两笔提交合计 3 文件 +189/−13。文档只更新本报告与 ADR-0007 §17。
+- 本轮范围只处理 R7-B01 清理恢复缺失判断，不改 Schema、迁移、生产检查门禁或阶段 5；原 42 套全部保留，分支归属套件由 14 项扩展为 19 项。
+- 修前在固定起点用 `%TEMP%\Minimap-R4-R7-Codex-8de413d-20261229-185136\repro-crash-rename.mjs` 复现：直接重试与启动扫描两路均把未删除分支补成 `cleaned/committed` 和成功事件，正常不改名对照通过，退出码 1、耗时 33,599 ms；日志 `%TEMP%\MR7-remediation-8de413d-20261229-193029\evidence\baseline-repro.log`。R4-seventh 的 A1/A2/A7/A8 为同一根因。
+
+### 19.2 根因、实现与自审
+
+**根因。** `cleanupBranchResultWhenMissing` 在没有持久化删除结果时，仅凭 `stage=branch_delete_intended` 或 `branch_removed` 就推导 `deleted=true`。进程在 `branch_delete_intended` 后、物理 `update-ref -d` 前退出时，`branchDeleteRejected` 无法落盘；用户随后改名保留分支，原短名缺失被错误认作成功。完整删除后写入 `branch_removed`/`branchResult` 的正常补记与这一歧义被混在一起。
+
+**实现。**
+
+- [`server/worktree-manager.js`](../server/worktree-manager.js) 的 `cleanupBranchResultWhenMissing` 现在只在以下两种情况下允许缺失补记：进度已到 `branch_removed` 且持久化了 `branchResult` 的互斥布尔结果，或首次观察即为 `initialBranchExisted=false`。它不再消费 `branch_delete_intended` 阶段文本。
+- `writeCleanupProgress` 在写入 `branchResult` 时同步写入浅层 `branchResultDeleted`、`branchResultAlreadyMissing`。`releaseOperation` 调用的通用 `safeDetails` 会按嵌套深度折叠对象；这两个布尔证明可穿过失败释放保留下来，嵌套 `branchResult` 仍是原始证据。
+- `cleanupWorkspace` 的直接路径与 `recoverOnStartup` 的启动扫描继续共用判断。缺证时分别返回 `WORKTREE_RECOVERY_REQUIRED` 或 block 转人工，不写 `cleaned`、回执或事件；启动扫描不发起新删除，原分支和用户改名引用保持。
+- 自审保留真实完成后的 `branch_removed`/`branchResult` 补记、初始缺失分支、保留分支清理、同名重建保护和历史回执；不扩大删除能力，也不改变 ADR-0007 §15～16 的宿主并发边界。
+
+**开发期发现。** 首轮只删除阶段回退后，`node tools/worktree-fourth-remediation-test.mjs K01` 在 `tools/worktree-fourth-remediation-test.mjs:306` 失败：期望 `git_applied`，实际 `manual`。原因是通用脱敏使嵌套 `branchResult` 在释放证据中丢失。保留首次日志 `evidence/fourth-k01.log`（退出 1，12,485 ms），加入浅层布尔证明后重跑 `evidence/fourth-k01-rerun.log` 通过（退出 0，57,613 ms）。该失败属于实现问题，未弱化 K01 断言。
+
+### 19.3 最终验证
+
+最终代码/测试提交为 `d204195003c55ca88fd58c62c882b204b3cae67f`。Windows 10.0.26300.0、PowerShell 7.7.0、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1；测试均为仓外一次性真实 Git/SQLite 夹具，外部入口按 `-Revision d204195` 导出，未接真实模型或生产 Adapter。
+
+| 命令或入口 | 退出 | 耗时 ms | 结果 |
+| --- | --- | --- | --- |
+| 修前 `repro-crash-rename.mjs` | 1 | 33,599 | 直接/启动两路复现阻断；不改名对照通过 |
+| `node tools/worktree-branch-ownership-test.mjs 100 101 102 103 104` | 0 | 61,394 | 5/5；直接/启动改名、无改名对照、已知拒绝后再中断 |
+| `node tools/worktree-branch-ownership-test.mjs` | 0 | 288,869 | 19/19；原 14 项 + 新增 5 项 |
+| 外部 `R4-fourth/review.ps1 -Revision d204195 -Cases 75,76,77,78` | 0 | 53,676 | 4/4；清理提交故障后的原键补记、保留分支、启动补记、同名重建 |
+| 外部 `R4-fifth/replay.ps1 -Revision d204195 -Cases 82,83,84,85` | 0 | 56,909 | 4/4；L01 续删与占用保护保持 |
+| 外部 `R4-sixth/review.ps1 -Revision d204195` | 0 | 186,177 | 11/11；#87～97 原失败点与正常对照保持 |
+| 原生 `R4-seventh/crash.mjs A1 A2 A5 A6` | 0 | 50,230 | 4/4；最终提交上改名拒绝、正常补记通过 |
+| 原生 `R4-seventh/reserve.mjs B1 B2 B3 B4` | 0 | 66,538 | 4/4；rebase/间接占用拒绝与正常对照保持 |
+| 原生 `R4-seventh/integration.mjs C1 C2` | 0 | 47,759 | 2/2；集成占用拒绝与 detached 对照保持 |
+| `npm.cmd run verify:persistence` | 0 | 1,625 | v11 完整、外键 0；v11→v12 7 表/18 守卫、迁移幂等、27 表恢复摘要一致 |
+| `npm.cmd run runtime:matrix -- --json` | 0 | 410 | 3×16；仅两条 Codex `mcp_config` 为 supported |
+| `node tools/runtime-adapter-test.mjs` | 0 | 16,957 | 首次额外调用误写错路径并在加载阶段退出 1，保留 `runtime-adapter.log`；正确路径重跑通过，见 `runtime-adapter-rerun.log` |
+| 四份 `R35-independent-v1～v4.mjs` | 0/0/0/0 | 16,012 / 1,275 / 1,574 / 6,487 | V/W/X/Y 分别为 17、15、13、9，共 54/54 |
+| `npm.cmd test`（`d204195`，唯一最终全量） | 0 | 4,005,052 | 2026-12-29 19:58:50 至 21:05:35（UTC+8）；注册 42/42，实跑标题逐项同序，无失败、跳过、漏跑或超时；第 42 套 `Worktree branch ownership` 19/19 |
+
+全量首次执行即退出 0，没有最终版失败或超时。开发期首个 K01 失败、误写 Adapter 路径加载失败、以及未提交前错误的 `-Revision HEAD` 旧归档运行均保留在证据目录并明确排除，不计作最终版通过或产品失败。V/W/X/Y 外部脚本散列、R4 第四/五/六轮与 R4-seventh 脚本散列记录在 `evidence/scripts.log`。
+
+### 19.4 证据、剩余风险与交付结论
+
+- 证据根目录：`%TEMP%\MR7-remediation-8de413d-20261229-193029`。`evidence/runs.csv` 含 24 条运行记录；`evidence/SHA256SUMS.txt` 覆盖 50 个文件，除自身外全部核验通过，索引 SHA-256 为 `4052C7840B0CF04043AA8536ED28707F9F6EABF815B01BE62671BDC05AF50C60`。`scripts.log` 记录 11 个外部脚本散列。
+- 剩余风险：用户在物理 `update-ref` 已执行但尚未持久化 `branch_removed` 的窗口崩溃时，现场仍表现为“仅有意图、分支缺失”；本实现按缺证转人工，不自动补成功或发起新删除。ADR §15～16 的 Git 检查到物理写入竞态未消除。
+- 未验证 Ubuntu/其他平台、远端 CI、真实模型/凭证、外部 MCP、生产 Adapter 或阶段 5；未 Push、未发布。
+- **R7-B01 定向返修实施验证通过。** 阻断对 `8de413d` 的判退保留；本轮完成后等待独立复验与产品负责人验收，不自行宣布阶段 4 或产品通过。
