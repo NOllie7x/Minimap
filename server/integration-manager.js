@@ -11,6 +11,7 @@ import {
 import {
   parseNameStatus, parsePorcelainV2Status, parseWorktreeList
 } from './git-runtime.js';
+import { assertBranchOwnership, observeBranch } from './git-branch-ownership.js';
 import { createRuntimeError, redactSecrets, safeDetails } from './runtime-errors.js';
 import {
   DEFAULT_FORBIDDEN_PATTERNS, DEFAULT_SENSITIVE_PATTERNS,
@@ -2728,7 +2729,9 @@ export function createIntegrationManager({
         git.run(['rev-parse', '--path-format=absolute', '--git-common-dir'], {
           cwd: managed.path
         }),
-        git.run(['branch', '--show-current'], { cwd: managed.path, allowNonZero: true }),
+        git.run(['symbolic-ref', '--quiet', '--no-recurse', 'HEAD'], {
+          cwd: managed.path, allowNonZero: true
+        }),
         git.run(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: managed.path })
       ]);
     const top = await realpath(topResult.stdout.toString('utf8').trim());
@@ -2740,11 +2743,12 @@ export function createIntegrationManager({
       mode: String(commonInfo.mode), birthtimeNs: String(commonInfo.birthtimeNs)
     };
     const head = headResult.stdout.toString('utf8').trim().toLowerCase();
-    const branch = branchResult.stdout.toString('utf8').trim();
+    const branch = managed.branch;
     if (!sameWorktreePath(top, managed.path)
         || !sameWorktreePath(common, binding.gitCommonDir)
         || !sameFilesystemIdentity(commonIdentity, binding.gitCommonIdentity)
-        || branch !== managed.branch
+        || !isSafeBranchName(branch) || !branchResult.ok
+        || branchResult.stdout.toString('utf8').trim() !== `refs/heads/${branch}`
         || (!allowHeadMismatch && head !== expectedHead)
         || !sameWorktreePath(gitDir, managed.gitAdminPath || gitDir)) {
       throw integrationError('WORKTREE_IDENTITY_MISMATCH',
@@ -2766,16 +2770,10 @@ export function createIntegrationManager({
       throw integrationError('WORKSPACE_UNSAFE',
         'Integration Git 管理目录不在受信 common-dir/worktrees 内');
     }
-    const listed = await git.run(['worktree', 'list', '--porcelain', '-z'], {
-      cwd: binding.repositoryRealPath
+    await assertBranchOwnership({
+      git, binding, branch, expectedHead: head,
+      ownerPath: managed.path, samePath: sameWorktreePath
     });
-    const worktrees = parseWorktreeList(listed.stdout);
-    const matching = worktrees.filter(item => sameWorktreePath(item.worktree, managed.path));
-    if (matching.length !== 1 || matching[0].branch !== managed.branch
-        || matching[0].head !== head) {
-      throw integrationError('WORKTREE_IDENTITY_MISMATCH',
-        'Git worktree 登记与 Integration 绑定不一致');
-    }
     const status = await worktreeManager.inspectStatus(
       managed.path, { includeIgnored: true }
     );
@@ -2803,13 +2801,10 @@ export function createIntegrationManager({
     if (lease) {
       assertOperationLease(managed.operationId, lease.owner, lease.generation);
     }
-    const branchExists = await git.run([
-      'show-ref', '--verify', '--quiet', `refs/heads/${managed.branch}`
-    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
-    if (![0, 1].includes(branchExists.exitCode)) {
-      throw integrationError('GIT_COMMAND_FAILED',
-        '无法检查 Integration branch 是否已存在');
+    if (!isSafeBranchName(managed.branch)) {
+      throw integrationError('WORKSPACE_UNSAFE', 'Integration branch 名称无效');
     }
+    const branchExists = (await observeBranch(git, binding, managed.branch)).exists;
     let pathInfo = null;
     try { pathInfo = await lstat(managed.path); }
     catch (error) {
@@ -2831,7 +2826,7 @@ export function createIntegrationManager({
       throw integrationError('WORKTREE_PATH_CONFLICT',
         'Integration 路径已存在，但没有属于本次操作的先决所有权凭据');
     }
-    if (!existingClaim.present && branchExists.exitCode === 0) {
+    if (!existingClaim.present && branchExists) {
       throw integrationError('WORKTREE_BRANCH_CONFLICT',
         'Integration branch 已存在但目录缺失');
     }
@@ -2847,7 +2842,8 @@ export function createIntegrationManager({
     if (lease) {
       assertOperationLease(managed.operationId, lease.owner, lease.generation);
     }
-    if (!pathExists && branchExists.exitCode === 1) {
+    if (!pathExists && !branchExists) {
+      assertMissionRunning(managed.projectId, managed.missionId);
       await git.run([
         'worktree', 'add', '-b', managed.branch, managed.path, baseCommit
       ], { cwd: binding.repositoryRealPath, commandTimeoutMs: 30000 });
@@ -3597,6 +3593,16 @@ export function createIntegrationManager({
       }
     }
 
+    async function assertWriteTarget() {
+      await assertBranchOwnership({
+        git, binding, branch: managed.branch, expectedHead: progress.currentCommit,
+        ownerPath: managed.path, samePath: sameWorktreePath
+      });
+      assertMissionRunning(integration.projectId, integration.missionId);
+      assertOperationLease(operation.id, lease.owner, lease.generation);
+      assertLastInputObservationCurrent('before-git-write');
+    }
+
     function assertLastInputObservationCurrent(stage) {
       if (!lastInputObservation) {
         throw integrationError('INTEGRATION_INPUT_INVALID',
@@ -3786,6 +3792,7 @@ export function createIntegrationManager({
       const expectedTree = await expectedMergeTreeOid(
         binding, progress.currentCommit, source
       );
+      await assertWriteTarget();
       const picked = await git.run([
         'cherry-pick', '--no-commit', source.oid
       ], { cwd: managed.path, allowNonZero: true, commandTimeoutMs: 30000 });
@@ -3963,9 +3970,10 @@ export function createIntegrationManager({
         throw integrationError('INTEGRATION_INPUT_INVALID',
           'commit-tree 没有返回有效提交');
       }
+      await assertWriteTarget();
       await git.run([
-        'update-ref', '-m', `minimap integration ${currentIntegration.id}`,
-        'HEAD', integrationCommit, progress.currentCommit
+        'update-ref', '--no-deref', '-m', `minimap integration ${currentIntegration.id}`,
+        `refs/heads/${managed.branch}`, integrationCommit, progress.currentCommit
       ], { cwd:managed.path });
       assertOperationLease(operation.id, lease.owner, lease.generation);
       const cleanAfterCommit = await worktreeManager.inspectStatus(managed.path);

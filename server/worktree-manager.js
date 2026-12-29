@@ -12,6 +12,7 @@ import {
   parsePorcelainV2Status, parseWorktreeList, safeText
 } from './git-runtime.js';
 import { createRuntimeError, redactSecrets, safeDetails } from './runtime-errors.js';
+import { assertBranchOwnership, branchContinuity, observeBranch } from './git-branch-ownership.js';
 import { validateRelativeAgentPath } from './security-policy.js';
 
 const MIN_GIT_VERSION = Object.freeze({ major: 2, minor: 30, patch: 0 });
@@ -2051,7 +2052,9 @@ export function createWorktreeManager({
         gitRuntime.run(['rev-parse', '--path-format=absolute', '--git-common-dir'], {
           cwd: managed.path
         }),
-        gitRuntime.run(['branch', '--show-current'], { cwd: managed.path, allowNonZero: true }),
+        gitRuntime.run(['symbolic-ref', '--quiet', '--no-recurse', 'HEAD'], {
+          cwd: managed.path, allowNonZero: true
+        }),
         gitRuntime.run(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: managed.path })
       ]);
     const top = await realpath(topResult.stdout.toString('utf8').trim());
@@ -2078,9 +2081,10 @@ export function createWorktreeManager({
     if (!contained(path.join(binding.gitCommonDir, 'worktrees'), gitDir)) {
       throw managerError('WORKSPACE_UNSAFE', 'Git 管理指针位于受信 common-dir/worktrees 之外');
     }
-    const branch = branchResult.stdout.toString('utf8').trim();
     const expected = expectedBranch || managed.branch;
-    if (branch !== expected) {
+    const branch = managed.branch;
+    if (!branchResult.ok || branch !== expected
+        || branchResult.stdout.toString('utf8').trim() !== `refs/heads/${branch}`) {
       throw managerError('WORKTREE_IDENTITY_MISMATCH', 'Worktree 当前 branch 已漂移', {
         expectedBranch: false, branch: branch || null
       });
@@ -2089,30 +2093,10 @@ export function createWorktreeManager({
     if (!HASH_PATTERN.test(head) || (expectedHead && head !== expectedHead)) {
       throw managerError('WORKTREE_IDENTITY_MISMATCH', 'Worktree HEAD 与预期不一致');
     }
-    const listed = await gitRuntime.run([
-      'worktree', 'list', '--porcelain', '-z'
-    ], { cwd: binding.repositoryRealPath });
-    const worktrees = parseWorktreeList(listed.stdout);
-    const matching = worktrees.filter(item => samePath(item.worktree, managed.path));
-    const branchRef = `refs/heads/${managed.branch}`;
-    const branchOwners = worktrees.filter(item =>
-      item.branchRef === branchRef);
-    if (matching.length !== 1 || !samePath(matching[0].worktree, managed.path)
-        || matching[0].branch !== managed.branch || matching[0].head !== head) {
-      throw managerError('WORKTREE_IDENTITY_MISMATCH',
-        'Git worktree 双向登记与绑定不一致');
-    }
-    if (branchOwners.length !== 1
-        || !samePath(branchOwners[0].worktree, managed.path)) {
-      const others = branchOwners.filter(item =>
-        !samePath(item.worktree, managed.path));
-      throw managerError('WORKTREE_IDENTITY_MISMATCH',
-        '目标 branch 正被主工作区或其他工作树占用', {
-          reason: 'BRANCH_CHECKED_OUT',
-          branchRef,
-          otherOccupantCount: others.length
-        });
-    }
+    await assertBranchOwnership({
+      git: gitRuntime, binding, branch, expectedHead: head,
+      ownerPath: managed.path, samePath
+    });
     const status = await inspectStatus(managed.path);
     if (requireClean && !status.clean) {
       throw managerError('WORKTREE_NOT_CLEAN', '受管 Worktree 存在未提交或未跟踪修改', {
@@ -2331,6 +2315,14 @@ export function createWorktreeManager({
           });
       }
       if (claim.pathState === 'missing' && !claim.branchExists) {
+        // show-ref alone also reports dangling symbolic references as absent.
+        if ((await observeBranch(gitRuntime, context.binding, managed.branch)).exists) {
+          throw managerError('WORKTREE_BRANCH_CONFLICT', '建树前目标分支已经存在');
+        }
+        assertMissionRepositoryAuthorizationSync({
+          projectId, missionId, action: 'create-run-worktree'
+        });
+        operationLeaseEvidence(operation.id, lease);
         gitAttempted = true;
         const added = await gitRuntime.run([
           'worktree', 'add', '-b', managed.branch, managed.path, managed.baseCommit
@@ -3717,11 +3709,11 @@ export function createWorktreeManager({
     };
   }
 
-  async function assertBranchDeleteRepository(binding) {
+  async function assertCleanupRepository(binding, action) {
     await assertMissionRepositoryAuthorized({
       projectId: binding.projectId,
       missionId: binding.missionId,
-      action: 'cleanup-branch-delete'
+      action
     });
     const currentBinding = getBinding(binding.projectId, binding.missionId);
     if (!currentBinding
@@ -3731,7 +3723,7 @@ export function createWorktreeManager({
         || !samePath(currentBinding.gitCommonDir, binding.gitCommonDir)
         || !sameIdentity(currentBinding.gitCommonIdentity, binding.gitCommonIdentity)) {
       throw managerError('WORKTREE_IDENTITY_MISMATCH',
-        '删除 branch 前 Mission 仓库绑定已变化');
+        '清理操作的 Mission 仓库绑定已变化');
     }
     const commonResult = await gitRuntime.run([
       'rev-parse', '--path-format=absolute', '--git-common-dir'
@@ -3743,76 +3735,45 @@ export function createWorktreeManager({
       commonInfo = await stat(commonDir, { bigint: true });
     } catch {
       throw managerError('WORKTREE_IDENTITY_MISMATCH',
-        '无法读取删除 branch 前的 Git common-dir 身份');
+        '无法读取清理操作的 Git common-dir 身份');
     }
     if (!commonInfo.isDirectory()
         || !samePath(commonDir, binding.gitCommonDir)
         || !sameIdentity(directoryIdentity(commonInfo), binding.gitCommonIdentity)) {
       throw managerError('WORKTREE_IDENTITY_MISMATCH',
-        'Git common-dir 身份与批准的仓库绑定不一致，拒绝删除 branch');
+        'Git common-dir 身份与批准的仓库绑定不一致，拒绝清理');
     }
   }
 
-  async function inspectBranchOccupants(binding, branch) {
-    if (!isSafeBranchName(branch)) {
-      throw managerError('WORKSPACE_UNSAFE', '待清理 branch 名称无效');
+  async function assertBranchContinuity(binding, managed, progress, observed) {
+    const actual = await branchContinuity(binding, managed.branch, observed);
+    if (!progress.branchProof || progress.branchProof !== actual) {
+      throw managerError('WORKTREE_RECOVERY_REQUIRED',
+        '无法确认当前 branch 仍是清理开始时的引用，保留现场待人工核查');
     }
-    const branchRef = `refs/heads/${branch}`;
-    const listed = await gitRuntime.run([
-      'worktree', 'list', '--porcelain', '-z'
-    ], { cwd: binding.repositoryRealPath });
-    if (!listed.stdout.length
-        || listed.stdout[listed.stdout.length - 1] !== 0) {
-      throw managerError('GIT_COMMAND_FAILED',
-        'Git worktree 登记输出不完整，拒绝删除 branch');
-    }
-    const worktrees = parseWorktreeList(listed.stdout);
-    if (!worktrees.length
-        || !worktrees.some(item =>
-          samePath(item.worktree, binding.repositoryRealPath))) {
-      throw managerError('GIT_COMMAND_FAILED',
-        'Git worktree 登记缺少批准的仓库主工作区，拒绝删除 branch');
-    }
-    return {
-      branchRef,
-      occupants: worktrees.filter(item => item.branchRef === branchRef)
-    };
   }
 
-  async function deleteBranchCas(binding, managed, expectedHead) {
+  async function deleteBranchCas(binding, managed, progress, guard) {
+    const { expectedHead } = progress;
     if (!isSafeBranchName(managed.branch) || !HASH_PATTERN.test(expectedHead)) {
-      throw managerError('WORKSPACE_UNSAFE',
-        '待删除 branch 名称或预期 OID 无效');
+      throw managerError('WORKSPACE_UNSAFE', '待删除 branch 名称或预期 OID 无效');
     }
-    await assertBranchDeleteRepository(binding);
-    const branchRef = `refs/heads/${managed.branch}`;
-    const current = await gitRuntime.run([
-      'show-ref', '--verify', '--hash', branchRef
-    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
-    if (current.exitCode === 1) return { deleted: false, alreadyMissing: true };
-    if (!current.ok) {
-      throw managerError('GIT_COMMAND_FAILED',
-        '无法读取待清理 branch 的当前 OID');
+    await assertCleanupRepository(binding, 'cleanup-branch-delete');
+    const ref = `refs/heads/${managed.branch}`;
+    const current = await gitRuntime.run(['show-ref', '--verify', '--hash', ref], {
+      cwd: binding.repositoryRealPath
+    });
+    if (current.stdout.toString('utf8').trim() !== expectedHead) {
+      throw managerError('WORKTREE_NOT_CLEAN', '删除前 Git 分支已偏离批准的提交');
     }
-    const oid = current.stdout.toString('utf8').trim().toLowerCase();
-    if (!HASH_PATTERN.test(oid)) {
-      throw managerError('GIT_COMMAND_FAILED', 'Git 返回了无效的 branch OID');
-    }
-    if (oid !== expectedHead) {
-      throw managerError('WORKTREE_NOT_CLEAN',
-        'branch 已指向快照之外的新提交，拒绝清理');
-    }
-    const occupancy = await inspectBranchOccupants(binding, managed.branch);
-    if (occupancy.occupants.length) {
-      throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
-        '目标 branch 正被主工作区或其他工作树检出，拒绝删除', {
-          reason: 'BRANCH_CHECKED_OUT',
-          branchRef: occupancy.branchRef,
-          occupantCount: occupancy.occupants.length
-        });
-    }
+    const observed = await assertBranchOwnership({
+      git: gitRuntime, binding, branch: managed.branch, expectedHead,
+      ownerPath: null, samePath
+    });
+    await assertBranchContinuity(binding, managed, progress, observed);
+    guard();
     await gitRuntime.run([
-      'update-ref', '-d', branchRef, oid
+      'update-ref', '--no-deref', '-d', ref, expectedHead
     ], { cwd: binding.repositoryRealPath });
     return { deleted: true, alreadyMissing: false };
   }
@@ -4183,29 +4144,13 @@ export function createWorktreeManager({
     if (!isSafeBranchName(branch)) {
       throw managerError('WORKSPACE_UNSAFE', '待清理 branch 名称无效');
     }
-    const exists = await gitRuntime.run([
-      'show-ref', '--verify', '--quiet', `refs/heads/${branch}`
-    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
-    if (exists.exitCode === 1) return { exists: false, oid: null };
-    if (!exists.ok) {
-      throw managerError('GIT_COMMAND_FAILED',
-        '无法确认待清理 branch 是否存在，不把任意 Git 错误视为不存在');
-    }
-    const current = await gitRuntime.run([
-      'show-ref', '--hash', `refs/heads/${branch}`
-    ], { cwd: binding.repositoryRealPath, allowNonZero: true });
-    if (current.exitCode === 1) return { exists: false, oid: null };
-    if (!current.ok) {
-      throw managerError('GIT_COMMAND_FAILED', '无法读取待清理 branch 的当前 OID');
-    }
-    const oid = current.stdout.toString('utf8').trim().toLowerCase();
-    if (!HASH_PATTERN.test(oid)) {
-      throw managerError('GIT_COMMAND_FAILED', 'Git 返回了无效的 branch OID');
-    }
-    return { exists: true, oid };
+    return observeBranch(gitRuntime, binding, branch);
   }
 
   function cleanupBranchResultWhenMissing(progress) {
+    // After a known rejection the user may have renamed the branch. Its
+    // subsequent absence is not proof that our deletion succeeded.
+    if (progress?.branchDeleteRejected) return null;
     if (progress?.initialBranchExisted === false) {
       return { deleted: false, alreadyMissing: true };
     }
@@ -4223,7 +4168,7 @@ export function createWorktreeManager({
     return null;
   }
 
-  function cleanupOperationLease(operationId, lease) {
+  function operationLeaseEvidence(operationId, lease) {
     const row = db.prepare(`SELECT state,lease_owner,lease_generation,
         lease_expires_at,evidence_json FROM worktree_operations WHERE id=?`).get(
       operationId
@@ -4234,12 +4179,12 @@ export function createWorktreeManager({
         || Number(row.lease_generation) !== Number(lease.generation)
         || !row.lease_expires_at || row.lease_expires_at <= now) {
       throw managerError('WORKTREE_RECOVERY_REQUIRED',
-        '清理操作租约、所有者或代际已经失效', { operationId });
+        'Worktree 操作租约、所有者或代际已经失效', { operationId });
     }
     let evidence;
     try { evidence = JSON.parse(row.evidence_json || '{}'); }
     catch { throw managerError('WORKTREE_RECOVERY_REQUIRED',
-      '清理操作证据损坏', { operationId }); }
+      'Worktree 操作证据损坏', { operationId }); }
     return evidence;
   }
 
@@ -4252,7 +4197,7 @@ export function createWorktreeManager({
         repositoryPath: binding?.repositoryRealPath || '',
         action: 'cleanup-workspace-progress'
       });
-      const existing = cleanupOperationLease(operationId, lease);
+      const existing = operationLeaseEvidence(operationId, lease);
       const now = nowIso(clock);
       const next = {
         ...existing,
@@ -4284,7 +4229,8 @@ export function createWorktreeManager({
         repositoryPath: binding?.repositoryRealPath || '',
         action: 'cleanup-workspace-commit'
       });
-      const evidence = cleanupOperationLease(operation.id, lease);
+      assertCleanupActorAuthorized(managed.projectId, operation.createdBy);
+      const evidence = operationLeaseEvidence(operation.id, lease);
       const now = nowIso(clock);
       const updatedManaged = db.prepare(`UPDATE managed_worktrees
         SET state='cleaned',cleanup_operation_id=?,updated_at=?
@@ -4617,6 +4563,17 @@ export function createWorktreeManager({
     const operation = reserved.operation;
     const lease = claimOperation(operation.id, `${owner}:${randomUUID()}`);
     let progressed = false;
+    let branchDeleteRejected = false;
+    const guardPhysicalAction = () => {
+      assertMissionRepositoryAuthorizationSync({
+        projectId, missionId, action: 'cleanup-workspace-apply'
+      });
+      assertCleanupActorAuthorized(projectId, owner);
+      operationLeaseEvidence(operation.id, lease);
+      assertCleanupCollectionDisposable({
+        projectId, missionId, decisionId, workspaceIds, bindings: workspaceBindings
+      });
+    };
     const assertCollectionCurrentForPhysicalAction = async ({
       skipInspectionWorkspaceId = null
     } = {}) => {
@@ -4635,6 +4592,7 @@ export function createWorktreeManager({
       });
     };
     try {
+      await assertCleanupRepository(binding, 'cleanup-workspace-inspect');
       if (!keyedOperation) {
         const recheckedTargets = assertCleanupCollectionDisposable({
           projectId,
@@ -4670,7 +4628,7 @@ export function createWorktreeManager({
         WHERE c.run_id=? AND b.state <> 'superseded' LIMIT 1`).get(managed.runId ?? '');
       if (mapping) throw managerError('WORKTREE_CLEANUP_UNAVAILABLE',
         'Worktree 的 Run 仍被 Integration mapping 引用');
-      const existingEvidence = cleanupOperationLease(operation.id, lease);
+      const existingEvidence = operationLeaseEvidence(operation.id, lease);
       let progress = existingEvidence.cleanupProgress || null;
       if (progress && (
         progress.schemaVersion !== 1
@@ -4710,6 +4668,11 @@ export function createWorktreeManager({
             });
         }
         const initialBranch = await inspectBranchForCleanup(binding, managed.branch);
+        if (initialBranch.oid !== expectedHead) {
+          throw managerError('WORKTREE_NOT_CLEAN', '清理目标分支已漂移');
+        }
+        const branchProof = deleteBranches
+          ? await branchContinuity(binding, managed.branch, initialBranch) : null;
         progress = writeCleanupProgress(operation.id, lease, {
           schemaVersion: 1,
           stage: 'initialized',
@@ -4719,6 +4682,7 @@ export function createWorktreeManager({
           expectedHead,
           expectedBranchOid: deleteBranches ? expectedHead : null,
           deleteBranches,
+          branchProof,
           initialBranchOid: initialBranch.oid,
           initialBranchExisted: initialBranch.exists
         });
@@ -4742,6 +4706,11 @@ export function createWorktreeManager({
             '清理前包含 ignored 文件在内仍不干净，拒绝强删');
         }
         await assertCollectionCurrentForPhysicalAction();
+        if (deleteBranches) {
+          const current = await inspectBranchForCleanup(binding, managed.branch);
+          await assertBranchContinuity(binding, managed, progress, current);
+        }
+        guardPhysicalAction();
         progress = writeCleanupProgress(operation.id, lease, {
           ...progress,
           stage: 'worktree_remove_intended',
@@ -4812,12 +4781,16 @@ export function createWorktreeManager({
                 branchState: branchReady.exists ? 'moved' : 'missing'
               });
           }
+          await assertBranchContinuity(binding, managed, progress, branchReady);
           progress = writeCleanupProgress(operation.id, lease, {
             ...progress,
             stage: 'branch_delete_intended',
+            branchDeleteRejected: false,
             branchOidBeforeDelete: branchBefore.oid
           });
-          const deleted = await deleteBranchCas(binding, managed, expectedHead);
+          branchDeleteRejected = true;
+          const deleted = await deleteBranchCas(binding, managed, progress, guardPhysicalAction);
+          branchDeleteRejected = false;
           const branchAfter = await inspectBranchForCleanup(binding, managed.branch);
           if (branchAfter.exists) {
             throw managerError('WORKTREE_RECOVERY_REQUIRED',
@@ -4901,6 +4874,9 @@ export function createWorktreeManager({
         errorSummary: error?.message || 'Worktree 清理失败',
         evidence: {
           ...(currentOperation?.evidence || {}),
+          ...(branchDeleteRejected && latestProgress ? {
+            cleanupProgress: { ...latestProgress, branchDeleteRejected: true }
+          } : {}),
           failureCode: error?.code || 'WORKTREE_CLEANUP_FAILED',
           failureSummary: redactSecrets(error?.message || 'Worktree 清理失败').slice(0, 1024)
         },
@@ -5115,6 +5091,8 @@ export function createWorktreeManager({
         let lease = null;
         let completionProofVerified = false;
         try {
+          await assertCleanupRepository(binding, 'cleanup-workspace-recover');
+          assertCleanupActorAuthorized(managed.projectId, operation.createdBy);
           lease = claimOperation(operation.id, leaseOwner);
           const claim = await inspectFilesystemClaim({
             ...managed, repository_path: binding.repositoryRealPath
