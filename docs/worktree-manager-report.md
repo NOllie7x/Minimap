@@ -468,6 +468,7 @@ H01～H06 之外另补 `COMBINED`（`tools/worktree-third-remediation-test.mjs:2
 | `git diff --check`（工作区/暂存区/`8196c59..HEAD`） | 0/0/0 | — | 无空白错误；暂存区为空；工作区仅保留用户既有材料 |
 
 完整回归逐一套件标题与 `tools/test-all.mjs` 注册顺序一致，共 40/40；最后一套为 `Worktree fourth remediation`，最终 `executed=5, failed=0`。本轮仅执行一次最终 `npm.cmd test`，首次即退出 0；未用重复执行替代首次结果。
+上述日志索引为 `MR4-delivery-23d2c794/SHA256SUMS.txt`（SHA-256 `134D3FD1E26A585A57216FE9EEADD3D3629537B520F53BCC6EDED918CBC1DF39`，14 个日志条目），不计入工程提交。
 
 ### 16.7 两个 CI 平台情况
 
