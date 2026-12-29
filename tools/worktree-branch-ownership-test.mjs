@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createIntegrationManager } from '../server/integration-manager.js';
 import { createRepository } from '../server/repository.js';
 import { createWorktreeManager } from '../server/worktree-manager.js';
-import { createWorktreeFixture, gitRun, sha256, workstream } from './worktree-test-fixture.mjs';
+import {
+  createWorktreeFixture, FIXTURE_NOW, gitRun, sha256, workstream
+} from './worktree-test-fixture.mjs';
 
 const requested = new Set(process.argv.slice(2));
 const cases = [];
 const output = 'src/a/output.txt';
 const personal = 'refs/heads/personal';
+const crashChild = fileURLToPath(
+  new URL('./worktree-cleanup-crash-child.mjs', import.meta.url)
+);
 
 function scenario(id, name, test, options = {}) {
   cases.push({ id, name, test, options });
@@ -82,11 +89,11 @@ function approve(s, managed) {
   return decision.id;
 }
 
-function reopen(s) {
-  s.database.close();
+function reopen(s, clock = s.clock) {
+  try { s.database?.close(); } catch { /* already closed before the child run */ }
   const database = new DatabaseSync(s.databaseFile);
   database.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
-  const { clock, runtimeMatrix, dataDir, worktreeRoot, gitExecutable, projectRepositoryAuthorizer } = s;
+  const { runtimeMatrix, dataDir, worktreeRoot, gitExecutable, projectRepositoryAuthorizer } = s;
   const repository = createRepository({ database, clock, runtimeMatrix });
   const manager = createWorktreeManager({
     database, repository, clock, dataDir, worktreeRoot, gitExecutable, projectRepositoryAuthorizer,
@@ -204,6 +211,112 @@ async function cleanupCase(s, id) {
   assert.deepEqual(signature(main), beforeMain);
 }
 
+async function crashCleanupCase(s, mode) {
+  const { main, params, row, git, optional, oid, signature } = helpers(s);
+  const a = await verified(s);
+  const ref = 'refs/heads/' + a.branch;
+  const head = git(a.path, 'rev-parse', 'HEAD');
+  const decisionId = approve(s, a);
+  const req = {
+    ...params('cleanup-crash'), workspaceId: a.id, decisionId
+  };
+  const clean = () => s.manager.cleanupWorkspace(req);
+  const events = () => row(
+    "SELECT count(*) n FROM run_events WHERE type='worktree.cleaned'"
+  ).n;
+  const state = () => row(
+    'SELECT state FROM managed_worktrees WHERE id=?', a.id
+  ).state;
+  const operation = () => row(`SELECT state,
+      json_extract(evidence_json,'$.cleanupProgress.stage') stage,
+      json_extract(evidence_json,'$.cleanupProgress.branchDeleteRejected') rejected,
+      json_extract(evidence_json,'$.receipt') receipt
+    FROM worktree_operations WHERE operation_kind='cleanup'`);
+  const beforeMain = signature(main);
+  const priorRejection = mode.startsWith('retry-');
+
+  if (priorRejection) {
+    const lock = join(main, '.git', ref + '.lock');
+    writeFileSync(lock, '', { flag: 'wx' });
+    try {
+      await assert.rejects(clean, { code: 'GIT_LOCKED' });
+    } finally {
+      unlinkSync(lock);
+    }
+    assert.equal(existsSync(a.path), false);
+    assert.deepEqual(oid(ref), [0, head]);
+    assert.equal(operation().stage, 'branch_delete_intended');
+    assert.equal(operation().state, 'git_applied');
+    assert.equal(events(), 0);
+  }
+
+  const payload = {
+    databaseFile: s.databaseFile,
+    dataDir: s.dataDir,
+    worktreeRoot: s.worktreeRoot,
+    gitExecutable: s.gitExecutable,
+    projectId: s.projectId,
+    main,
+    now: FIXTURE_NOW,
+    req
+  };
+  try { s.database.close(); } catch { /* already closed */ }
+  const child = spawnSync(
+    process.execPath,
+    [crashChild, JSON.stringify(payload)],
+    { encoding: 'utf8', windowsHide: true, timeout: 60000 }
+  );
+  assert.equal(child.status, 73, child.error?.message || child.stderr || child.stdout);
+  assert.equal(child.stdout, 'interrupt cleanup-branch-delete');
+
+  let now = Date.parse(FIXTURE_NOW);
+  reopen(s, () => new Date(now));
+  const cut = operation();
+  assert.equal(cut.stage, 'branch_delete_intended');
+  assert.notEqual(cut.state, 'committed');
+  assert.equal(events(), 0);
+  assert.deepEqual(oid(ref), [0, head]);
+  assert.equal(existsSync(a.path), false);
+
+  if (mode !== 'control') {
+    git(main, 'branch', '-m', a.branch, 'saved-by-user');
+    assert.deepEqual(oid('refs/heads/saved-by-user'), [0, head]);
+    assert.deepEqual(oid(ref), [128, '']);
+  }
+  now = Date.parse(FIXTURE_NOW) + 16000;
+
+  if (mode === 'startup' || mode === 'retry-startup') {
+    const scan = await s.manager.recoverOnStartup();
+    assert.equal(scan.recoveredCount, 0);
+    assert.ok(scan.blockedCount >= 1);
+    assert.notEqual(state(), 'cleaned');
+  } else if (mode === 'control') {
+    const result = await clean();
+    assert.equal(result.branchDeleted, true);
+    assert.equal(result.replayed, false);
+    assert.equal(state(), 'cleaned');
+    assert.equal(operation().state, 'committed');
+    assert.equal(events(), 1);
+    assert.deepEqual(oid(ref), [128, '']);
+    assert.equal((await clean()).replayed, true);
+    assert.equal(events(), 1);
+  } else {
+    await assert.rejects(clean, { code: 'WORKTREE_RECOVERY_REQUIRED' });
+    assert.equal(events(), 0);
+    assert.equal(operation().receipt ?? null, null);
+    assert.notEqual(operation().state, 'committed');
+    assert.notEqual(state(), 'cleaned');
+  }
+
+  if (mode !== 'control') {
+    assert.deepEqual(oid('refs/heads/saved-by-user'), [0, head]);
+    assert.deepEqual(oid(ref), [128, '']);
+  } else {
+    assert.deepEqual(oid(ref), [128, '']);
+  }
+  assert.deepEqual(signature(main), beforeMain);
+}
+
 for (const [id, name] of Object.entries({
   87: 'symref to checked out personal', 88: 'case alias during retry',
   89: 'conflicted rebase', 90: 'ordinary detached checkout',
@@ -211,6 +324,17 @@ for (const [id, name] of Object.entries({
   93: 'case alias before first cleanup', 94: 'same OID recreation',
   95: 'packed branch'
 })) scenario(id, name, cleanupCase);
+
+scenario('100', 'crash then rename: direct retry', s =>
+  crashCleanupCase(s, 'direct'));
+scenario('101', 'crash then rename: startup scan', s =>
+  crashCleanupCase(s, 'startup'));
+scenario('102', 'crash without rename: direct control', s =>
+  crashCleanupCase(s, 'control'));
+scenario('103', 'known rejection then crash and rename: direct retry', s =>
+  crashCleanupCase(s, 'retry-direct'));
+scenario('104', 'known rejection then crash and rename: startup scan', s =>
+  crashCleanupCase(s, 'retry-startup'));
 
 async function resumeCase(s, id) {
   const { main, params, row, git, registration, signature, occupy } = helpers(s);
