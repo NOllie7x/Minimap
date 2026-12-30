@@ -1,6 +1,6 @@
 # §6.1 顶层调度实施与验证报告
 
-> 状态：§6.1 R2 第二轮返修完成，CLI 专项与受影响跨模块验证通过，待架构师独立复验；不代表产品验收
+> 状态：§6.1 R3 第三轮返修完成，CLI 专项与受影响跨模块验证通过，待架构师独立复验；全量回归按产品负责人要求未执行，不代表产品验收
 > 日期：2026-12-30
 > 仓库：`D:\Minimap`
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`（`main`，阶段 4 受验版 `2cc6da7`）
@@ -313,8 +313,8 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 ### 11.1 起点、范围与提交
 
 - 返修起点及架构师受验 HEAD：`a9e01eef5a8aa07db18bc802f2e96d2092f73736`。本批只处理 R2-01、R2-02、R2-03，止于 §6.1；未恢复 §6.0/T07，未进入 §6.2/§6.3，未触碰 `frontend/a`。
-- 运行代码、测试与测试夹具提交：`8dec179ef3a39a4578b893c5fd37b1b87033a95c`。提交在最终专项开始前形成；结束后仅更新本报告和 ADR-0008，没有改动运行或测试代码。
-- 受测工作区从 `a9e01ee` 起包含本批 7 个代码/测试文件差异；两个测试运行记录均报告 `untracked_code_file_count=0`、同一 `tracked_diff_sha256=a44ce219a4006aab4d181fcfe5946b35c46fb8850d8c86cdeca6513777835f4b`，测试内容与提交 `8dec179` 一致。既有开发清单及未跟踪文档未被暂存、改写或提交。
+- 运行代码、测试与测试夹具提交：`8dec179ef3a39a4578b893c5fd37b1b87033a95c`（本地提交时间 18:01:26）。两次最终专项分别于本地 17:51:19 和 18:00:01 开始，早于该提交；因此只能确认受测内容与提交一致，不能表述为提交后在干净版本实跑。专项结束后仅更新本报告和 ADR-0008，没有改动运行或测试代码。
+- 两次 summary 均以 `a9e01ee` 加未提交差异记录，`dirty_file_count=54`、`untracked_code_file_count=0`，`tracked_diff_sha256=a44ce219a4006aab4d181fcfe5946b35c46fb8850d8c86cdeca6513777835f4b`；该摘要包含既有清单编辑，但受测运行/测试内容与提交 `8dec179` 一致。既有开发清单及未跟踪文档未被暂存、改写或提交。
 - 环境为 Windows x64 10.0.26300、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。
 
 ### 11.2 修前复现与修后探针
@@ -357,3 +357,62 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 
 - 生产 Adapter 与独立 verifier 仍为空，真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台和跨主机恢复仍未验证；本批未进入 §6.2/§6.3。
 - R2-01～R2-03 均完成实现、回归、自审、补测、受影响专项和跨模块验证。交付状态：**R2 第二轮返修完成，等待架构师独立复验；未推送、未合并。**
+
+## 12. 第三次独立复验后的 R3 第三轮返修
+
+### 12.1 起点、范围与提交
+
+- 起点及架构师受验 HEAD：`09c34904296e008078717a5d772f1a7bf35c5a0d`。本批只处理 R3-01～R3-04，依赖链为 01→02、03→04，止于 §6.1；未恢复 §6.0/T07，未进入 §6.2/§6.3，未触碰 `frontend/a`。
+- 实现、夹具和回归提交：`59cab930a4015fd912367629b5f693fa5b902735`（6 个文件：4 个运行时代码、S46、共享夹具）。提交后运行/测试文件无后续差异；文档另提交。
+- 环境为 Windows x64 10.0.26300、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。仓外隔离副本从 `09c3490` 本地克隆并只带入本批 6 个差异；S46 与关联专项 summary 均记录 `commit=09c3490`、`dirty_file_count=6`、`untracked_code_file_count=0`、同一 `tracked_diff_sha256=f07ee22d9c0bb78897b02945ce4595398d7915ecbd24c4fd2cf794624ba1c2f3`，受测内容与提交 `59cab93` 一致。
+- 既有 CI、README、开发清单、AGENTS、开发指令及其他在途/未跟踪文件未被暂存、改写或提交。未启动全量回归、远端 CI、真实 Provider 或其他模型。
+
+### 12.2 修前复现与修后探针
+
+修前证据根目录：`%LOCALAPPDATA%\MinimapReviews\6.1-09c3490-r3-cli-20261230-181949`；修后证据根目录：`%LOCALAPPDATA%\MinimapReviews\6.1-09c3490-r3-postfix-20261230-182444`。两组均保留原始 `.log`、`.status` 和隔离 `src`。
+
+| 任务 | 修前首败（均退出 1） | 修后实测 |
+| --- | --- | --- |
+| R3-01 | `r3-before-cap.log` 创建 Attempt 3 并执行 1 次；`r3-before-zero.log` 在 `max_retries=0` 下经批准仍创建 Attempt 2 | `r3-after-cap.log`、`r3-after-zero.log` 均退出 0；批准后仍返回 `RUN_RETRY_NOT_ALLOWED`，新建 Attempt、许可和执行均 0 |
+| R3-02 | `r3-before-during.log`、`r3-before-auto-pre-permit.log`、`r3-before-auto-post-permit.log` 在等待中入账后仍新增执行和子进程 | `r3-after-during.log`、`r3-after-auto-pre-adapter.log`、`r3-after-auto-pre-permit.log`、`r3-after-auto-post-permit.log` 均退出 0；预许可保持无许可，许可后无执行并转 `uncertain`；`early`、`normal`、`auto control` 退出 0 |
+| R3-03 | `r3-before-expired.log`、`r3-before-pending.log`、`r3-before-fresh.log` 在 B 同代际回队后恢复旧批准或产生两份有效批准；`r3-before-cross.log` 启动恢复后 A 领取并清限 | 前三个修后探针均退出 0：旧批准不再出现在有效集合，迟到批准返回 `RATE_LIMIT_DECISION_STALE`，新批准至多一份并可消费。`r3-after-cross.log` 中 A 已被 `RATE_LIMIT_EXHAUSTED` 拒绝；进程仍因已登记的读模型提示偏差 `canRequestRecovery=true` 退出 1 |
+| R3-04 | `r3-before-launch-self.log`、`r3-before-auto-success.log` 先发许可却转 `uncertain`；`r3-before-launch-limited.log`、`r3-before-original-limited.log`、`r3-before-auto-limited.log` 的新限流未进入新周期 | 五个修后探针均退出 0：已有 claimed 在首次外部动作前消费一次；成功路径只执行一次；真实限流进入 revision 3 的新耗尽周期，旧批准不可再次清限；`launch-claim` 仍通过 |
+
+仓外补充事务探针 `r3-transactions.mjs` 退出 0：清限事件触发延迟 FK、真实 COMMIT 失败时旧批准和 claimed 状态不变，故障解除后只清一次；新 SQLite 连接抢先领取 A 消费批准后，已 claimed 的 B 在 cleared revision 2 周期正常启动一次。正常对照 `late`、`cool`、`budget`、`reauth`、`held unapproved` 均退出 0，历史“晚到旧周期不重复计次”和“无批准不预检”保持不变。
+
+### 12.3 逐项修复与不变式
+
+| 任务 | 状态 | 实现位置 | 修复与拒绝后保持不变的事实 |
+| --- | --- | --- | --- |
+| R3-01 | 完成 | `run-lifecycle-policy.js`、`dispatch-repository.js` | `assessFailurePolicy` 独立返回 `attemptAvailable`、次数上限、预算、副作用和最早重试时间；`retryFailedRun` 在人工批准后仍先复核次数上限，再复核退避、预算和副作用。普通批准不能扩张 `max_retries`；即使 `AUTH_FAILED` 先命中不可重试原因，达到上限仍拒绝。拒绝不新增 Attempt、策略绑定、重试事件、回执、许可或执行，原失败和历史批准保留。 |
+| R3-02 | 完成 | `dispatch-repository.js`、`mission-run-launcher.js` | Dispatch 以“每个 Run 取最后 `run.usage`、再汇总 Mission”的口径复核四项预算，并纳入 `validateRunLaunchCurrent`、`beginRunLaunch` 和已有租约的周期消费事务。预许可拒绝不发许可；许可后拒绝不执行，保留原许可并按既有 `uncertain` 处理；回执和已发生用量不丢失。另一个 `turns` 维度同样在最后边界生效。 |
+| R3-03 | 完成 | `provider-rate-limit-state.js`、`dispatch-repository.js` | 恢复申请固化当前等待转换事件（claim、release、expire、rate-limit requeue）的序号和 ID；续租不产生该事件。审批、查询、guard 和消费共用同一绑定，claimed→queued 同代际回队后旧批准永久不再匹配，历史仍可读取；原耗尽决定也必须由仍在等待的绑定 Run 支持。新申请可重新取得唯一有效批准。 |
+| R3-04 | 完成 | `dispatch-repository.js`、`mission-run-launcher.js` | queued Run 继续由 claim 原子消费；已 claimed 的 Run 在接触凭证/Adapter preflight 前执行原子复核与一次清限，`beginRunLaunch` 内再次保证不可绕过。并发只有一个事务写入 `cleared`，输家重读当前事实。旧批准消费后新周期首次真实限流按 `maxAttempts=1` 再次耗尽。 |
+
+### 12.4 R3 跨入口自审
+
+| 共同规则 | 入口与最终检查位置 | 正常与拒绝证据；拒绝后保持 |
+| --- | --- | --- |
+| Retry 硬条件不能被普通批准扩张 | `assessFailurePolicy` 独立计算；`retryFailedRun` 锁内复核当前 Plan、次数、退避、预算、副作用和精确决定；`retryRun` 只做受信上下文与命令封装 | `r3-01`：`max_retries=0/1`、额度内 AUTH、满额 AUTH、5 秒退避 T−1/T、同键回放与异键竞争；S29 原断言继续通过。拒绝时 Run、Attempt、回执和执行计数不变。 |
+| 预算最终检查覆盖手动、自动和直接入口 | Launcher 预检、每个异步等待后和 `execute` 前调用 `validateRunLaunchCurrent`；`beginRunLaunch` 发许可在同一事务复核；Scheduler 只走 Launcher | `r3-02`：手动 early/normal/during、自动 pre-adapter/pre-permit/post-permit/control、直接 `beginRunLaunch` 和 Mission `turns` 维度。等待期间用量提交后无新增许可或子进程；许可已存在时不伪造停止。 |
+| Provider 批准绑定可识别的等待状态 | 申请写入等待事件标识；`resolveHumanDecision`、列表/guard、claim、`consumeProviderRateLimitRecoveryForLaunch`、`beginRunLaunch` 共用匹配；普通读取不消费 | `r3-03` 与仓外 expired/pending/fresh/live/cross：续租保持批准；回队、释放、取消和代际变化使旧批准失效；事务失败回滚后再恢复只写一次；跨项目不能继承旧批准。 |
+| 新周期只消费一次且旧回调只对账 | queued 入口为 `claimRunLease`；已有 claimed 入口为 Launcher 首次外部动作与 `beginRunLaunch`；写锁内追加 clean revision，`deferRateLimitedRun` 按固化周期判定迟到结果 | `r3-04` 与 `r3-transactions`：两种批准来源、手动/自动、另一连接抢先领取、直接 begin、COMMIT 失败和重开。成功仅清一次并执行一次；新限流进入 revision 3 新周期；旧批准不再可清限。 |
+
+上述共享规则分别落在生命周期策略、Dispatch 写事务、Provider 事实读取和 Launcher 外部边界；没有把异步等待放入 SQLite 写事务。R3-01 与 R3-02 共用同一批准 Plan/累计用量事实；R3-03 与 R3-04 共用 Provider revision、等待状态标识和有效决定读取。
+
+### 12.5 最终专项结果
+
+按产品负责人要求，只执行受影响专项和跨模块组合；以下均是不含全量的限定运行，全部记录 `complete_registry_run=false`：
+
+1. 仓内单例：`r3-01` 18.3 s、`r3-02` 134.8 s、`r3-03` 56.3 s、`r3-04` 94.4 s，均退出 0；对应 `r3-01.log`、`r3-02-final2.log`、`r3-03-final.log`、`r3-04-final2.log`。保留首轮用例夹具错误 `r3-02.log/.status`（Plan 预算未随 Workstream 收窄）和 `r3-02-retry.log/.status`（turns 逻辑额度不允许 Test Retry）、`r3-03.log/.status`（null-prototype 断言）等测试修正记录，不计产品通过。
+2. 历史失败点：`r1-01` 79.2 s、`r1-02` 45.3 s、`r1-03` 40.1 s、`r1-04` 0.5 s、`r2-01` 52.7 s、`r2-02` 40.9 s、`r2-03` 32.0 s，全部退出 0；日志为同名 `*-final.log`。
+3. `npm.cmd test -- --suite=S46`（退出 0）：选择/通过/失败/跳过/漏跑/超时 `1/1/0/0/0/0`，注册 46 中 45 套不在范围；实际 25 条输出全部通过，S46 用时 763,604.085 ms，运行器墙钟 763,860.306 ms。日志：`...\6.1-09c3490-r3-postfix-20261230-182444\s46-final.log`；summary：`%TEMP%\minimap-test-runner\run-20261230104230465-24104-22758644\summary.json`。
+4. `npm.cmd test -- --suite=S27,S28,S29,S31`（退出 0）：`selected/passed=4/4`，失败、跳过、漏跑、超时均 0；实际输出 S27/S28/S29/S31 为 8/22/8/19 条，运行器墙钟 59,776.152 ms，套件合计 59,275.474 ms。日志：`...\related-s27-s28-s29-s31.log`；summary：`%TEMP%\minimap-test-runner\run-20261230104121948-45032-60dca99b\summary.json`。
+5. `npm.cmd run verify:persistence`（退出 0，1.59 s）：v11 恢复、完整性/外键、v11→v12 升级、重复迁移与摘要一致均通过；日志：`...\verify-persistence.log`。
+6. **全量回归未执行（产品负责人明确要求 R3 只跑专项，禁止启动、排队、委托或拆批覆盖全部套件）。** 不得引用 R1 46/46 或 R2 非全量记录抵扣 R3；阶段最终验收仍需架构师在固定 `59cab93` 独立完成全量。
+
+### 12.6 未验证项、可延期项与交付状态
+
+- 可延期改进保持原登记：列表 `canRequestRecovery` 对“已过期但尚未回队”的 claimed 提示仍可能为 true，写入端实际正确返回 `PROVIDER_RATE_LIMIT_RUN_NOT_WAITING`；`cross` 修后退出 1 仅由该提示导致，核心 R3-03 的领取/清限已被阻止。由调度读模型维护方接入该列表前复查。S05 Windows 临时目录清理偶发项继续跟踪，均不纳入 R3 必修。
+- 真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台和跨主机恢复未验证；生产 Adapter 仍为空、verifier 仍为 null，自动调度生产装配保持关闭。
+- 交付状态：**R3-01～R3-04 已完成实现、仓内回归、自审、受影响专项和跨模块验证，等待架构师在固定 `59cab93` 独立复验；未推送、未合并，不代勾验收，不进入下一阶段。**

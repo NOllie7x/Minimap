@@ -1,6 +1,6 @@
 # ADR-0008：顶层调度、Run Supervisor 与 Provider 限流事实
 
-> 状态：§6.1 已实施；第二次独立复验后的 R2 返修已完成实施者专项自测，待架构师独立复验
+> 状态：§6.1 已实施；第三次独立复验后的 R3 返修已完成实施者专项自测，待架构师独立复验；全量回归按产品负责人要求未执行
 > 日期：2026-12-30
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`；Schema v12，无新增迁移
 > 关联：[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §6.1、[ADR-0002](0002-incremental-persistence.md)、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)、[ADR-0005](0005-mission-planning-command-authority.md)、[ADR-0006](0006-run-lifecycle-and-recovery.md)、[ADR-0007](0007-worktree-manager.md)
@@ -138,3 +138,14 @@ Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证
 - Retry 始终独立复核逻辑累计与 Mission 剩余预算、外部副作用证明、当前批准 Plan/策略、精确人工决定、并发和有效执行策略。人工 `retry` 可处理有额度时的认证失败等人工原因，但不能增加预算或证明外部副作用已停止。
 - Launcher 在 Adapter 预检前固化受信 Provider 周期 revision，`deferRateLimitedRun` 在写事务内区分旧周期迟到与新周期真实失败。旧返回只与当前 Lease 对账；同周期并发不重复计次，clear 后新请求会建立新周期。
 - recovery Decision 的创建、批准和 provider guard/claim 消费共享当前等待资格检查；approved 过期或绑定 Run 取消后不再产生新授权，也不阻塞新的合格申请。同键历史回放仍返回原批准，但不被当作新的消费授权。
+
+## R3 第三次独立复验后的返修
+
+第三次独立复验确认：普通人工批准仍可越过 `max_retries`，异步等待期间提交的累计用量未进入最后启动检查，同代际回队会让旧恢复批准重新匹配，以及已有 claimed 的 Launcher 能在未切换 Provider 周期时进入 Adapter。R3 在既有模块边界内统一最终事实与写入时点：
+
+- 生命周期策略独立返回次数、退避、预算和副作用硬条件；Dispatch 的 Retry 写事务在消费人工决定后仍逐项复核。人工批准可以解除额度内的 `AUTH_FAILED` 等非自动重试原因，但不能增加 `max_retries`、绕过退避/预算/副作用或扩张当前批准策略。拒绝时不创建 Attempt、策略绑定、回执、许可或执行。
+- Dispatch 以“每个 Run 取最后 `run.usage`、再汇总 Mission”的统一口径复核四项预算。`validateRunLaunchCurrent` 在预检、异步返回、发许可前后及 `execute` 前调用；`beginRunLaunch` 在同一写事务再次复核。预许可拒绝不发许可，许可后拒绝不启动进程并沿用 `uncertain` 协议，已发生的用量和停止证据不回滚。
+- recovery Decision 的申请把当前等待转换事件（claim、release、expire、rate-limit requeue）作为持久标识写入受信上下文；续租不产生该事件。批准、查询、guard、领取和消费共同比较同一标识与当前 queued/有效 claimed 状态，因此同代际回队后旧批准永久失效，历史回放仍可读取但不能产生新效果。原耗尽决定也必须由仍在等待的绑定 Run 支持。
+- queued Run 仍由 `claimRunLease` 原子消费批准并清限一次。已有 claimed 的 Run 在接触凭证或 Adapter preflight 前由 Launcher 执行原子复核与消费；`beginRunLaunch` 内再次检查，防止绕过。并发只有一个事务追加 cleared，输家重读当前事实。消费后 Adapter 首次真实限流属于新周期，按当前 `maxAttempts` 重新计次；普通读取、候选评估和历史回放不消费。
+
+R3 保持 Schema v12，无新增迁移；所有状态仍落既有不可变 `run_events`、`execution_commands` 与 `human_decisions`。CLI 自测使用本地 Adapter 替身、隔离 Git/SQLite、受控时钟、延迟外键 COMMIT 失败和独立连接；不等同于架构师独立复验或产品验收。
