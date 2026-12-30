@@ -2778,6 +2778,62 @@ async function r1LaunchFinalGuardsAcrossAsyncWaits() {
     }
   }
 
+  {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    const entered = gate();
+    const release = gate();
+    let hooks = 0;
+    let setup;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-manual-post-permit',
+        clock: clock.clock,
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async () => {
+            hooks += 1;
+          }
+        }
+      });
+      const manager = pausedManager(setup, 'post-permit', entered, release);
+      const { launcher, supervisor } = createGuardedAutomation(
+        setup, manager, 'unused-manual-scheduler'
+      );
+      const created = await setup.createRun(setup.taskByKey('A'));
+      const prepared = await setup.prepareRun(created);
+      await setup.enqueueRun(created, prepared.version);
+      const claimed = await setup.claimRun(created);
+      const launch = launcher.launch(createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      }), {
+        runId: created.runId,
+        expectedGeneration: claimed.generation,
+        idempotencyKey: 'r1-manual-post-permit-launch'
+      });
+      await withDeadline(entered.promise, 'manual post-permit pause');
+      narrowProfile(setup);
+      release.open();
+      const result = await withDeadline(launch, 'manual launch settlement');
+      assert.equal(hooks, 1);
+      assert.equal(result.dispatchStatus, 'uncertain');
+      assert.equal(setup.adapterCounter.calls, 0);
+      assert.equal(setup.adapterCounter.observations.length, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, created.runId).n, 1);
+      supervisor.stop();
+    } finally {
+      release.open();
+      if (setup) await setup.cleanup();
+    }
+  }
+
   for (const mode of ['cancel', 'expired', 'profile']) {
     const clock = createControllableClock('2026-12-27T12:00:00.000Z');
     const entered = gate();
