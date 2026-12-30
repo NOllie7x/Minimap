@@ -19,6 +19,10 @@ import {
 } from './mission-run-launcher.js';
 import { createMissionRunLifecycleService } from './mission-run-lifecycle-service.js';
 import { createMissionRunRecoveryService } from './mission-run-recovery.js';
+import { createMissionScheduler } from './mission-scheduler.js';
+import {
+  createRunSupervisor, evaluateRunSchedulerActivation
+} from './run-supervisor.js';
 import { createGitWorkspaceObserver } from './git-workspace-observer.js';
 import { createWorktreeManager } from './worktree-manager.js';
 import { createIntegrationManager } from './integration-manager.js';
@@ -81,6 +85,14 @@ const SESSION_COOKIE_SECURE = process.env.MINIMAP_SESSION_COOKIE_SECURE === unde
   : booleanEnv('MINIMAP_SESSION_COOKIE_SECURE', true);
 const RATE_LIMIT_REQUESTS = integerEnv('MINIMAP_RATE_LIMIT_REQUESTS', 600, 0, 1000000);
 const RATE_LIMIT_WINDOW_SECONDS = integerEnv('MINIMAP_RATE_LIMIT_WINDOW_SECONDS', 60, 1, 86400);
+const RUN_SCHEDULER_ENABLED = booleanEnv('MINIMAP_RUN_SCHEDULER_ENABLED', false);
+const RUN_SCHEDULER_SCAN_INTERVAL_MS = integerEnv(
+  'MINIMAP_RUN_SCHEDULER_SCAN_INTERVAL_MS', 1000, 100, 3600000
+);
+const RUN_SCHEDULER_HEARTBEAT_INTERVAL_MS = integerEnv(
+  'MINIMAP_RUN_SCHEDULER_HEARTBEAT_INTERVAL_MS', 5000, 0, 3600000
+);
+const PRODUCTION_MISSION_RUN_VERIFIER = null;
 const ALLOWED_ORIGINS = new Set(String(process.env.MINIMAP_ALLOWED_ORIGINS || '').split(',').map((item) => item.trim()).filter(Boolean));
 const ALLOW_INSECURE_BIND = booleanEnv('MINIMAP_ALLOW_INSECURE_BIND', false);
 const ENABLE_HSTS = booleanEnv('MINIMAP_ENABLE_HSTS', false);
@@ -152,6 +164,8 @@ let repository;
 let missionRunLauncher;
 let missionRunLifecycleService;
 let missionRunRecoveryService;
+let missionRunScheduler;
+let runSupervisor;
 let missionGovernanceService;
 let worktreeManager;
 let integrationManager;
@@ -178,6 +192,10 @@ function actor(req) {
   if (req.authSubject) return req.authSubject;
   if (AUTH_MODE === 'trusted-header') return String(req.headers[TRUSTED_SUBJECT_HEADER] || '');
   return String(req.headers['x-minimap-actor'] || 'local-dev');
+}
+
+function wakeRunSupervisor() {
+  if (runSupervisor?.status().running) runSupervisor.wake();
 }
 function decodeBase64UrlJson(value) {
   if (typeof value !== 'string' || !value || value.length > 10000) throw new Error('invalid JWT segment');
@@ -558,7 +576,7 @@ async function loadState() {
     repository,
     runtimeMatrix,
     launcher: missionRunLauncher,
-    verifier: null,
+    verifier: PRODUCTION_MISSION_RUN_VERIFIER,
     worktreeManager,
     integrationManager
   });
@@ -572,9 +590,31 @@ async function loadState() {
     managedRoots: [WORKTREE_ROOT],
     hostIdentity: os.hostname()
   });
-  await worktreeManager.recoverOnStartup();
-  await integrationManager.recoverOnStartup();
-  await missionRunRecoveryService.recoverOnStartup();
+  missionRunScheduler = createMissionScheduler({
+    repository,
+    lifecycle: missionRunLifecycleService,
+    launcher: missionRunLauncher
+  });
+  runSupervisor = createRunSupervisor({
+    scheduler: missionRunScheduler,
+    worktreeManager,
+    integrationManager,
+    runRecoveryService: missionRunRecoveryService,
+    scanIntervalMs: RUN_SCHEDULER_SCAN_INTERVAL_MS,
+    heartbeatIntervalMs: RUN_SCHEDULER_HEARTBEAT_INTERVAL_MS
+  });
+  // Worktree → Integration → Run recovery must finish before any scheduling.
+  await runSupervisor.recoverOnStartup();
+  // Fail closed until both a reviewed Adapter and independent verifier are
+  // explicitly registered in this server-owned assembly.
+  const schedulerActivation = evaluateRunSchedulerActivation({
+    requested: RUN_SCHEDULER_ENABLED,
+    adapters: productionAdapters,
+    verifier: PRODUCTION_MISSION_RUN_VERIFIER
+  });
+  if (schedulerActivation.allowed) {
+    runSupervisor.start();
+  }
   const projectRows = database.prepare('SELECT * FROM projects ORDER BY prefix').all();
   if (!projectRows.length && existsSync(LEGACY_DATA_FILE)) {
     state = normalizeLegacy(JSON.parse(await readFile(LEGACY_DATA_FILE, 'utf8')));
@@ -1361,6 +1401,7 @@ async function route(req, res) {
         }
         throw caught;
       }
+      wakeRunSupervisor();
       return send(res,200,{result,request_id:res.requestId});
     }
     const missionRunLifecycleStatusMatch =
@@ -1934,6 +1975,7 @@ async function route(req, res) {
           missionGovernanceService, missionContext, commandInput
         );
         hydrateStateOrThrow();
+        wakeRunSupervisor();
         return send(res, 200, { result, request_id: res.requestId });
       }
       return error(res, 405, 'METHOD_NOT_ALLOWED', 'Mission 路径不支持该方法');

@@ -17,11 +17,12 @@ const RESERVED_WORKER_EVENT_TYPES = new Set([
   'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved',
   'run.worktree_ready', 'run.read_only_access_bound', 'run.workspace_snapshot_recorded',
   'run.workspace_snapshot_verified', 'run.workspace_observation_recorded',
-  'run.workspace_snapshot_failed', 'worktree.cleaned'
+  'run.workspace_snapshot_failed', 'worktree.cleaned',
+  'scheduler.provider_rate_limit'
 ]);
 
-function fail(status, code, message) {
-  throw Object.assign(new Error(message), { status, code });
+function fail(status, code, message, details = {}) {
+  throw Object.assign(new Error(message), { status, code, details });
 }
 
 function invalid(message) {

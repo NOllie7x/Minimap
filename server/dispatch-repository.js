@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import {
   canonicalJson, isJsonObject, normalizeStrictPermissionScope
 } from './mission-domain.js';
-import { PLAN_VALIDATOR_VERSION } from './mission-plan-validator.js';
+import {
+  ACTIVE_MISSION_STATES, PLAN_VALIDATOR_VERSION
+} from './mission-plan-validator.js';
 import {
   authorizeFileAccess, authorizeTool, validateRelativeAgentPath
 } from './security-policy.js';
@@ -10,6 +12,17 @@ import {
   acceptanceEvidenceProblem, assessFailurePolicy, digestJson, resolveRequiredArtifact,
   verificationArtifactSetDigest, verifyBoundExecutionPolicy
 } from './run-lifecycle-policy.js';
+import { rateLimitDelaySeconds } from './scheduler-policy.js';
+
+const PROVIDER_RATE_LIMIT_EVENT = 'scheduler.provider_rate_limit';
+const ELIGIBILITY_ERROR_CODES = new Set([
+  'MISSION_NOT_READY', 'WORKSPACE_REQUIRED', 'READ_ONLY_REQUIRED',
+  'RUN_PROFILE_CHANGED', 'RUN_PLAN_NOT_APPROVED', 'TASK_UNAVAILABLE',
+  'PROJECT_ACTIVE_MISSION_CONFLICT', 'DISPATCH_CONFLICT',
+  'MISSION_CONCURRENCY_LIMIT', 'PLAN_CONCURRENCY_LIMIT',
+  'WORKSTREAM_SERIAL_CONFLICT', 'PROVIDER_RATE_LIMITED',
+  'RATE_LIMIT_EXHAUSTED'
+]);
 
 // Trust boundary: actor is the authenticated principal supplied by the service.
 // A command returns only after COMMIT. The launch permit is never persisted.
@@ -17,7 +30,7 @@ export function createDispatchRepository({
   db, currentTime, runTransaction, scope, requireRun, text, integer, fail, generatedId,
   createAgentRun, appendRunEvent, createArtifact, getApprovedMissionPlan
 }) {
-  const conflict = (code, message) => fail(409, code, message);
+  const conflict = (code, message, details = {}) => fail(409, code, message, details);
   const invalid = message => fail(400, 'INVALID_DISPATCH', message);
   function taskRow(ids, taskId) {
     return taskId ? db.prepare(`SELECT * FROM tasks
@@ -178,10 +191,172 @@ export function createDispatchRepository({
     }
   }
 
-  function checkEligibility(run, reserveSlot = false) {
+  function occupiedSlots(run) {
+    return db.prepare(`SELECT a.id,a.task_id,a.run_type,a.state,a.logical_run_key,
+        d.status AS dispatch_status
+      FROM agent_runs a LEFT JOIN run_dispatches d ON d.run_id=a.id
+      WHERE a.project_id=? AND a.mission_id=? AND a.id<>?
+        AND (
+          d.status IN ('claimed','starting','running','uncertain')
+          OR (
+            d.run_id IS NULL
+            AND a.state NOT IN ('pending','completed','failed','cancelled')
+          )
+        )
+      ORDER BY a.created_at,a.id`).all(run.project_id, run.mission_id, run.id);
+  }
+
+  function providerRateLimitState(provider) {
+    const rows = db.prepare(`SELECT payload_json FROM run_events
+      WHERE type=? AND json_extract(payload_json,'$.provider')=?
+      ORDER BY created_at,id`).all(PROVIDER_RATE_LIMIT_EVENT, provider);
+    let latest = null;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.payload_json);
+        if (!Number.isSafeInteger(parsed?.revision) || parsed.revision < 1) continue;
+        if (!latest || parsed.revision > latest.revision) latest = parsed;
+      } catch {
+        // Corrupt limit evidence never clears a provider restriction.
+      }
+    }
+    return latest;
+  }
+
+  function appendProviderRateLimitState(input, run, state) {
+    const event = appendRunEvent({
+      projectId: run.project_id,
+      missionId: run.mission_id,
+      runId: run.id,
+      source: 'server',
+      type: PROVIDER_RATE_LIMIT_EVENT,
+      summary: state.status === 'exhausted'
+        ? 'Provider 限流自动重试额度已耗尽'
+        : state.status === 'cleared'
+          ? 'Provider 限流限制已解除'
+          : '记录 Provider 限流冷却窗口',
+      payload: { ...state, actor: input.actor },
+      requestId: input.requestId
+    });
+    return { ...state, eventId: event.id };
+  }
+
+  function providerRateLimitGuard(run, now, stage) {
+    const state = providerRateLimitState(run.provider);
+    if (!state || state.status === 'cleared') return null;
+    if (state.status === 'cooldown') {
+      if (!state.blockedUntil || Date.parse(state.blockedUntil) > Date.parse(now)) {
+        fail(429, 'PROVIDER_RATE_LIMITED', 'Provider 正在限流冷却窗口内', {
+          source: 'provider_rate_limit_guard',
+          stage,
+          provider: run.provider,
+          blockedUntil: state.blockedUntil ?? null,
+          failureCount: state.failureCount ?? null,
+          maxAttempts: state.maxAttempts ?? null,
+          revision: state.revision
+        });
+      }
+      return null;
+    }
+    if (state.status === 'exhausted') {
+      const decision = state.decisionId
+        ? db.prepare(`SELECT id,project_id,mission_id,plan_id,task_id,run_id,
+              status,context_json,resolution_json
+            FROM human_decisions WHERE id=? AND type='clarification'`).get(
+            state.decisionId)
+        : null;
+      let decisionContext = null;
+      if (decision?.context_json) {
+        try { decisionContext = JSON.parse(decision.context_json); }
+        catch { decisionContext = null; }
+      }
+      let resolution = null;
+      if (decision?.resolution_json) {
+        try { resolution = JSON.parse(decision.resolution_json); }
+        catch { resolution = null; }
+      }
+      const bindingMatches = decision
+        && decision.project_id === state.projectId
+        && decision.mission_id === state.missionId
+        && decision.plan_id === state.planId
+        && decision.task_id === state.taskId
+        && decision.run_id === state.runId
+        && decisionContext?.kind === 'provider_rate_limit_exhausted'
+        && decisionContext?.provider === run.provider
+        && decisionContext?.generation === state.generation;
+      if (bindingMatches && decision.status === 'approved'
+          && resolution?.action === 'retry') {
+        return { state, reason: 'manual_retry_authorized', decisionId: decision.id };
+      }
+      fail(429, 'RATE_LIMIT_EXHAUSTED', 'Provider 限流自动重试已耗尽，需要人工批准重试', {
+        source: 'provider_rate_limit_guard',
+        stage,
+        provider: run.provider,
+        decisionId: state.decisionId ?? null,
+        decisionStatus: decision?.status ?? null,
+        decisionBindingValid: Boolean(bindingMatches),
+        failureCount: state.failureCount ?? null,
+        maxAttempts: state.maxAttempts ?? null,
+        revision: state.revision
+      });
+    }
+    fail(429, 'PROVIDER_RATE_LIMITED', 'Provider 限流状态无法确认，保守阻止领取', {
+      source: 'provider_rate_limit_guard',
+      stage,
+      provider: run.provider,
+      status: state.status
+    });
+  }
+
+  function appendClearedProviderRateLimit(input, run, current, reason, decisionId = null) {
+    if (!current || current.status === 'cleared') return current;
+    return appendProviderRateLimitState(input, run, {
+      schemaVersion: 1,
+      revision: current.revision + 1,
+      provider: run.provider,
+      status: 'cleared',
+      failureCount: 0,
+      maxAttempts: current.maxAttempts,
+      baseDelaySeconds: current.baseDelaySeconds,
+      maxDelaySeconds: current.maxDelaySeconds,
+      blockedUntil: null,
+      decisionId,
+      reason
+    });
+  }
+
+  function currentExecutionWorkstream(run) {
+    const plan = getApprovedMissionPlan(run.project_id, run.mission_id);
+    if (!plan || plan.id !== run.plan_id) {
+      conflict('RUN_PLAN_NOT_APPROVED', '来源计划已失效');
+    }
+    const task = taskRow([run.project_id, run.mission_id], run.task_id);
+    if (!task || task.source_plan_id !== plan.id) {
+      conflict('TASK_UNAVAILABLE', '执行 Task 不属于当前批准 Plan');
+    }
+    const workstream = plan.plan?.workstreams?.find(item =>
+      item?.key === task.workstream_key) || null;
+    const maxParallel = plan.plan?.max_parallel;
+    if (!workstream || !Number.isSafeInteger(maxParallel)
+        || maxParallel < 1 || maxParallel > 3
+        || typeof workstream.parallelizable !== 'boolean') {
+      conflict('RUN_PLAN_NOT_APPROVED',
+        '当前批准 Plan 缺少可用的顶层执行并发与串行标记', {
+          planId: plan.id,
+          taskId: run.task_id
+        });
+    }
+    return { plan, task, workstream, maxParallel };
+  }
+
+  function checkEligibility(run, {
+    reserveSlot = false, stage = 'queue', allowUnboundWorkspace = false
+  } = {}) {
+    const now = currentTime();
     const mission = db.prepare(`SELECT m.state, m.concurrency_limit, p.archived_at
       FROM missions m JOIN projects p ON p.id=m.project_id WHERE m.id=? AND m.project_id=?`)
       .get(run.mission_id, run.project_id);
+    if (!mission) conflict('MISSION_NOT_READY', 'Mission 或 Project 不存在');
     const allowed = {
       planner: ['planning'], reviewer: ['planning', 'awaiting_plan_approval'],
       execution: ['running'], integration: ['synthesizing'], synthesis: ['synthesizing'],
@@ -190,7 +365,9 @@ export function createDispatchRepository({
     if (mission.archived_at || !allowed[run.run_type].includes(mission.state)) {
       conflict('MISSION_NOT_READY', '项目已归档或 Mission 阶段不允许派发');
     }
-    if (run.workspace_mode !== 'read_only' && (!run.worktree_path || !run.base_commit || !run.branch)) {
+    if (!allowUnboundWorkspace
+        && run.workspace_mode !== 'read_only'
+        && (!run.worktree_path || !run.base_commit || !run.branch)) {
       conflict('WORKSPACE_REQUIRED', '派发写入任务前必须绑定独立工作区');
     }
     if (['planner', 'reviewer'].includes(run.run_type) && run.workspace_mode !== 'read_only') {
@@ -201,13 +378,25 @@ export function createDispatchRepository({
       conflict('RUN_PROFILE_CHANGED', '执行配置已更新或停用');
     }
     if (run.run_type === 'execution') {
-      const plan = getApprovedMissionPlan(run.project_id, run.mission_id);
-      if (plan?.id !== run.plan_id) conflict('RUN_PLAN_NOT_APPROVED', '来源计划已失效');
+      currentExecutionWorkstream(run);
     }
     if (run.task_id && !db.prepare(`SELECT 1 FROM tasks t WHERE t.id=? AND t.mission_id=?
           AND t.lease_owner IS NULL AND t.archived_at IS NULL AND t.state IN ('ready','in_progress')
           AND NOT EXISTS (SELECT 1 FROM task_dependencies d WHERE d.task_id=t.id AND d.resolved_at IS NULL)`)
       .get(run.task_id, run.mission_id)) conflict('TASK_UNAVAILABLE', '任务不可用或仍有旧租约');
+    const otherActiveMission = db.prepare(`SELECT id,state FROM missions
+      WHERE project_id=? AND id<>? AND state IN (${ACTIVE_MISSION_STATES.map(() => '?').join(',')})
+      ORDER BY created_at,id LIMIT 1`).get(
+      run.project_id, run.mission_id, ...ACTIVE_MISSION_STATES
+    );
+    if (otherActiveMission) {
+      conflict('PROJECT_ACTIVE_MISSION_CONFLICT', '当前 Project 已有其他活动 Mission', {
+        stage,
+        projectId: run.project_id,
+        activeMissionId: otherActiveMission.id,
+        activeMissionState: otherActiveMission.state
+      });
+    }
     // Include v10 records with no outbox. Never assume an older process has exited.
     const occupied = db.prepare(`SELECT 1 FROM agent_runs a LEFT JOIN run_dispatches d ON d.run_id=a.id
       WHERE a.mission_id=? AND a.id<>?
@@ -217,14 +406,59 @@ export function createDispatchRepository({
     if (occupied) conflict('DISPATCH_CONFLICT', '已有未结束的执行尝试');
     // The write lock spans counting and acquisition. A lost process may still
     // be running, so keep its slot until recovery confirms it has stopped.
+    let providerLimitReset = null;
     if (reserveSlot) {
-      const { used } = db.prepare(`SELECT count(*) AS used FROM agent_runs a
-        LEFT JOIN run_dispatches d ON d.run_id=a.id WHERE a.mission_id=? AND a.id<>?
-        AND (d.status IN ('claimed','starting','running','uncertain')
-          OR (d.run_id IS NULL AND a.state NOT IN ('pending','completed','failed','cancelled')))`)
-        .get(run.mission_id, run.id);
-      if (used >= mission.concurrency_limit) conflict('MISSION_CONCURRENCY_LIMIT', 'Mission 并发名额已满');
+      const slots = occupiedSlots(run);
+      if (slots.length >= mission.concurrency_limit) {
+        conflict('MISSION_CONCURRENCY_LIMIT', 'Mission 并发名额已满', {
+          stage,
+          limitKind: 'mission',
+          limit: mission.concurrency_limit,
+          used: slots.length
+        });
+      }
+      if (run.run_type === 'execution') {
+        const { plan, workstream, maxParallel } = currentExecutionWorkstream(run);
+        const activeExecutions = slots.filter(slot => slot.run_type === 'execution');
+        const activeWorkstreams = activeExecutions.map(slot => {
+          const task = taskRow([run.project_id, run.mission_id], slot.task_id);
+          return plan.plan.workstreams.find(item =>
+            item?.key === task?.workstream_key) || null;
+        });
+        const serialConflict = activeExecutions.length > 0 && (
+          workstream.parallelizable === false
+          || activeWorkstreams.some(item => !item || item.parallelizable === false)
+        );
+        if (serialConflict) {
+          conflict('WORKSTREAM_SERIAL_CONFLICT', '不可并行的 Workstream 独占执行名额', {
+            stage,
+            limitKind: 'workstream_serial',
+            activeExecutionIds: activeExecutions.map(item => item.id),
+            candidateTaskId: run.task_id,
+            blockedByTaskIds: activeExecutions.some((slot, index) =>
+              !activeWorkstreams[index]
+                || activeWorkstreams[index].parallelizable === false)
+              ? activeExecutions
+                .filter((slot, index) => !activeWorkstreams[index]
+                  || activeWorkstreams[index].parallelizable === false)
+                .map(slot => slot.task_id)
+              : [],
+            parallelizable: workstream.parallelizable
+          });
+        }
+        if (activeExecutions.length >= maxParallel) {
+          conflict('PLAN_CONCURRENCY_LIMIT', '当前批准 Plan 的并发名额已满', {
+            stage,
+            limitKind: 'plan',
+            limit: maxParallel,
+            used: activeExecutions.length,
+            planId: plan.id
+          });
+        }
+      }
+      providerLimitReset = providerRateLimitGuard(run, now, stage);
     }
+    return { providerLimitReset };
   }
 
   function emit(input, type, summary, payload) {
@@ -416,7 +650,7 @@ export function createDispatchRepository({
         run.version !== integer(input.expectedVersion,'expectedVersion')) {
       conflict('DISPATCH_CONFLICT', 'Run 已派发或版本不匹配');
     }
-    checkEligibility(run);
+    checkEligibility(run, { stage: 'enqueue' });
     const receipt = change(row, {state:'dispatching'}, 'queued');
     const inserted = db.prepare(`INSERT INTO run_dispatches
       (run_id, project_id, mission_id, logical_run_key, status, created_at, updated_at)
@@ -464,12 +698,25 @@ export function createDispatchRepository({
     if (dispatch?.status !== 'queued' || run.state !== 'dispatching' || run.lease_owner) {
       conflict('DISPATCH_NOT_QUEUED', 'Run 不在待领取队列');
     }
-    checkEligibility(run, true);
+    const eligibility = checkEligibility(run, { reserveSlot: true, stage: 'claim' });
     if (run.lease_generation >= Number.MAX_SAFE_INTEGER) conflict('RUN_LEASE_EXHAUSTED', '租约代际已达上限');
     const receipt = change(row, { lease_owner:input.actor, worker_id:input.actor,
       lease_expires_at:expiry(now,input), lease_generation:run.lease_generation+1, last_heartbeat_at:now }, 'claimed');
+    if (eligibility.providerLimitReset) {
+      appendClearedProviderRateLimit(
+        input, run, eligibility.providerLimitReset.state,
+        eligibility.providerLimitReset.reason,
+        eligibility.providerLimitReset.decisionId
+      );
+    }
     emit(input, 'run.lease_claimed', '已领取执行租约', {generation:receipt.generation});
-    return receipt;
+    return {
+      ...receipt,
+      ...(eligibility.providerLimitReset ? {
+        rateLimitReset: true,
+        rateLimitDecisionId: eligibility.providerLimitReset.decisionId
+      } : {})
+    };
   });
 
   const fenced = 'runId expectedGeneration';
@@ -667,10 +914,146 @@ export function createDispatchRepository({
 
   const beginRunLaunch = command('launch', fenced, (input,row) => {
     assertLease(input,row,['claimed']);
-    checkEligibility(row.run, true);
+    checkEligibility(row.run, { reserveSlot: true, stage: 'launch' });
     const receipt = change(row,{state:'dispatching'},'starting');
     emit(input,'run.launch_requested','已记录启动意图，尚未确认进程启动',{generation:receipt.generation});
     return receipt;
+  });
+
+  const deferRateLimitedRun = command('rate-limit-defer',
+    fenced+' baseDelaySeconds maxDelaySeconds maxAttempts failureCode failureSummary',
+    (input, row) => {
+      assertLease(input, row, ['claimed']);
+      checkEligibility(row.run, { stage: 'rate-limit-defer' });
+      const baseDelaySeconds = integer(
+        input.baseDelaySeconds, 'baseDelaySeconds', 1, 86400
+      );
+      const maxDelaySeconds = integer(
+        input.maxDelaySeconds, 'maxDelaySeconds', baseDelaySeconds, 86400
+      );
+      const maxAttempts = integer(input.maxAttempts, 'maxAttempts', 1, 32);
+      const policy = { baseDelaySeconds, maxDelaySeconds, maxAttempts };
+      const previous = providerRateLimitState(row.run.provider);
+      const priorCount = previous?.status === 'cleared'
+        ? 0 : Number(previous?.failureCount ?? 0);
+      const failureCount = Math.min(32, priorCount + 1);
+      const exhausted = failureCount >= maxAttempts;
+      const delaySeconds = exhausted
+        ? null : rateLimitDelaySeconds(failureCount, policy);
+      const blockedUntil = exhausted
+        ? null
+        : new Date(Date.parse(row.now) + delaySeconds * 1000).toISOString();
+      const revision = (Number.isSafeInteger(previous?.revision)
+        ? previous.revision : 0) + 1;
+      let decisionId = null;
+      if (exhausted) {
+        decisionId = generatedId('decision');
+        const decisionContext = {
+          kind: 'provider_rate_limit_exhausted',
+          provider: row.run.provider,
+          runId: row.run.id,
+          attempt: row.run.attempt,
+          generation: row.run.lease_generation,
+          failureCount,
+          maxAttempts,
+          policy,
+          failureCode: text(input.failureCode, 'failureCode', 128),
+          failureSummary: text(input.failureSummary, 'failureSummary', 1024),
+          manualAction: '以 outcome=approved 和 resolution.action=retry 显式授权新的自动重试周期'
+        };
+        const inserted = db.prepare(`INSERT INTO human_decisions
+          (id,project_id,mission_id,plan_id,task_id,run_id,type,status,title,question,
+           context_json,options_json,risk_level,requested_by,requested_at)
+          VALUES (?,?,?,?,?,?,'clarification','pending',?,?,?,?, 'low','system:scheduler',?)`).run(
+          decisionId, row.run.project_id, row.run.mission_id, row.run.plan_id,
+          row.run.task_id, row.run.id,
+          'Provider 限流自动重试已耗尽',
+          '请核查 Provider 限流状态，并决定是否授权新的重试周期。',
+          canonicalJson(decisionContext),
+          canonicalJson([
+            { action: 'retry', label: '授权新的有界重试周期' },
+            { action: 'abort', label: '保持排队且不重试' }
+          ]),
+          row.now
+        );
+        if (inserted.changes !== 1) {
+          conflict('RATE_LIMIT_DECISION_FAILED', '无法记录限流耗尽的人工决定');
+        }
+        appendRunEvent({
+          projectId: row.run.project_id, missionId: row.run.mission_id,
+          runId: row.run.id, source: 'server',
+          type: 'human_decision.requested',
+          summary: '记录 Provider 限流耗尽的人工决定',
+          payload: {
+            decisionId, type: 'clarification', status: 'pending',
+            generation: row.run.lease_generation,
+            kind: 'provider_rate_limit_exhausted'
+          },
+          requestId: input.requestId
+        });
+      }
+      const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+      const state = {
+        schemaVersion: 1,
+        revision,
+        provider: row.run.provider,
+        status: exhausted ? 'exhausted' : 'cooldown',
+        failureCount,
+        maxAttempts,
+        baseDelaySeconds,
+        maxDelaySeconds,
+        blockedUntil,
+        decisionId,
+        reason: 'adapter_preflight_rate_limited',
+        runId: row.run.id,
+        projectId: row.run.project_id,
+        missionId: row.run.mission_id,
+        planId: row.run.plan_id,
+        taskId: row.run.task_id,
+        attempt: row.run.attempt,
+        generation: row.run.lease_generation,
+        failureCode: text(input.failureCode, 'failureCode', 128),
+        failureSummary: text(input.failureSummary, 'failureSummary', 1024)
+      };
+      const persisted = appendProviderRateLimitState(input, row.run, state);
+      emit(input, 'run.rate_limited', exhausted
+        ? 'Provider 限流自动重试耗尽，Run 保留排队并等待人工决定'
+        : 'Adapter 预检触发限流，Run 回队并持久化冷却窗口', {
+        generation: receipt.generation,
+        rateLimit: persisted
+      });
+      return {
+        ...receipt,
+        rateLimited: true,
+        queued: true,
+        decisionId,
+        rateLimit: persisted
+      };
+    });
+
+  const requeueProviderBlockedClaim = command('rate-limit-requeue', fenced, (input, row) => {
+    assertLease(input, row, ['claimed']);
+    checkEligibility(row.run, { stage: 'rate-limit-requeue' });
+    const state = providerRateLimitState(row.run.provider);
+    if (!state || state.status === 'cleared'
+        || (state.status === 'cooldown'
+          && state.blockedUntil
+          && Date.parse(state.blockedUntil) <= Date.parse(row.now))) {
+      conflict('PROVIDER_RATE_LIMITED', 'Provider 已不在阻止当前领取的状态');
+    }
+    const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+    emit(input, 'run.rate_limited', 'Provider 限制仍有效，未发许可的领取已回队', {
+      generation: receipt.generation,
+      rateLimit: state,
+      incremented: false
+    });
+    return {
+      ...receipt,
+      rateLimited: true,
+      queued: true,
+      decisionId: state.decisionId ?? null,
+      rateLimit: state
+    };
   });
 
   const bindRunRuntimeIdentity = command('identity',
@@ -720,6 +1103,13 @@ export function createDispatchRepository({
       executor_session_id:row.run.executor_session_id ?? session,
       process_id:row.run.process_id ?? pid
     },'running');
+    const limit = providerRateLimitState(row.run.provider);
+    if (limit && limit.status === 'cooldown'
+        && (!limit.blockedUntil || Date.parse(limit.blockedUntil) <= Date.parse(row.now))) {
+      appendClearedProviderRateLimit(
+        input, row.run, limit, 'provider_execution_confirmed'
+      );
+    }
     emit(input,'run.started','执行器已确认启动',
       {generation:receipt.generation,
         processId:row.run.process_id ?? pid,sessionId:row.run.executor_session_id ?? session});
@@ -1661,18 +2051,6 @@ export function createDispatchRepository({
           && Date.parse(row.now) < Date.parse(assessment.earliestRetryAt)) {
         conflict('RUN_RETRY_BACKOFF_PENDING','尚未到达策略允许的最早重试时间');
       }
-      const mission = db.prepare(`SELECT m.concurrency_limit,p.archived_at
-        FROM missions m JOIN projects p ON p.id=m.project_id
-        WHERE m.project_id=? AND m.id=?`).get(...ids);
-      const { used } = db.prepare(`SELECT count(*) AS used FROM agent_runs a
-        LEFT JOIN run_dispatches d ON d.run_id=a.id
-        WHERE a.project_id=? AND a.mission_id=? AND a.id<>?
-          AND (d.status IN ('claimed','starting','running','uncertain')
-            OR (d.run_id IS NULL AND a.state NOT IN ('pending','completed','failed','cancelled')))`)
-        .get(...ids,previous.id);
-      if (mission.archived_at || used >= mission.concurrency_limit) {
-        conflict('MISSION_CONCURRENCY_LIMIT','Mission 当前没有可用的重试并发名额');
-      }
       if (!isJsonObject(input.run) || !isJsonObject(input.binding) || !isJsonObject(input.policy)
           || typeof input.policyDigest !== 'string'
           || ['missionId','projectId','requestId'].some(field => Object.hasOwn(input.run,field))) {
@@ -1690,6 +2068,11 @@ export function createDispatchRepository({
           || Number(created.attempt) !== Number(previous.attempt) + 1) {
         conflict('RUN_RETRY_STATE_INVALID','新 Attempt 没有保持 Task 与逻辑身份');
       }
+      checkEligibility(requireRun(ids, created.id), {
+        reserveSlot: true,
+        stage: 'retry',
+        allowUnboundWorkspace: true
+      });
       const task = taskRow(ids,created.taskId);
       const verified = verifyBoundExecutionPolicy({
         binding:input.binding,policy:input.policy,policyDigest:input.policyDigest
@@ -1880,8 +2263,24 @@ export function createDispatchRepository({
     validateRunDispatchEligibility(input) {
       const ids = scope(input,'runId');
       const run = requireRun(ids,text(input.runId,'runId'));
-      checkEligibility(run,false);
+      checkEligibility(run, { reserveSlot: true, stage: 'preflight' });
       return true;
+    },
+    assessRunDispatchEligibility(input) {
+      const ids = scope(input,'runId');
+      const run = requireRun(ids,text(input.runId,'runId'));
+      try {
+        checkEligibility(run, { reserveSlot: true, stage: 'assess' });
+        return { eligible: true, code: null, message: null, details: {} };
+      } catch (error) {
+        if (!ELIGIBILITY_ERROR_CODES.has(error?.code)) throw error;
+        return {
+          eligible: false,
+          code: error.code,
+          message: error.message,
+          details: error.details || {}
+        };
+      }
     },
     getExecutionCommandReceipt(input) {
       scope(input,'actor idempotencyKey');
@@ -1899,6 +2298,7 @@ export function createDispatchRepository({
     recordRecoveryEvent,
     listRunRecoveryRecords,
     recoverExpiredRunLeases, recoverDispatchesOnStartup, inspectRunRecovery, retireUncertainRun,
+    deferRateLimitedRun, requeueProviderBlockedClaim,
     appendWorkerEvent: input => workerWrite(input,'event',appendRunEvent),
     createWorkerArtifact: input => workerWrite(input,'artifact',createArtifact)
   };

@@ -4663,6 +4663,19 @@ export function createRepository({
     }));
   }
 
+  function listRunningMissionsForDispatch() {
+    return database.prepare(`SELECT m.id AS missionId,m.project_id AS projectId,
+        m.concurrency_limit AS concurrencyLimit,m.updated_at AS updatedAt
+      FROM missions m JOIN projects p ON p.id=m.project_id
+      WHERE m.state='running' AND p.archived_at IS NULL
+      ORDER BY m.project_id ASC,m.created_at ASC,m.id ASC`).all().map(row => ({
+      missionId: row.missionId,
+      projectId: row.projectId,
+      concurrencyLimit: Number(row.concurrencyLimit),
+      updatedAt: row.updatedAt
+    }));
+  }
+
   // Entity write methods added incrementally. Each method receives a
   // UnitOfWork so a single request can group all of its writes into one
   // transaction. SQL is hardcoded per entity; identifiers never come from
@@ -4724,6 +4737,7 @@ export function createRepository({
     expireDueHumanDecisions,
     listMissionTasks,
     listMissionTaskDependencies,
+    listRunningMissionsForDispatch,
 
     createMissionPlan,
     getMissionPlan,

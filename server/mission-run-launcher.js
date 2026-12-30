@@ -24,6 +24,7 @@ import {
 import {
   createSubagentBudgetController, evaluateSubagentPolicy
 } from './subagent-policy.js';
+import { normalizeRateLimitPolicy } from './scheduler-policy.js';
 
 const TRUSTED_CONTEXTS = new WeakSet();
 const trustedRoles = new Set(['worker', 'manager', 'admin']);
@@ -145,9 +146,11 @@ export function createMissionRunLauncher({
   worktreeManager = null,
   integrationManager = null,
   authorize = null,
-  currentTime = () => new Date().toISOString()
+  currentTime = () => new Date().toISOString(),
+  rateLimitPolicy = {}
 }) {
   if (!repository || !runtimeMatrix) throw new Error('launcher 需要 repository 与 runtimeMatrix');
+  const normalizedRateLimitPolicy = normalizeRateLimitPolicy(rateLimitPolicy);
   const adapterMap = new Map();
   for (const adapter of adapters) {
     if (!adapter || !adapter.identity || typeof adapter.execute !== 'function') {
@@ -158,6 +161,23 @@ export function createMissionRunLauncher({
     adapterMap.set(key, adapter);
   }
   const active = new Map();
+
+  async function assertAuthorized(trusted, run, stage) {
+    if (!authorize) return;
+    const allowed = await authorize({
+      actor: trusted.actor,
+      projectId: trusted.projectId,
+      missionId: trusted.missionId,
+      role: trusted.role,
+      run,
+      stage
+    });
+    if (allowed !== true) {
+      throw createRuntimeError('PERMISSION_DENIED', '服务端授权拒绝本次 Mission Run 启动', {
+        details: { stage }
+      });
+    }
+  }
 
   async function assertRunBaselineCurrent(trusted, run, stage) {
     if (!run) return;
@@ -212,18 +232,7 @@ export function createMissionRunLauncher({
         || pickRun(run, 'lease_expires_at', 'leaseExpiresAt') <= now) {
       throw createRuntimeError('RUN_LEASE_NOT_HELD', 'Run 租约已过期');
     }
-    if (authorize) {
-      const allowed = await authorize({
-        actor: trusted.actor,
-        projectId: trusted.projectId,
-        missionId: trusted.missionId,
-        role: trusted.role,
-        run
-      });
-      if (allowed !== true) {
-        throw createRuntimeError('PERMISSION_DENIED', '服务端授权拒绝本次 Mission Run 启动');
-      }
-    }
+    await assertAuthorized(trusted, run, 'pre-adapter');
     // Read-only fast check before credentials and Adapter hooks. The same
     // mutable facts are checked again under the write lock in beginRunLaunch.
     repository.validateRunDispatchEligibility({ ...ids, runId:run.id });
@@ -671,6 +680,20 @@ export function createMissionRunLauncher({
     const initialDispatch = initialRun
       ? repository.getRunDispatch({ ...ids, runId: request.runId })
       : null;
+    const priorRateLimit = repository.getExecutionCommandReceipt({
+      ...ids,
+      actor: trusted.actor,
+      idempotencyKey: request.idempotencyKey
+    });
+    if (['rate-limit-defer', 'rate-limit-requeue'].includes(priorRateLimit?.operation)) {
+      const receipt = priorRateLimit.receipt;
+      if (receipt?.runId !== request.runId
+          || receipt?.generation !== request.expectedGeneration) {
+        throw createRuntimeError('IDEMPOTENCY_KEY_CONFLICT',
+          '相同启动请求键已用于其他限流回队事实');
+      }
+      return rateLimitLaunchResult(request.runId, receipt, true);
+    }
     // Command replay is checked by the durable repository receipt before any
     // local adapter or credential work. A replay never mints another permit.
     if (initialDispatch && initialDispatch.status !== 'claimed') {
@@ -680,7 +703,28 @@ export function createMissionRunLauncher({
       }
       return replayLaunchResult(request.runId, replay);
     }
-    const plan = await preflight(trusted, request);
+    let plan;
+    try {
+      plan = await preflight(trusted, request);
+    } catch (error) {
+      if (error?.code === 'RATE_LIMITED' && initialDispatch?.status === 'claimed') {
+        const deferred = repository.deferRateLimitedRun({
+          ...launchInput,
+          baseDelaySeconds: normalizedRateLimitPolicy.baseDelaySeconds,
+          maxDelaySeconds: normalizedRateLimitPolicy.maxDelaySeconds,
+          maxAttempts: normalizedRateLimitPolicy.maxAttempts,
+          failureCode: error.code,
+          failureSummary: safeErrorMessage(error).message
+        });
+        return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
+      }
+      if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
+          && initialDispatch?.status === 'claimed') {
+        const deferred = repository.requeueProviderBlockedClaim(launchInput);
+        return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
+      }
+      throw error;
+    }
     const strictCurrent = worktreeManager
       ? await worktreeManager.verifyRunWorkspace({
         projectId:trusted.projectId,
@@ -710,8 +754,19 @@ export function createMissionRunLauncher({
     await assertRunBaselineCurrent(
       trusted, plan.run, 'pre-permit'
     );
+    await assertAuthorized(trusted, plan.run, 'pre-permit');
 
-    const permit = repository.beginRunLaunch(launchInput);
+    let permit;
+    try {
+      permit = repository.beginRunLaunch(launchInput);
+    } catch (error) {
+      if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
+          && initialDispatch?.status === 'claimed') {
+        const deferred = repository.requeueProviderBlockedClaim(launchInput);
+        return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
+      }
+      throw error;
+    }
     if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
 
     const activeKey = `${plan.run.id}\0${request.expectedGeneration}`;
@@ -1364,6 +1419,29 @@ export function createMissionRunLauncher({
       started: false,
       replayed: receipt.replayed === true,
       launchGranted: false,
+      verification: { status: 'pending', passed: false, independent: false }
+    };
+  }
+
+  function rateLimitLaunchResult(runId, receipt, replayed = false) {
+    const rateLimit = receipt?.rateLimit ?? null;
+    return {
+      runId,
+      runtimeSessionId: null,
+      processId: null,
+      processStatus: 'rate_limited',
+      exitCode: null,
+      exitSignal: null,
+      started: false,
+      replayed,
+      launchGranted: false,
+      queued: receipt?.queued === true,
+      rateLimited: true,
+      retryAt: rateLimit?.blockedUntil ?? null,
+      decisionId: receipt?.decisionId ?? null,
+      rateLimit,
+      runState: 'dispatching',
+      dispatchStatus: 'queued',
       verification: { status: 'pending', passed: false, independent: false }
     };
   }
