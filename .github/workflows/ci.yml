@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,10 +32,17 @@ jobs:
           node-version: 24
 
       - name: Verify version
+        id: node
         run: node --version
 
-      - name: Run test suite
+      - name: Run cross-platform checks
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: npm test -- "--suite=S01,S14,S18,S21,S24,S28,S29,S30,S44"
+
+      - name: Run full regression (manual only)
+        if: github.event_name == 'workflow_dispatch'
         run: npm test
 
       - name: Verify SQLite backup and restore
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: npm run verify:persistence

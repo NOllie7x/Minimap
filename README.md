@@ -257,7 +257,18 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 通过唯一注册清单按稳定 ID 运行 45 套隔离回归：原 42 套保持名称、入口、串行顺序与超时，新增运行器自测、可控时钟和工作区夹具模板隔离 3 套。默认仍完整串行；需要排查时可显式运行串行回退、白名单并行、单套/组合或保存结构化报告：
+日常开发、返修和独立复验按影响范围选择专项，并覆盖相关跨模块路径。只有产品负责人明确要求，或有重大风险且专项无法界定影响范围时，才启动完整回归。阶段最终验收和正式发布仍须取得相应的全量通过记录。
+
+[GitHub Actions](.github/workflows/ci.yml) 在推送到 `main` 和提交 PR 时，自动检查 Web 语法、API、Worker、派发一致性、Runtime Profile 与 Adapter（S24）、Mission 治理、Run 生命周期、恢复和可控时钟。Windows 和 Ubuntu 均使用 Node.js 24。即使专项失败，只要 Node.js 已就绪且作业未取消，仍会执行 SQLite 备份与还原演练。可在本地复现自动检查。
+
+```powershell
+npm.cmd test -- "--suite=S01,S14,S18,S21,S24,S28,S29,S30,S44"
+npm.cmd run verify:persistence
+```
+
+需要远端全量时，在 GitHub 的 **Actions → CI → Run workflow** 选择目标分支并手动运行。自动检查通过仅代表所列专项。远端两平台结果须分别核验，每个作业时限 120 分钟。
+
+本地不加筛选的 `npm test` 仍按[注册清单](tools/test-registry.mjs)串行运行全部 46 套。以下为全量与专项命令示例，仅带 `--suite` 的示例限定了套件范围。
 
 ```powershell
 npm.cmd test
@@ -279,7 +290,7 @@ node tools/test-evidence-record.mjs --report=C:\temp\minimap-regression.json `
 
 证据工具会拒绝失败、跳过、范围外或环境已变化的报告。工作区模板默认用只读 Git/SQLite 模板完整复制出独立可写夹具；回退命令为 `$env:MINIMAP_TEST_TEMPLATE_CACHE='0'`。需要拆分夹具成本时，可用 `$env:MINIMAP_TEST_METRICS='1'` 与 `$env:MINIMAP_TEST_METRICS_FILE=<仓外JSONL路径>` 开启测试侧观测，正式计时默认关闭。实现与原始证据见 [§6.0 测试效率报告](docs/test-efficiency-report.md)。
 
-测试使用隔离端口、临时目录、真实临时 Git 仓库和 SQLite；不连接真实模型、生产 Adapter 或外部 MCP。GitHub Actions 在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一串行完整回归和持久化演练，作业时限 120 分钟；远端两平台结果仍须各自核验。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+测试使用隔离端口、临时目录、真实临时 Git 仓库和 SQLite，不连接真实模型、生产 Adapter 或外部 MCP。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型。完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 
