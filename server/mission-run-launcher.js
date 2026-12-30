@@ -281,7 +281,7 @@ export function createMissionRunLauncher({
     });
   }
 
-  async function preflight(trusted, request, control) {
+  async function preflight(trusted, request, control, launchInput) {
     const ids = {
       projectId: trusted.projectId,
       missionId: trusted.missionId
@@ -566,17 +566,6 @@ export function createMissionRunLauncher({
       });
     }
     const workspacePath = workspaceObservation.path;
-    // A queued Run consumes an approved recovery cycle atomically at claim
-    // time. A Run that was already claimed before that approval must consume
-    // it before credentials or Adapter preflight can cross the Provider
-    // boundary. Ordinary validation and reads above never consume it.
-    repository.consumeProviderRateLimitRecoveryForLaunch({
-      ...ids,
-      runId: run.id,
-      actor: trusted.actor,
-      expectedGeneration: request.expectedGeneration
-    });
-
     const credentialBinding = {
       projectId: trusted.projectId,
       provider: run.provider,
@@ -596,6 +585,12 @@ export function createMissionRunLauncher({
       if (!credentialStore) {
         throw createRuntimeError('CREDENTIAL_BACKEND_UNAVAILABLE', '没有可用的安全凭证后端');
       }
+      // A queued Run consumes an approved recovery cycle atomically at claim
+      // time. A Run that was already claimed before that approval must consume
+      // it before credentials can cross the boundary. Ordinary reads above
+      // never consume it.
+      assertControlUsable(control, 'pre-adapter-credential');
+      repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
       await awaitControlled(
         control,
         () => credentialStore.inspectBinding({
@@ -606,12 +601,8 @@ export function createMissionRunLauncher({
       assertControlUsable(control, 'pre-adapter-credential');
     }
     assertControlUsable(control, 'adapter-preflight');
-    const preflightCurrent = repository.validateRunLaunchCurrent({
-      ...ids,
-      runId: run.id,
-      actor: trusted.actor,
-      expectedGeneration: request.expectedGeneration
-    });
+    const preflightCurrent = repository
+      .consumeProviderRateLimitRecoveryForLaunch(launchInput);
     const preflightStartedAt = currentTime();
     control.preflightStartedAt = preflightStartedAt;
     control.preflightRateLimitCycleRevision =
@@ -882,6 +873,7 @@ export function createMissionRunLauncher({
     const initialDispatch = initialRun
       ? repository.getRunDispatch({ ...ids, runId: request.runId })
       : null;
+    repository.assertRunLaunchCommandAvailable(launchInput);
     const priorRateLimit = repository.getExecutionCommandReceipt({
       ...ids,
       actor: trusted.actor,
@@ -918,7 +910,7 @@ export function createMissionRunLauncher({
     });
     let plan;
     try {
-      plan = await preflight(trusted, request, control);
+      plan = await preflight(trusted, request, control, launchInput);
     } catch (error) {
       if (error?.code === 'RATE_LIMITED' && initialDispatch?.status === 'claimed') {
         const deferred = repository.deferRateLimitedRun({
@@ -1142,6 +1134,7 @@ export function createMissionRunLauncher({
       if (plan.credentialRef) {
         try {
           assertControlUsable(control, 'post-permit-credential');
+          repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
           credential = await awaitControlled(
             control,
             () => credentialStore.resolve({
@@ -1151,12 +1144,7 @@ export function createMissionRunLauncher({
             'post-permit-credential'
           );
           assertControlUsable(control, 'post-permit-credential');
-          repository.validateRunLaunchCurrent({
-            ...ids,
-            runId: plan.run.id,
-            actor: trusted.actor,
-            expectedGeneration: request.expectedGeneration
-          });
+          repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
           secrets.push(credential);
         } catch (error) {
           return await markUncertain({
@@ -1414,12 +1402,7 @@ export function createMissionRunLauncher({
         // cancellation, lease loss, profile change or deadline can no longer
         // race a new child start through this JavaScript turn.
         assertControlUsable(control, 'pre-execute');
-        repository.validateRunLaunchCurrent({
-          ...ids,
-          runId: plan.run.id,
-          actor: trusted.actor,
-          expectedGeneration: request.expectedGeneration
-        });
+        repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
         if (controller.signal.aborted || activeEntry.cancelRequested) {
           throw createRuntimeError(
             'RUN_CANCELLATION_REQUESTED',

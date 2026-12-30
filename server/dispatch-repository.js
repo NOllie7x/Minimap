@@ -32,6 +32,7 @@ const ELIGIBILITY_ERROR_CODES = new Set([
   'WORKSTREAM_SERIAL_CONFLICT', 'PROVIDER_RATE_LIMITED',
   'RATE_LIMIT_EXHAUSTED'
 ]);
+const LAUNCH_COMMAND_FIELDS = 'runId expectedGeneration';
 
 // Trust boundary: actor is the authenticated principal supplied by the service.
 // A command returns only after COMMIT. The launch permit is never persisted.
@@ -324,8 +325,12 @@ export function createDispatchRepository({
     return { ...state, eventId: event.id };
   }
 
-  function providerRateLimitGuard(run, now, stage) {
-    const state = providerRateLimitState(run.provider);
+  function providerRateLimitGuard(
+    run, now, stage, currentState = undefined
+  ) {
+    const state = currentState === undefined
+      ? providerRateLimitState(run.provider)
+      : currentState;
     if (!state || state.status === 'cleared') return null;
     if (state.status === 'cooldown') {
       if (!state.blockedUntil || Date.parse(state.blockedUntil) > Date.parse(now)) {
@@ -504,6 +509,7 @@ export function createDispatchRepository({
     // The write lock spans counting and acquisition. A lost process may still
     // be running, so keep its slot until recovery confirms it has stopped.
     let providerLimitReset = null;
+    let providerLimitState = null;
     if (reserveSlot) {
       const slots = occupiedSlots(run);
       if (slots.length >= mission.concurrency_limit) {
@@ -555,9 +561,12 @@ export function createDispatchRepository({
           });
         }
       }
-      providerLimitReset = providerRateLimitGuard(run, now, stage);
+      providerLimitState = providerRateLimitState(run.provider);
+      providerLimitReset = providerRateLimitGuard(
+        run, now, stage, providerLimitState
+      );
     }
-    return { providerLimitReset };
+    return { providerLimitReset, providerLimitState };
   }
 
   function emit(input, type, summary, payload) {
@@ -642,16 +651,64 @@ export function createDispatchRepository({
       expiresAt:result.lease_expires_at };
   }
 
+  function commandIdentity(operation, fields, input) {
+    const ids = scope(input, 'actor idempotencyKey requestId ' + fields);
+    const actor = text(input.actor, 'actor', 256);
+    const key = text(input.idempotencyKey, 'idempotencyKey', 256);
+    const {requestId, ...body} = input;
+    if (requestId != null) text(requestId, 'requestId');
+    const hash = createHash('sha256')
+      .update(canonicalJson({operation, body}))
+      .digest('hex');
+    return { ids, actor, key, hash };
+  }
+
+  function storedExecutionCommand(identity) {
+    return db.prepare(`SELECT operation,request_hash,receipt_json
+      FROM execution_commands
+      WHERE project_id=? AND mission_id=? AND actor=? AND command_key=?`)
+      .get(...identity.ids, identity.actor, identity.key) ?? null;
+  }
+
+  function assertRunLaunchCommandAvailable(input) {
+    const identity = commandIdentity(
+      'launch', LAUNCH_COMMAND_FIELDS, input
+    );
+    const previous = storedExecutionCommand(identity);
+    if (!previous) return null;
+    if (previous.operation === 'launch'
+        && previous.request_hash === identity.hash) {
+      return {
+        operation: previous.operation,
+        requestHash: previous.request_hash,
+        receipt: JSON.parse(previous.receipt_json)
+      };
+    }
+    if (['rate-limit-defer', 'rate-limit-requeue']
+      .includes(previous.operation)) {
+      let receipt = null;
+      try { receipt = JSON.parse(previous.receipt_json); }
+      catch { receipt = null; }
+      if (receipt?.runId === input.runId
+          && receipt?.generation === input.expectedGeneration) {
+        return {
+          operation: previous.operation,
+          requestHash: previous.request_hash,
+          receipt
+        };
+      }
+    }
+    conflict(
+      'IDEMPOTENCY_KEY_CONFLICT',
+      '相同请求键已用于其他操作或内容'
+    );
+  }
+
   function command(operation, fields, apply) {
     return input => runTransaction(() => {
-      const ids = scope(input, 'actor idempotencyKey requestId ' + fields);
-      const actor = text(input.actor, 'actor', 256);
-      const key = text(input.idempotencyKey, 'idempotencyKey', 256);
-      const {requestId, ...body} = input;
-      if (requestId != null) text(requestId, 'requestId');
-      const hash = createHash('sha256').update(canonicalJson({operation, body})).digest('hex');
-      const previous = db.prepare(`SELECT request_hash, receipt_json FROM execution_commands
-        WHERE project_id=? AND mission_id=? AND actor=? AND command_key=?`).get(...ids, actor, key);
+      const identity = commandIdentity(operation, fields, input);
+      const { ids, actor, key, hash } = identity;
+      const previous = storedExecutionCommand(identity);
       if (previous) {
         if (previous.request_hash !== hash) conflict('IDEMPOTENCY_KEY_CONFLICT', '相同请求键已用于其他操作或内容');
         return { ...JSON.parse(previous.receipt_json), replayed:true, launchGranted:false };
@@ -661,7 +718,8 @@ export function createDispatchRepository({
       const written = db.prepare(`INSERT INTO execution_commands
         (project_id, mission_id, actor, command_key, operation, request_hash, run_id, receipt_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(...ids, actor, key, operation, hash, receipt.runId, canonicalJson(receipt), currentTime());
+        .run(...ids, actor, key, operation, hash, receipt.runId,
+          canonicalJson(receipt), currentTime());
       if (written.changes !== 1) conflict('COMMAND_NOT_RECORDED', '无法保存操作回执');
       return { ...receipt, replayed:false, launchGranted:operation === 'launch' };
     });
@@ -818,7 +876,7 @@ export function createDispatchRepository({
     };
   });
 
-  const fenced = 'runId expectedGeneration';
+  const fenced = LAUNCH_COMMAND_FIELDS;
   const clearLease = {lease_owner:null, lease_expires_at:null};
   function renewRunLease(input) {
     return runTransaction(() => {
@@ -1011,39 +1069,73 @@ export function createDispatchRepository({
       };
     });
 
+  function inspectRunLaunchAction(input) {
+    // Reject a durable command collision before checking or mutating any
+    // Provider-cycle fact. This read-only pass is safe to use on ordinary
+    // boundaries that do not need to consume a newly approved recovery.
+    assertRunLaunchCommandAvailable(input);
+    const row = load(input);
+    assertLease(input, row, ['claimed', 'starting']);
+    if (cancellationRequested(row)) {
+      conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
+    }
+    const eligibility = checkEligibility(row.run, {
+      reserveSlot: true,
+      stage: 'launch-action'
+    });
+    assertRunBudgetCurrent(row.run);
+    return {
+      row,
+      eligibility,
+      rateLimit: eligibility.providerLimitState
+    };
+  }
+
   function consumeProviderRateLimitRecoveryForLaunch(input) {
+    const initial = inspectRunLaunchAction(input);
+    if (!initial.eligibility.providerLimitReset) {
+      return {
+        runId: initial.row.run.id,
+        consumed: false,
+        decisionId: null,
+        rateLimit: initial.rateLimit,
+        rateLimitCycleRevision: providerRateLimitCycleRevision(
+          initial.rateLimit
+        ),
+        dispatchStatus: initial.row.dispatch.status
+      };
+    }
     return runTransaction(() => {
-      scope(input, 'actor runId expectedGeneration');
-      const row = load(input);
-      assertLease(input, row, ['claimed']);
-      if (cancellationRequested(row)) {
-        conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
-      }
-      const eligibility = checkEligibility(row.run, {
-        reserveSlot: true,
-        stage: 'provider-recovery-consume'
-      });
-      assertRunBudgetCurrent(row.run);
-      if (!eligibility.providerLimitReset) {
+      // Only a boundary that may consume an approval takes the write lock.
+      // Re-read every mutable fact under BEGIN IMMEDIATE before appending the
+      // one cleared event; concurrent consumers re-evaluate current facts.
+      const current = inspectRunLaunchAction(input);
+      if (!current.eligibility.providerLimitReset) {
         return {
-          runId: row.run.id,
+          runId: current.row.run.id,
           consumed: false,
           decisionId: null,
-          rateLimit: providerRateLimitState(row.run.provider)
+          rateLimit: current.rateLimit,
+          rateLimitCycleRevision: providerRateLimitCycleRevision(
+            current.rateLimit
+          ),
+          dispatchStatus: current.row.dispatch.status
         };
       }
       const cleared = appendClearedProviderRateLimit(
         input,
-        row.run,
-        eligibility.providerLimitReset.state,
-        eligibility.providerLimitReset.reason,
-        eligibility.providerLimitReset.decisionId
+        current.row.run,
+        current.eligibility.providerLimitReset.state,
+        current.eligibility.providerLimitReset.reason,
+        current.eligibility.providerLimitReset.decisionId
       );
       return {
-        runId: row.run.id,
+        runId: current.row.run.id,
         consumed: true,
-        decisionId: eligibility.providerLimitReset.decisionId,
-        rateLimit: cleared
+        decisionId: current.eligibility.providerLimitReset.decisionId,
+        rateLimit: cleared,
+        rateLimitCycleRevision: cleared.revision,
+        dispatchStatus: current.row.dispatch.status
       };
     });
   }
@@ -2652,16 +2744,19 @@ export function createDispatchRepository({
     if (cancellationRequested(row)) {
       conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
     }
-    checkEligibility(row.run, { reserveSlot: true, stage: 'launch-current' });
+    const eligibility = checkEligibility(
+      row.run, { reserveSlot: true, stage: 'launch-current' }
+    );
     assertRunBudgetCurrent(row.run);
-    const rateLimit = providerRateLimitState(row.run.provider);
     return {
       runId: row.run.id,
       version: row.run.version,
       generation: row.run.lease_generation,
       expiresAt: row.run.lease_expires_at,
       dispatchStatus: row.dispatch.status,
-      rateLimitCycleRevision: providerRateLimitCycleRevision(rateLimit)
+      rateLimitCycleRevision: providerRateLimitCycleRevision(
+        eligibility.providerLimitState
+      )
     };
   }
 
@@ -2805,6 +2900,7 @@ export function createDispatchRepository({
     recordFailedRun, recordRunLaunchFailure, recordPreflightFailure,
     requestRunCancellation, confirmRunCancellation,
     markRunUncertain, getRunDispatch,
+    assertRunLaunchCommandAvailable,
     consumeProviderRateLimitRecoveryForLaunch,
     createPreparedExecutionRun, beginRunInputWait, beginRunInputDelivery,
     confirmRunInputDelivery, requestRunCompletion, recordRunVerification, retryFailedRun,
