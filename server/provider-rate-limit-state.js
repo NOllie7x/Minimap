@@ -2,6 +2,12 @@ export const PROVIDER_RATE_LIMIT_EVENT = 'scheduler.provider_rate_limit';
 export const PROVIDER_RATE_LIMIT_EXHAUSTED_KIND = 'provider_rate_limit_exhausted';
 export const PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND =
   'provider_rate_limit_reauthorization';
+const WAITING_STATE_EVENT_TYPES = [
+  'run.lease_claimed',
+  'run.lease_expired',
+  'run.lease_released',
+  'run.rate_limited'
+];
 
 function parseJsonObject(value) {
   if (typeof value !== 'string' || !value) return null;
@@ -45,9 +51,29 @@ function decisionResolution(row) {
   return parseJsonObject(row.resolution_json);
 }
 
+export function providerRateLimitWaitingState(database, {
+  projectId, missionId, runId
+}) {
+  if (![projectId, missionId, runId].every(value =>
+    typeof value === 'string' && value)) return null;
+  const row = database.prepare(`SELECT sequence,id,type
+    FROM run_events
+    WHERE project_id=? AND mission_id=? AND run_id=? AND source='server'
+      AND type IN (${WAITING_STATE_EVENT_TYPES.map(() => '?').join(',')})
+    ORDER BY sequence DESC,id DESC LIMIT 1`).get(
+    projectId, missionId, runId, ...WAITING_STATE_EVENT_TYPES
+  );
+  return row ? {
+    sequence: row.sequence,
+    eventId: row.id,
+    eventType: row.type
+  } : null;
+}
+
 export function providerRateLimitRecoveryRunIsWaiting(database, {
   projectId, missionId, planId, taskId, runId, provider,
-  attempt, generation, now
+  attempt, generation, now,
+  waitingStateSequence, waitingStateEventId, waitingStateEventType
 }) {
   if (![projectId, missionId, planId, taskId, runId, provider]
     .every(value => typeof value === 'string' && value)
@@ -78,12 +104,37 @@ export function providerRateLimitRecoveryRunIsWaiting(database, {
     return false;
   }
   if (target.dispatchStatus === 'queued') {
-    return target.leaseOwner === null && target.leaseExpiresAt === null;
-  }
-  return target.dispatchStatus === 'claimed'
+    if (target.leaseOwner !== null || target.leaseExpiresAt !== null) return false;
+  } else if (!(
+    target.dispatchStatus === 'claimed'
     && target.leaseOwner !== null
     && target.leaseExpiresAt !== null
-    && Date.parse(target.leaseExpiresAt) > Date.parse(now);
+    && Date.parse(target.leaseExpiresAt) > Date.parse(now)
+  )) {
+    return false;
+  }
+  const hasWaitingStateBinding = waitingStateSequence !== undefined
+    || waitingStateEventId !== undefined
+    || waitingStateEventType !== undefined;
+  if (!hasWaitingStateBinding) return true;
+  if (!Number.isSafeInteger(waitingStateSequence) || waitingStateSequence < 0
+      || !(waitingStateEventId === null
+        || (typeof waitingStateEventId === 'string' && waitingStateEventId))
+      || !(waitingStateEventType === null
+        || WAITING_STATE_EVENT_TYPES.includes(waitingStateEventType))) {
+    return false;
+  }
+  const current = providerRateLimitWaitingState(database, {
+    projectId, missionId, runId
+  });
+  if (waitingStateSequence === 0) {
+    return waitingStateEventId === null && waitingStateEventType === null
+      && current === null;
+  }
+  return Boolean(current)
+    && current.sequence === waitingStateSequence
+    && current.eventId === waitingStateEventId
+    && current.eventType === waitingStateEventType;
 }
 
 export function providerRateLimitDecisionMatchesState(database, row, state, now) {
@@ -96,9 +147,22 @@ export function providerRateLimitDecisionMatchesState(database, row, state, now)
         || context.generation !== state.generation) return false;
     if (context.rateLimitRevision !== undefined
         && context.rateLimitRevision !== state.revision) return false;
-    return Boolean(row.run_id) && row.run_id === state.runId;
+    return Boolean(row.run_id) && row.run_id === state.runId
+      && providerRateLimitRecoveryRunIsWaiting(database, {
+        projectId: state.projectId,
+        missionId: state.missionId,
+        planId: state.planId,
+        taskId: state.taskId,
+        runId: state.runId,
+        provider: state.provider,
+        attempt: state.attempt,
+        generation: state.generation,
+        now
+      });
   }
   if (context.kind === PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND) {
+    if (!Number.isSafeInteger(context.waitingStateSequence)
+        || context.waitingStateSequence < 0) return false;
     return context.rateLimitRevision === state.revision
       && context.runId === row.run_id
       && providerRateLimitRecoveryRunIsWaiting(database, {
@@ -110,7 +174,10 @@ export function providerRateLimitDecisionMatchesState(database, row, state, now)
         provider: state.provider,
         attempt: context.attempt,
         generation: context.generation,
-        now
+        now,
+        waitingStateSequence: context.waitingStateSequence,
+        waitingStateEventId: context.waitingStateEventId,
+        waitingStateEventType: context.waitingStateEventType
       });
   }
   return false;

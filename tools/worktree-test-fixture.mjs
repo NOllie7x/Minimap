@@ -553,7 +553,9 @@ export async function createWorktreeFixture({
   verifier = null,
   adapterOptions = {},
   rateLimitPolicy = {},
-  workerPermissionOverrides = null
+  workerPermissionOverrides = null,
+  workerExecutionPolicy = {},
+  missionBudget = null
 } = {}) {
   const metrics = createFixtureMetrics({ label: `worktree:${name}` });
   const tempRoot = root || mkdtempSync(path.join(tmpdir(), `minimap-${name}-`));
@@ -665,7 +667,8 @@ export async function createWorktreeFixture({
     capabilities: baseCapabilities(identity, {
       executionPolicy: {
         ...baseCapabilities(identity).execution_policy,
-        max_retries: 1
+        max_retries: 1,
+        ...workerExecutionPolicy
       }
     }),
     permissionScope: basePermission({
@@ -688,7 +691,7 @@ export async function createWorktreeFixture({
     baseCommit: repoInfo.head,
     leadAgentId: planner.id,
     concurrencyLimit: 3,
-    budget: {
+    budget: missionBudget || {
       tokens: 100000, cost_micros: 100000,
       wall_time_seconds: 1800, turns: 500
     },

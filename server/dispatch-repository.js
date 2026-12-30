@@ -20,6 +20,7 @@ import {
   providerRateLimitDecisions,
   providerRateLimitCycleRevision,
   providerRateLimitRecoveryRunIsWaiting,
+  providerRateLimitWaitingState,
   readProviderRateLimitState
 } from './provider-rate-limit-state.js';
 
@@ -128,11 +129,98 @@ export function createDispatchRepository({
     return total;
   }
 
+  function latestUsageForRun(ids, runId) {
+    const row = db.prepare(`SELECT payload_json FROM run_events
+      WHERE project_id=? AND mission_id=? AND run_id=? AND type='run.usage'
+      ORDER BY sequence DESC,id DESC LIMIT 1`).get(...ids, runId);
+    const total = {
+      tokens: 0, cost_micros: 0, wall_time_seconds: 0, turns: 0
+    };
+    if (!row) return total;
+    try {
+      const usage = JSON.parse(row.payload_json)?.usage;
+      if (!isJsonObject(usage)) return total;
+      for (const field of Object.keys(total)) {
+        const value = usage[field];
+        total[field] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
+      }
+    } catch {
+      // Corrupt usage never grants launch eligibility.
+    }
+    return total;
+  }
+
   function missionBudget(ids) {
     const row = db.prepare(`SELECT budget_json FROM missions
       WHERE project_id=? AND id=?`).get(...ids);
     try { return row ? JSON.parse(row.budget_json) : {}; }
     catch { return {}; }
+  }
+
+  function launchBudgetPolicy(run) {
+    const ids = [run.project_id, run.mission_id];
+    let runBudget;
+    if (run.run_type === 'execution'
+        && executionPolicyRows(ids, run.id).length > 0) {
+      runBudget = loadBoundExecutionPolicy(run).policy.budget;
+    } else {
+      try {
+        runBudget = JSON.parse(run.profile_snapshot_json)?.budget;
+      } catch {
+        conflict('RUN_LAUNCH_BUDGET_INVALID', 'Run 预算快照无法解析');
+      }
+    }
+    return {
+      runBudget: isJsonObject(runBudget) ? runBudget : {},
+      missionBudget: missionBudget(ids)
+    };
+  }
+
+  function assertRunBudgetCurrent(run) {
+    const ids = [run.project_id, run.mission_id];
+    const { runBudget, missionBudget: limits } = launchBudgetPolicy(run);
+    const runUsage = latestUsageForRun(ids, run.id);
+    for (const field of [
+      'tokens', 'cost_micros', 'wall_time_seconds', 'turns'
+    ]) {
+      if (runBudget[field] === undefined) continue;
+      const limit = runBudget[field];
+      if (!Number.isSafeInteger(limit) || limit < 0) {
+        conflict('RUN_LAUNCH_BUDGET_INVALID', 'Run 预算无效', {
+          scope: 'run',
+          budget: field
+        });
+      }
+      if (limit === 0 || runUsage[field] >= limit) {
+        conflict('BUDGET_EXHAUSTED', 'Run 或 Mission 预算已耗尽', {
+          scope: 'run',
+          budget: field,
+          limit,
+          used: runUsage[field]
+        });
+      }
+    }
+    const missionUsage = latestUsageByRun(ids);
+    for (const field of [
+      'tokens', 'cost_micros', 'wall_time_seconds', 'turns'
+    ]) {
+      if (limits[field] === undefined) continue;
+      const limit = limits[field];
+      if (!Number.isSafeInteger(limit) || limit < 0) {
+        conflict('RUN_LAUNCH_BUDGET_INVALID', 'Mission 预算无效', {
+          scope: 'mission',
+          budget: field
+        });
+      }
+      if (missionUsage[field] >= limit) {
+        conflict('BUDGET_EXHAUSTED', 'Run 或 Mission 预算已耗尽', {
+          scope: 'mission',
+          budget: field,
+          limit,
+          used: missionUsage[field]
+        });
+      }
+    }
   }
 
   function failurePolicyContext(run) {
@@ -923,12 +1011,69 @@ export function createDispatchRepository({
       };
     });
 
+  function consumeProviderRateLimitRecoveryForLaunch(input) {
+    return runTransaction(() => {
+      scope(input, 'actor runId expectedGeneration');
+      const row = load(input);
+      assertLease(input, row, ['claimed']);
+      if (cancellationRequested(row)) {
+        conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
+      }
+      const eligibility = checkEligibility(row.run, {
+        reserveSlot: true,
+        stage: 'provider-recovery-consume'
+      });
+      assertRunBudgetCurrent(row.run);
+      if (!eligibility.providerLimitReset) {
+        return {
+          runId: row.run.id,
+          consumed: false,
+          decisionId: null,
+          rateLimit: providerRateLimitState(row.run.provider)
+        };
+      }
+      const cleared = appendClearedProviderRateLimit(
+        input,
+        row.run,
+        eligibility.providerLimitReset.state,
+        eligibility.providerLimitReset.reason,
+        eligibility.providerLimitReset.decisionId
+      );
+      return {
+        runId: row.run.id,
+        consumed: true,
+        decisionId: eligibility.providerLimitReset.decisionId,
+        rateLimit: cleared
+      };
+    });
+  }
+
   const beginRunLaunch = command('launch', fenced, (input,row) => {
     assertLease(input,row,['claimed']);
-    checkEligibility(row.run, { reserveSlot: true, stage: 'launch' });
+    const eligibility = checkEligibility(
+      row.run, { reserveSlot: true, stage: 'launch' }
+    );
+    assertRunBudgetCurrent(row.run);
+    let providerLimitReset = null;
+    if (eligibility.providerLimitReset) {
+      providerLimitReset = appendClearedProviderRateLimit(
+        input,
+        row.run,
+        eligibility.providerLimitReset.state,
+        eligibility.providerLimitReset.reason,
+        eligibility.providerLimitReset.decisionId
+      );
+    }
     const receipt = change(row,{state:'dispatching'},'starting');
     emit(input,'run.launch_requested','已记录启动意图，尚未确认进程启动',{generation:receipt.generation});
-    return receipt;
+    return {
+      ...receipt,
+      ...(providerLimitReset ? {
+        rateLimitReset: true,
+        rateLimitDecisionId: eligibility.providerLimitReset.decisionId,
+        rateLimit: providerLimitReset
+      } : {})
+    };
   });
 
   const deferRateLimitedRun = command('rate-limit-defer',
@@ -1201,6 +1346,11 @@ export function createDispatchRepository({
             decisionId: decisions.effective[0].id
           });
       }
+      const waitingState = providerRateLimitWaitingState(db, {
+        projectId: row.run.project_id,
+        missionId: row.run.mission_id,
+        runId: row.run.id
+      });
       const options = input.options;
       const optionActions = Array.isArray(options)
         ? options.map(item => item && typeof item === 'object' ? item.action : null)
@@ -1234,6 +1384,9 @@ export function createDispatchRepository({
         runId: row.run.id,
         attempt: row.run.attempt,
         generation: row.run.lease_generation,
+        waitingStateSequence: waitingState?.sequence ?? 0,
+        waitingStateEventId: waitingState?.eventId ?? null,
+        waitingStateEventType: waitingState?.eventType ?? null,
         requestedBy: input.actor
       };
       const title = text(input.title, 'title', 512);
@@ -2360,6 +2513,15 @@ export function createDispatchRepository({
             '当前失败策略、副作用或预算不允许重试');
         }
       }
+      if (!assessment?.retryConditions?.attemptAvailable) {
+        conflict('RUN_RETRY_NOT_ALLOWED',
+          '当前 Attempt 已达到批准策略允许的重试次数上限', {
+            reason: 'RETRY_LIMIT_REACHED',
+            attempt: previous.attempt,
+            maxRetries: assessment?.maxRetries ?? null,
+            maxAttempts: assessment?.maxAttempts ?? null
+          });
+      }
       if (assessment.earliestRetryAt
           && Date.parse(row.now) < Date.parse(assessment.earliestRetryAt)) {
         conflict('RUN_RETRY_BACKOFF_PENDING','尚未到达策略允许的最早重试时间');
@@ -2491,6 +2653,7 @@ export function createDispatchRepository({
       conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
     }
     checkEligibility(row.run, { reserveSlot: true, stage: 'launch-current' });
+    assertRunBudgetCurrent(row.run);
     const rateLimit = providerRateLimitState(row.run.provider);
     return {
       runId: row.run.id,
@@ -2642,6 +2805,7 @@ export function createDispatchRepository({
     recordFailedRun, recordRunLaunchFailure, recordPreflightFailure,
     requestRunCancellation, confirmRunCancellation,
     markRunUncertain, getRunDispatch,
+    consumeProviderRateLimitRecoveryForLaunch,
     createPreparedExecutionRun, beginRunInputWait, beginRunInputDelivery,
     confirmRunInputDelivery, requestRunCompletion, recordRunVerification, retryFailedRun,
     getRunExecutionPolicy(input) {

@@ -566,6 +566,16 @@ export function createMissionRunLauncher({
       });
     }
     const workspacePath = workspaceObservation.path;
+    // A queued Run consumes an approved recovery cycle atomically at claim
+    // time. A Run that was already claimed before that approval must consume
+    // it before credentials or Adapter preflight can cross the Provider
+    // boundary. Ordinary validation and reads above never consume it.
+    repository.consumeProviderRateLimitRecoveryForLaunch({
+      ...ids,
+      runId: run.id,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration
+    });
 
     const credentialBinding = {
       projectId: trusted.projectId,

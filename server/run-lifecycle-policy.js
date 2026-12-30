@@ -526,6 +526,13 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
   const missionRemain = remainingBudget(missionBudget, missionUsage);
   const sideEffectsDenied =
     (snapshot.permission_scope?.external_side_effects?.mode ?? 'deny') === 'deny';
+  const attemptAvailable = attempt < maxAttempts;
+  const budgetAvailable = logicalRemain.ok && missionRemain.ok;
+  const backoff = Number.isSafeInteger(executionPolicy.retry_backoff_seconds)
+    ? executionPolicy.retry_backoff_seconds : 0;
+  const earliestRetryAt = new Date(
+    Date.parse(now) + backoff * 1000
+  ).toISOString();
   let reason;
   let recommendedAction;
   let requiresHumanDecision = false;
@@ -541,7 +548,7 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
     reason = 'FAILURE_NOT_RETRYABLE';
     recommendedAction = 'block_for_human';
     requiresHumanDecision = true;
-  } else if (attempt >= maxAttempts) {
+  } else if (!attemptAvailable) {
     reason = 'RETRY_LIMIT_REACHED';
     recommendedAction = 'block_for_human';
     requiresHumanDecision = true;
@@ -550,7 +557,7 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
     recommendedAction = 'block_for_human';
     requiresHumanDecision = true;
   } else {
-    if (!logicalRemain.ok || !missionRemain.ok) {
+    if (!budgetAvailable) {
       reason = 'BUDGET_EXHAUSTED';
       recommendedAction = 'block_for_human';
       requiresHumanDecision = true;
@@ -559,10 +566,6 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
       recommendedAction = 'retry';
     }
   }
-  const backoff = Number.isSafeInteger(executionPolicy.retry_backoff_seconds)
-    ? executionPolicy.retry_backoff_seconds : 0;
-  const earliestRetryAt = recommendedAction === 'retry'
-    ? new Date(Date.parse(now) + backoff * 1000).toISOString() : null;
   return {
     recommendedAction,
     reason,
@@ -576,7 +579,14 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
     failureStrategy: strategy,
     earliestRetryAt,
     retryConditions: {
-      budgetAvailable: logicalRemain.ok && missionRemain.ok,
+      attemptAvailable,
+      attemptLimit: {
+        allowed: attemptAvailable,
+        attempt,
+        maxRetries,
+        maxAttempts
+      },
+      budgetAvailable,
       logicalBudget: logicalRemain,
       missionBudget: missionRemain,
       sideEffectsDenied
