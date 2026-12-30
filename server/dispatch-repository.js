@@ -336,17 +336,19 @@ export function createDispatchRepository({
     }
     const workstream = plan.plan?.workstreams?.find(item =>
       item?.key === task.workstream_key) || null;
-    const maxParallel = plan.plan?.max_parallel;
+    const legacy = plan.schemaVersion === 1;
+    const maxParallel = plan.plan?.max_parallel ?? (legacy ? 1 : null);
+    const parallelizable = workstream?.parallelizable ?? (legacy ? false : null);
     if (!workstream || !Number.isSafeInteger(maxParallel)
         || maxParallel < 1 || maxParallel > 3
-        || typeof workstream.parallelizable !== 'boolean') {
+        || typeof parallelizable !== 'boolean') {
       conflict('RUN_PLAN_NOT_APPROVED',
         '当前批准 Plan 缺少可用的顶层执行并发与串行标记', {
           planId: plan.id,
           taskId: run.task_id
         });
     }
-    return { plan, task, workstream, maxParallel };
+    return { plan, task, workstream, maxParallel, parallelizable };
   }
 
   function checkEligibility(run, {
@@ -418,7 +420,9 @@ export function createDispatchRepository({
         });
       }
       if (run.run_type === 'execution') {
-        const { plan, workstream, maxParallel } = currentExecutionWorkstream(run);
+        const {
+          plan, workstream, maxParallel, parallelizable
+        } = currentExecutionWorkstream(run);
         const activeExecutions = slots.filter(slot => slot.run_type === 'execution');
         const activeWorkstreams = activeExecutions.map(slot => {
           const task = taskRow([run.project_id, run.mission_id], slot.task_id);
@@ -426,7 +430,7 @@ export function createDispatchRepository({
             item?.key === task?.workstream_key) || null;
         });
         const serialConflict = activeExecutions.length > 0 && (
-          workstream.parallelizable === false
+          parallelizable === false
           || activeWorkstreams.some(item => !item || item.parallelizable === false)
         );
         if (serialConflict) {
@@ -443,7 +447,7 @@ export function createDispatchRepository({
                   || activeWorkstreams[index].parallelizable === false)
                 .map(slot => slot.task_id)
               : [],
-            parallelizable: workstream.parallelizable
+            parallelizable
           });
         }
         if (activeExecutions.length >= maxParallel) {
