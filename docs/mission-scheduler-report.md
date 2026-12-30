@@ -1,6 +1,6 @@
 # §6.1 顶层调度实施与验证报告
 
-> 状态：§6.1 R3 第三轮返修完成，CLI 专项与受影响跨模块验证通过，待架构师独立复验；全量回归按产品负责人要求未执行，不代表产品验收
+> 状态：§6.1 R4 第四轮返修完成，CLI 专项与受影响跨模块验证通过，待架构师独立复验；全量回归按产品负责人要求未执行，不代表产品验收
 > 日期：2026-12-30
 > 仓库：`D:\Minimap`
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`（`main`，阶段 4 受验版 `2cc6da7`）
@@ -416,3 +416,76 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 - 可延期改进保持原登记：列表 `canRequestRecovery` 对“已过期但尚未回队”的 claimed 提示仍可能为 true，写入端实际正确返回 `PROVIDER_RATE_LIMIT_RUN_NOT_WAITING`；`cross` 修后退出 1 仅由该提示导致，核心 R3-03 的领取/清限已被阻止。由调度读模型维护方接入该列表前复查。S05 Windows 临时目录清理偶发项继续跟踪，均不纳入 R3 必修。
 - 真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台和跨主机恢复未验证；生产 Adapter 仍为空、verifier 仍为 null，自动调度生产装配保持关闭。
 - 交付状态：**R3-01～R3-04 已完成实现、仓内回归、自审、受影响专项和跨模块验证，等待架构师在固定 `59cab93` 独立复验；未推送、未合并，不代勾验收，不进入下一阶段。**
+
+## 13. 第四次独立复验后的 R4 第四轮返修
+
+### 13.1 起点、范围与在途差异
+
+- 起点是架构师受验 HEAD `c79f1358074edd78a1e3368a0deb76885957cf4f`。本轮只处理 §6.1 的 R4-00～R4-03，未恢复 §6.0/T07，未进入 §6.2/§6.3，未触碰 `frontend/a`，未接真实 Provider、外部 MCP 或其他模型，未合并、推送或代勾验收。
+- 实现与回归改动位于 `server/dispatch-repository.js`、`server/mission-run-launcher.js`、`tools/mission-scheduler-test.mjs`、`tools/run-lifecycle-fixture.mjs`；ADR 与本报告独立更新。Schema 保持 v12，无迁移。
+- 相对 `c79f135` 的本批代码/测试二进制差异 SHA-256 为 `2f68d8799ca770419b6bcad3302a0baf813e6e0e00490bb2426aa9c8ed9f356c`（四个代码/测试文件，66,974 bytes）。主工作区原有 CI、README、开发清单及未跟踪文档未被改写；运行器记录 `dirty_file_count=54`、`untracked_code_file_count=0`。
+- 验证环境为 Windows x64 10.0.26300、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。生产 Adapter 仍为空、verifier 仍为 `null`，生产自动调度保持关闭。
+
+### 13.2 修前复现、正常对照与证据差异
+
+在固定 `c79f135` 干净副本 `%LOCALAPPDATA%\MinimapReviews\6.1-c79f135-review` 中重跑指定首败，结果与第四次独立复验一致，均为实施者自测、不是独立复验：
+
+| 任务 | 修前命令与实测 | 正常对照 |
+| --- | --- | --- |
+| R4-01 | `node .\key.mjs original original-limited` 退出 1；B 的原领取回执仍在，但第一次冲突已把 Provider revision 1 exhausted 改为 2 cleared，有效批准 1→0，B preflight 累计 0→1→2，许可/执行/子进程仍为 0。`key.log` 与 CLI 首跑一致 | 合法新启动键可在清限后进入新周期；同键历史启动/回放不新增效果；不同 Run 占同键在效果前拒绝 |
+| R4-02 凭证 | `node .\mid.mjs cred cred-block cred-early` 退出 1；`cred-block` 在批准缺席时仍调用 B 预检，`cred` 在批准出现后仍以 revision 1 完成旧周期回队/清限，未先到 revision 2 | `cred-early` 在动作前清除旧周期到 revision 2，B 的真实限流进入 revision 3 新周期 |
+| R4-02 许可后 | `node .\mid.mjs post post-block post-early` 退出 1；`post-block` 保留许可却仍执行并新增 1 个子进程，`post` 在批准后仍以 revision 1 执行，直到 A 再次领取才补清限 | `post-early` 在许可前已清限到 revision 2，只执行一次，A 再领取不追加清限 |
+
+仓外脚本使用隔离 Git/SQLite、受控时钟、Adapter 替身和实际本地 Node 子进程，不访问真实 Provider。首次测得的 `original`、`original-limited`、`cred`、`cred-block`、`post`、`post-block` 均保留为修前首败，随后用于仓内长期回归的失败预期与正常对照。
+
+### 13.3 R4-01/R4-02 修复与不变式
+
+| 规则 | 入口和最终检查 | 拒绝或竞争后保持的事实 |
+| --- | --- | --- |
+| 命令身份与回放 | `dispatch-repository.js` 的 `commandIdentity`/`storedExecutionCommand` 统一计算命令哈希；`assertRunLaunchCommandAvailable` 在 Launcher 初始入口和每个动作前只读复核 | 不相容旧回执在清限、凭证、Adapter 前返回 `IDEMPOTENCY_KEY_CONFLICT`；旧回执、批准、Provider revision、计次、lease、许可和外部调用不变。匹配 `launch`、同 Run/代际的 `rate-limit-defer`/`rate-limit-requeue` 仍只回放 |
+| 新批准的动作前消费 | `inspectRunLaunchAction` 在只读检查中统一核对当前 lease/代际/期限、取消、Mission/Plan/Task/Profile、并发、硬预算和 Provider 守卫；只有存在可消费批准时才进入 `BEGIN IMMEDIATE`，锁内重读并追加一次 `cleared` | 并发输家重读当前事实，不复用旧批准；清限 COMMIT 失败完整回滚；没有待消费批准时普通检查不写事务。迟到旧预检仍按固化周期只对账 |
+| 实际外部动作边界 | Launcher 在凭证 `inspectBinding` 前、Adapter `preflight` 前、许可后凭证 `resolve` 前后和 `execute` 前复用同一裁决；`beginRunLaunch` 在同一事务内放入最终资格检查与一次许可 | 预许可拒绝不发许可/不执行；许可后因新限流、取消、预算或资格失效停止新增进程并沿用既有 `uncertain`；不伪造停止、不再次许可，已发生效果和回执保留 |
+| 已有 claimed/starting Run | 手动 Launcher 与 Supervisor 共用 `provider-recovery-consume` 路径；`validateRunLaunchCurrent` 复用单次 Provider 状态读取；普通读取、候选评估、历史回放不消费 | 只有实际持有原 lease、原代际和原许可的调用可继续。另一连接先领取/清限时，输家读取 cleared 新周期或按当前资格拒绝；直接 `beginRunLaunch` 仍原子清限并只发一次许可 |
+
+本次没有把异步 I/O 放入 SQLite 长事务；没有新增表、HTTP 控制面、权限开关或 Provider 调用。Provider 状态仍只通过既有不可变 `run_events`、revision 与既有 Human Decision 消费。
+
+### 13.4 指定回归
+
+按 R4 指令固化为 `S46` 内长期用例，原注册表、套件超时和既有断言未改：
+
+- `r3-03` 增补 `fresh`（到期后先批准新请求、再回队旧 claimed）和跨项目 `recoverDispatchesOnStartup`。断言旧批准在到期即失配、回队不复活、A 在拒绝路径仍被 `RATE_LIMIT_EXHAUSTED` 阻止、零次清限；新批准只产生一次 `cleared` 并使领取 generation 2 成功。读模型 `canRequestRecovery` 提示与写入拒绝分开检查，不据提示放行。
+- `r4-01` 固化 claim 键冲突的成功/限流两例，比较前后执行回执、批准集合、Provider revision、Run lease、许可、Adapter 预检及实际本地子进程计数；正常对照覆盖合法新键、同键历史回放、不同 Run 占键和等待中另一连接先提交。
+- `r4-02` 固化凭证三个时序、许可后工作区三个时序、过期批准、另一连接先消费、清限 COMMIT 失败重试及 Supervisor 已持租约的自动组合；使用文件型隔离 SQLite、受控时钟、独立连接和实际本地 Node 子进程。自动组合验证了 `starting` 状态下的新批准只清限一次、不再发许可。
+- 用例入口：`node tools/mission-scheduler-test.mjs --case=r3-03`、`--case=r4-01`、`--case=r4-02`；正式套件入口仍为 `npm.cmd test -- --suite=S46`。`r4-01`、`r4-02`、`r4-03` 单例在最终实现上均退出 0，耗时分别为 4.62 s、16.67 s、6.60 s（并发执行，仅记录不作性能对照）。
+
+### 13.5 R4-03 自主探索证据
+
+自主探索与指令指定的两例分开记录。所有组合都先用实际入口写出预期、仅改变关键条件并记录命中分支；只有干净的正常对照和拒绝侧状态变化均符合预期才计入：
+
+| 自主假设与组合 | 依据与目标分支 | 结果及处置 |
+| --- | --- | --- |
+| 同一等待中同时出现命令键冲突和新批准，另一连接先用同键提交 `release` | R4-01 的命令冲突不得消费批准 + R4-02 的等待中批准必须在下一次动作前消费；目标是 `assertRunLaunchCommandAvailable` 与 `consumeProviderRateLimitRecoveryForLaunch` 的先后 | 修前 `r4-03` 已命中：B 仍进入 `B-preflight`（实际 `["A","B"]`，预期 `["A"]`）。修后在清限前返回 `IDEMPOTENCY_KEY_CONFLICT`；旧批准仍为有效 1、revision 仍 1、许可/执行/子进程为 0。该组合补入 `r4-03` 长期回归 |
+| 许可后 `credentialStore.resolve` 等待期间才出现新批准 | 许可已发出但进程未启动，新批准只应消费一次并允许同一原 holder 继续，不能二次发许可；目标是 `post-permit` 凭证解析后的动作检查 | 最终 `r4-03-post-permit-credential` 通过：等待前 revision 1、有效批准 1，恢复后 revision 2 cleared、许可 1、执行 1、子进程 1；A 再领取无第二次清限 |
+| 新批准出现后、恢复前另一入口合法取消 B | 取消/lease 资格必须先于清限和外部动作；目标是 `inspectRunLaunchAction` 的取消检查与 Provider 消费顺序 | `r4-03-cancel-wins-over-approval` 通过：返回 `RUN_LEASE_NOT_HELD`，B 为 closed，旧批准未被消费，预检/许可/执行/子进程均为 0 |
+| 无凭证启动是否误清限，以及另一连接先消费后当前 holder 的恢复 | 普通读取不消费、`beginRunLaunch` 与 Launcher 共用资格；目标是 `checkEligibility` 返回的 `providerLimitState` 与被消费 revision 一致 | `r4-02` 的 `cred-other-consume`、`commit-retry` 与 `S46` 中 R1/R2/R3 原有正常对照全部通过；没有发现另一个独立根因。新增回归已落到同一仓内文件，未扩大 §6.1 范围 |
+
+自主探索与本轮指定场景均走真实 `DispatchRepository → Provider 状态事件 → Launcher → 本地 Adapter` 调用链；唯一替身是 Adapter/credentialStore 的测试桩和测试时钟，子进程计数来自实际启动的本地 Node。未将测试替身等同于真实模型或真实 Provider。
+
+### 13.6 最终验证与复现命令
+
+1. **开发中 S46 超时保留，不计通过。** 在动作前检查仍采用每次 `BEGIN IMMEDIATE` 且新增夹具尚未收敛的迭代版本上，`npm.cmd test -- --suite=S46` 在 `run-20261230140247301-44660-0bcc5f11` 达到 900,000 ms（`timed_out=true`，`duration_ms=900051.65`）。该记录保留为非最终版本失败，不作最终通过依据。随后改用无待消费批准时只读的边界检查、只在实际消费时取写锁，并复核同环境固定 `c79f135` 的 `r3-02=189.46 s` 与当前版 `187.77 s`（旧报告 134.8 s），两者不存在本次改动导致的额外性能退化；墙钟波动不作为性能证明。
+2. **最终正式 S46 通过。** 宿主负载恢复后，最终代码重新执行：
+   - 命令：`npm.cmd test -- --suite=S46`
+   - 结果：退出 0，`selected=1`、`passed=1`、`failed=0`、`skipped=0`、`not_run=0`，`complete_registry_run=false`（45 套不在范围内）。
+   - S46 用时 `846,083.209 ms`，运行器墙钟 `846,314.926 ms`，低于原固定 `timeout_ms=900000`；stdout 共 28 条 `ok:`，无 stderr。
+   - 日志：`%TEMP%\minimap-test-runner\run-20261230151611195-73740-3d76617f\S46.stdout.log`；summary：`%TEMP%\minimap-test-runner\run-20261230151611195-73740-3d76617f\summary.json`。受测记录为 `commit=c79f135`、当前工作区差异、`dirty_file_count=54`、`untracked_code_file_count=0`。summary 生成后仅续写本报告；四个受测代码/测试文件的差异 SHA-256 仍为 `2f68d8799ca770419b6bcad3302a0baf813e6e0e00490bb2426aa9c8ed9f356c`，代码、测试、注册、配置与环境未变化。
+3. **受影响跨模块。** 最终代码执行 `npm.cmd test -- --suite=S27,S28,S29,S31` 退出 0：4/4 通过，S27/S28/S29/S31 分别 8/22/8/19 条，失败、跳过、漏跑、超时均 0；运行器墙钟 `85,189.971 ms`，summary：`%TEMP%\minimap-test-runner\run-20261230151226201-103092-8793c34f\summary.json`。`complete_registry_run=false`。
+4. **持久化专项。** 最终代码执行 `npm.cmd run verify:persistence` 退出 0（墙钟 2.367 s）：v11 备份恢复、完整性/外键、v11→v12 升级、重复迁移幂等、摘要一致和负向约束全部通过。
+5. **指定与自主仓内回归。** 最终代码上 `r3-03` 覆盖 R3 必需补证；`r4-01`、`r4-02`、`r4-03` 均退出 0，并由最终 S46 全脚本再次全部执行。开发中为避免新增夹具越过固定超时，将新增 R4/R3 场景改为文件型隔离 SQLite、受管普通目录和实际 Node 子进程；旧的真实 Git/Worktree 回归未删改。
+6. **全量回归未执行。** 按产品负责人暂停/仅专项要求，本轮未启动、排队或拆批运行完整套件；不得引用任何历史全量或 S46 通过证明阶段最终验收。阶段最终验收仍需架构师在固定版本独立跑完完整注册表。
+
+### 13.7 未验证项、可延期项与交付状态
+
+- 既有可延期项不变：读模型 `canRequestRecovery` 对过期尚未回队的 claimed 提示仍可能与写入端实际结果不同；本轮已把提示检查与写入拒绝分开回归，写入端始终拒绝且不新增清限。S05 Windows 清理问题按原登记继续跟踪；S31 在本轮默认路径与四套组合中通过，不将历史偶发清理问题混入 R4 必修。
+- 未验证真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台、跨主机恢复和生产自动调度；它们仍不是本批范围。
+- 交付状态：**R4-01/R4-02 已实现，R4-03 自主组合已实测，指定与自主回归已固化，最终 `S46`、`S27/S28/S29/S31`、持久化专项和受影响跨模块验证均通过；工作区既有差异保留，未提交、未推送、未合并，不代勾验收，停在 §6.1 等待架构师独立复验。全量回归未执行。**

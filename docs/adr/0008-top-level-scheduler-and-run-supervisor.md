@@ -1,6 +1,6 @@
 # ADR-0008：顶层调度、Run Supervisor 与 Provider 限流事实
 
-> 状态：§6.1 已实施；第三次独立复验后的 R3 返修已完成实施者专项自测，待架构师独立复验；全量回归按产品负责人要求未执行
+> 状态：§6.1 已实施；第四次独立复验后的 R4 返修已完成实施者专项自测，待架构师独立复验；全量回归按产品负责人要求未执行
 > 日期：2026-12-30
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`；Schema v12，无新增迁移
 > 关联：[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §6.1、[ADR-0002](0002-incremental-persistence.md)、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)、[ADR-0005](0005-mission-planning-command-authority.md)、[ADR-0006](0006-run-lifecycle-and-recovery.md)、[ADR-0007](0007-worktree-manager.md)
@@ -149,3 +149,15 @@ Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证
 - queued Run 仍由 `claimRunLease` 原子消费批准并清限一次。已有 claimed 的 Run 在接触凭证或 Adapter preflight 前由 Launcher 执行原子复核与消费；`beginRunLaunch` 内再次检查，防止绕过。并发只有一个事务追加 cleared，输家重读当前事实。消费后 Adapter 首次真实限流属于新周期，按当前 `maxAttempts` 重新计次；普通读取、候选评估和历史回放不消费。
 
 R3 保持 Schema v12，无新增迁移；所有状态仍落既有不可变 `run_events`、`execution_commands` 与 `human_decisions`。CLI 自测使用本地 Adapter 替身、隔离 Git/SQLite、受控时钟、延迟外键 COMMIT 失败和独立连接；不等同于架构师独立复验或产品验收。
+
+## R4 第四次独立复验后的返修
+
+第四次独立复验确认两个“等待期间事实变化”的时间线：不相容命令键已占用时，旧实现仍先清限并调用 Adapter 预检，直到最终写许可才报冲突；第一次动作检查没有清限后，等待期间新出现的已批准恢复决定又不会在下一次外部调用前被消费。两者都违反派发幂等和“一次有效批准只开启一个有界周期”。R4 保持既有 Repository、Provider 状态事件与 Launcher 边界，以统一动作前裁决修正：
+
+- `execution_commands` 的命令身份拆成单一计算入口。启动动作在读取旧回执后比较操作、Project、Mission、Actor、键、Run、代际和请求等价性；已存在的不相容回执在清限、凭证和 Adapter 前返回 `IDEMPOTENCY_KEY_CONFLICT`。同请求的 `launch` 仍回放原许可结果，匹配 Run/代际的 `rate-limit-defer` 或 `rate-limit-requeue` 仍回放原限流结果。
+- `consumeProviderRateLimitRecoveryForLaunch` 成为共用动作前裁决：先以只读检查验证命令兼容性、当前 lease/代际/期限、取消、Mission/Plan/Task/Profile、并发名额、预算与 Provider 守卫。只有当前确实存在可消费的已批准恢复决定时才进入 `BEGIN IMMEDIATE`，并在同一写锁内重复全部当前事实后追加一次 `cleared`；并发输家重读后不会再次清限。无待消费批准时不产生写事务或提交。
+- 手动 Launcher 与 Supervisor 共用该裁决。存在凭证时在 `inspectBinding` 与许可后 `resolve` 前后裁决；无凭证时在 Adapter 预检前裁决。`beginRunLaunch` 继续在同一事务内最终裁决资格并发放一次许可；许可后的工作区与基线检查保留只读复核，`execute` 前同步执行最终动作前裁决。等待期间出现的新批准因此在第一次需要它的新 Provider 动作前消费；已发许可不会为清限再次发许可，无法继续时沿既有回队或 `uncertain` 协议处理。
+- 拒绝优先级固定为“命令冲突/当前租约与资格先于 Provider 状态变化，Provider 状态变化先于外部调用”。冲突不改变旧回执、批准、revision、计次、租约、许可或外部调用；清限 COMMIT 失败完整回滚，故障解除后只成功一次；许可后失败只记账，不伪造停止或再次许可。
+- R3 要求的回队前 `fresh` 批准与跨项目独立连接启动恢复已纳入仓内长期回归：到期后旧批准立即不再有效，恢复回队不会使其复活；写入端稳定拒绝不存在的等待资格，并另列读模型 `canRequestRecovery` 提示偏差。自主探索还覆盖同一等待中“冲突回执 + 新批准 + 另一连接提交”“许可后凭证解析等待中才出现批准”以及“批准与取消竞争”的组合。
+
+R4 保持 Schema v12，无新增迁移；不接真实 Provider、外部 MCP 或生产自动调度。新增回归使用文件型隔离 SQLite、受管普通目录、本地 Node 子进程、受控时钟和独立连接，仍走真实 Dispatch/Launcher/Provider 状态转换；同时保留 R1～R3 的真实 Worktree/Git 回归。全量回归继续暂停，阶段最终验收仍需架构师在固定版本独立全量通过。
