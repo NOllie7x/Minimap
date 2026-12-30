@@ -2386,10 +2386,14 @@ async function r1PreflightDeadlineFailureAndDrain() {
       }));
       const cycle = supervisor.runOnce();
       await withDeadline(entered.promise, 'stalled preflight');
-      clock.advance(15000);
+      clock.advance(29999);
       const first = await supervisor.heartbeatOnce();
       assert.equal(first.renewed.length, 1);
-      clock.advance(15000);
+      assert.equal(scheduler.status().inFlight.length, 1);
+      assert.equal(row(setup, `SELECT state FROM agent_runs
+        WHERE project_id=? AND mission_id=?`,
+      setup.projectId, setup.missionId).state, 'dispatching');
+      clock.advance(1);
       const second = await supervisor.heartbeatOnce();
       assert.equal(second.renewed.length, 0);
       await withDeadline(scheduler.waitForIdle(), 'timed-out launch settlement');
@@ -2413,9 +2417,73 @@ async function r1PreflightDeadlineFailureAndDrain() {
 
       release.open();
       clock.advance(60000);
+      supervisor.stop();
+      const restarted = createAutomation(setup, {
+        actor: 'scheduler-r1-timeout-restarted',
+        leaseTtlSeconds: 30,
+        schedulerOptions: { preflightTimeoutSeconds: 30 }
+      });
+      scheduler = restarted.scheduler;
+      supervisor = restarted.supervisor;
       await runAndDrain(supervisor, scheduler, false);
       assert.equal(row(setup, `SELECT lease_generation AS generation
         FROM agent_runs WHERE id=?`, run.id).generation, 1);
+      assert.equal(setup.adapterCounter.calls, 0);
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+
+  {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    const entered = gate();
+    const release = gate();
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-preflight-timeout-after',
+        clock: clock.clock,
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async () => {
+            entered.open();
+            await release.promise;
+          }
+        }
+      });
+      ({ scheduler, supervisor } = createAutomation(setup, {
+        actor: 'scheduler-r1-timeout-after',
+        leaseTtlSeconds: 30,
+        schedulerOptions: { preflightTimeoutSeconds: 30 }
+      }));
+      const cycle = supervisor.runOnce();
+      await withDeadline(entered.promise, 'post-deadline stalled preflight');
+      clock.advance(15000);
+      const renewed = await supervisor.heartbeatOnce();
+      assert.equal(renewed.renewed.length, 1);
+      clock.advance(15001);
+      const heartbeat = await supervisor.heartbeatOnce();
+      assert.equal(heartbeat.renewed.length, 0);
+      await withDeadline(
+        scheduler.waitForIdle(), 'post-deadline launch settlement'
+      );
+      await cycle;
+      const run = row(setup, `SELECT id,state,lease_owner FROM agent_runs
+        WHERE project_id=? AND mission_id=?`,
+      setup.projectId, setup.missionId);
+      assert.equal(run.state, 'failed');
+      assert.equal(run.lease_owner, null);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches WHERE run_id=?`,
+        run.id).status, 'closed');
+      release.open();
       assert.equal(setup.adapterCounter.calls, 0);
     } finally {
       release.open();
