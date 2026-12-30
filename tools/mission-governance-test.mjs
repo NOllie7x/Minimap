@@ -18,20 +18,13 @@ import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, disabledSubagentPolicy, fixtureIdentity
 } from './runtime-integration-fixture.mjs';
+import { resolveTestGitExecutable } from './test-git-executable.mjs';
 
 const ROOT = isMainThread ? mkdtempSync(path.join(tmpdir(), 'minimap-mission-governance-')) : null;
 let setupCounter = 0;
 
 function testGitExecutable() {
-  if (process.env.MINIMAP_GIT_EXECUTABLE) {
-    return path.resolve(process.env.MINIMAP_GIT_EXECUTABLE);
-  }
-  const lookup = process.platform === 'win32'
-    ? spawnSync('where.exe', ['git.exe'], { encoding: 'utf8' })
-    : spawnSync('which', ['git'], { encoding: 'utf8' });
-  const found = String(lookup.stdout || '').split(/\r?\n/).find(Boolean)?.trim();
-  if (!found) throw new Error('HTTP Worktree tests require Git');
-  return path.resolve(found);
+  return resolveTestGitExecutable();
 }
 
 const TEST_GIT = testGitExecutable();

@@ -25,6 +25,9 @@ import {
 import {
   inspectOwnedProcesses, sameProcessIdentity, terminateOwnedProcesses
 } from '../server/process-tree.js';
+import {
+  resolveTestGitExecutable
+} from './test-git-executable.mjs';
 
 const ROOT = isMainThread
   ? mkdtempSync(path.join(tmpdir(),'minimap-run-recovery-'))
@@ -49,22 +52,11 @@ async function waitFor(read, predicate, label, timeoutMs = 5000) {
 }
 
 function resolveGitExecutable() {
-  if (process.platform === 'win32') {
-    const where = path.join(
-      process.env.SystemRoot || process.env.WINDIR || '',
-      'System32','where.exe'
-    );
-    if (existsSync(where)) {
-      try {
-        return execFileSync(where,['git.exe'],{ encoding:'utf8' })
-          .split(/\r?\n/).map(line => line.trim()).find(file =>
-            file && path.isAbsolute(file) && existsSync(file)) || null;
-      } catch { return null; }
-    }
+  try {
+    return resolveTestGitExecutable();
+  } catch {
     return null;
   }
-  return ['/usr/bin/git','/usr/local/bin/git','/opt/homebrew/bin/git']
-    .find(file => existsSync(file)) || null;
 }
 
 function gitEnvironment(gitExecutable) {

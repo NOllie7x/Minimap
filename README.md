@@ -257,7 +257,18 @@ Lease 的 `lease_generation` 不是认证凭证，不能代替主体身份、项
 
 ## 验证与当前边界
 
-`npm test` 在隔离端口和临时目录中依次运行原有 31 组回归，以及 Worktree Preflight、Manager、Snapshot、Integration、联合验收、首轮 remediation 和第二轮 remediation 7 组阶段 4 专项，共 38 组；前 31 组保持原有覆盖，新增专项只使用隔离临时 SQLite 与真实临时 Git 仓库。Mission 规划治理套件当前输出 22 行行为结果，Run 生命周期、恢复、联合套件分别输出 8、7、19 行 `ok`，Runtime Adapter 套件输出 5 行 `ok`。GitHub Actions 会在 Ubuntu 与 Windows 的 Node.js 24 环境执行同一套检查。`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
+[GitHub Actions](.github/workflows/ci.yml) 在推送到 `main` 和提交 PR 时，自动检查 Web 语法、API、Worker、派发一致性、Runtime Profile 与 Adapter（S24）、Mission 治理、Run 生命周期、恢复和可控时钟。Windows 和 Ubuntu 均使用 Node.js 24。即使专项失败，只要 Node.js 已就绪且作业未取消，仍会执行 SQLite 备份与还原演练。可在本地复现自动检查。
+
+```powershell
+npm.cmd test -- "--suite=S01,S14,S18,S21,S24,S28,S29,S30,S44"
+npm.cmd run verify:persistence
+```
+
+需要远端全量时，在 GitHub 的 **Actions → CI → Run workflow** 选择目标分支并手动运行。自动检查通过仅代表所列专项。远端两平台结果须分别核验，每个作业时限 120 分钟。
+
+本地不加筛选的 `npm test` 按[注册清单](tools/test-registry.mjs)串行运行当前版本全部 40 套测试。
+
+`node tools/smoke.mjs` 仍用于对已运行的本地服务执行基础冒烟测试。知识条目当前复用任务记录模型；完整全文知识检索、附件存储、PostgreSQL、通知推送和共享部署下的多实例并发尚未实现。服务端仍维持单实例架构，多个服务端进程共享同一 SQLite 数据库不受支持。项目指南和开发实施文档描述的是目标设计，其中的技术栈和能力不能据此视为当前实现。
 
 [阶段 2 收尾报告](docs/stage-2-closure.md)记录了本地工程验收范围、权限修复和真实 Runtime 启用条件。
 
