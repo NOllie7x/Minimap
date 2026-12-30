@@ -596,7 +596,7 @@ export function createMissionRunLauncher({
       assertControlUsable(control, 'pre-adapter-credential');
     }
     assertControlUsable(control, 'adapter-preflight');
-    repository.validateRunLaunchCurrent({
+    const preflightCurrent = repository.validateRunLaunchCurrent({
       ...ids,
       runId: run.id,
       actor: trusted.actor,
@@ -604,6 +604,8 @@ export function createMissionRunLauncher({
     });
     const preflightStartedAt = currentTime();
     control.preflightStartedAt = preflightStartedAt;
+    control.preflightRateLimitCycleRevision =
+      preflightCurrent.rateLimitCycleRevision;
     if (typeof adapter.preflight === 'function') {
       try {
         await awaitControlled(
@@ -912,6 +914,8 @@ export function createMissionRunLauncher({
         const deferred = repository.deferRateLimitedRun({
           ...launchInput,
           preflightStartedAt: control.preflightStartedAt ?? currentTime(),
+          preflightRateLimitCycleRevision:
+            control.preflightRateLimitCycleRevision,
           baseDelaySeconds: normalizedRateLimitPolicy.baseDelaySeconds,
           maxDelaySeconds: normalizedRateLimitPolicy.maxDelaySeconds,
           maxAttempts: normalizedRateLimitPolicy.maxAttempts,

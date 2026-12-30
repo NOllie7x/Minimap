@@ -18,6 +18,8 @@ import {
   PROVIDER_RATE_LIMIT_EVENT,
   PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND,
   providerRateLimitDecisions,
+  providerRateLimitCycleRevision,
+  providerRateLimitRecoveryRunIsWaiting,
   readProviderRateLimitState
 } from './provider-rate-limit-state.js';
 
@@ -252,7 +254,7 @@ export function createDispatchRepository({
       return null;
     }
     if (state.status === 'exhausted') {
-      const decisions = providerRateLimitDecisions(db, state);
+      const decisions = providerRateLimitDecisions(db, state, now);
       if (decisions.conflict) {
         fail(409, 'PROVIDER_RATE_LIMIT_STATE_CONFLICT',
           'Provider 限流耗尽状态对应多个当前人工处置事实，保守停止自动恢复', {
@@ -930,7 +932,7 @@ export function createDispatchRepository({
   });
 
   const deferRateLimitedRun = command('rate-limit-defer',
-    fenced+' preflightStartedAt baseDelaySeconds maxDelaySeconds maxAttempts failureCode failureSummary',
+    fenced+' preflightStartedAt preflightRateLimitCycleRevision baseDelaySeconds maxDelaySeconds maxAttempts failureCode failureSummary',
     (input, row) => {
       assertLease(input, row, ['claimed']);
       checkEligibility(row.run, { stage: 'rate-limit-defer' });
@@ -949,6 +951,41 @@ export function createDispatchRepository({
       const maxAttempts = integer(input.maxAttempts, 'maxAttempts', 1, 32);
       const policy = { baseDelaySeconds, maxDelaySeconds, maxAttempts };
       const previous = providerRateLimitState(row.run.provider);
+      const preflightCycleRevision = integer(
+        input.preflightRateLimitCycleRevision,
+        'preflightRateLimitCycleRevision',
+        0
+      );
+      const currentCycleRevision = providerRateLimitCycleRevision(previous);
+      if (preflightCycleRevision !== currentCycleRevision) {
+        const decisions = previous ? providerRateLimitDecisions(db, previous, row.now) : {
+          pending: [], effective: [], conflict: null
+        };
+        const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+        const decisionId = decisions.conflict
+          ? null
+          : decisions.effective[0]?.id
+            ?? decisions.pending[0]?.id
+            ?? previous?.decisionId
+            ?? null;
+        emit(input, 'run.rate_limited',
+          '跨 Provider 周期的迟到预检只回队，不改变当前限制或人工决定', {
+            generation: receipt.generation,
+            rateLimit: previous,
+            incremented: false,
+            staleCycle: true,
+            decisionId
+          });
+        return {
+          ...receipt,
+          rateLimited: true,
+          queued: true,
+          incremented: false,
+          staleCycle: true,
+          decisionId,
+          rateLimit: previous
+        };
+      }
       const activeIncident = previous && previous.status !== 'cleared' && (
         previous.status === 'exhausted'
         || (
@@ -958,7 +995,7 @@ export function createDispatchRepository({
         )
       );
       if (activeIncident) {
-        const decisions = providerRateLimitDecisions(db, previous);
+        const decisions = providerRateLimitDecisions(db, previous, row.now);
         if (decisions.conflict) {
           conflict('PROVIDER_RATE_LIMIT_STATE_CONFLICT',
             'Provider 限流耗尽状态对应多个当前人工处置事实');
@@ -1055,6 +1092,7 @@ export function createDispatchRepository({
         maxDelaySeconds,
         blockedUntil,
         decisionId,
+        cycleRevision: currentCycleRevision,
         reason: 'adapter_preflight_rate_limited',
         runId: row.run.id,
         projectId: row.run.project_id,
@@ -1120,7 +1158,17 @@ export function createDispatchRepository({
         conflict('PROVIDER_RATE_LIMIT_RUN_MISMATCH',
           '限流恢复申请必须绑定使用当前 Provider 的 execution Run');
       }
-      if (!row.dispatch || !['queued', 'claimed'].includes(row.dispatch.status)) {
+      if (!providerRateLimitRecoveryRunIsWaiting(db, {
+        projectId: row.run.project_id,
+        missionId: row.run.mission_id,
+        planId: row.run.plan_id,
+        taskId: row.run.task_id,
+        runId: row.run.id,
+        provider,
+        attempt: row.run.attempt,
+        generation: row.run.lease_generation,
+        now: row.now
+      })) {
         conflict('PROVIDER_RATE_LIMIT_RUN_NOT_WAITING',
           '只有仍在排队的 Run 可以申请 Provider 限流恢复');
       }
@@ -1136,7 +1184,7 @@ export function createDispatchRepository({
             currentRevision: state.revision
           });
       }
-      const decisions = providerRateLimitDecisions(db, state);
+      const decisions = providerRateLimitDecisions(db, state, row.now);
       if (decisions.conflict) {
         conflict('PROVIDER_RATE_LIMIT_STATE_CONFLICT',
           'Provider 限流耗尽状态对应多个当前人工处置事实');
@@ -2316,6 +2364,20 @@ export function createDispatchRepository({
           && Date.parse(row.now) < Date.parse(assessment.earliestRetryAt)) {
         conflict('RUN_RETRY_BACKOFF_PENDING','尚未到达策略允许的最早重试时间');
       }
+      if (!assessment.retryConditions?.budgetAvailable) {
+        conflict('RUN_RETRY_NOT_ALLOWED',
+          '逻辑累计用量或 Mission 剩余预算已用尽，普通 Retry 决定不能扩大预算', {
+            reason: 'BUDGET_EXHAUSTED',
+            logicalBudget: assessment.retryConditions?.logicalBudget ?? null,
+            missionBudget: assessment.retryConditions?.missionBudget ?? null
+          });
+      }
+      if (!assessment.retryConditions?.sideEffectsDenied) {
+        conflict('RUN_RETRY_NOT_ALLOWED',
+          '外部副作用未被证明已停止，普通 Retry 决定不能覆盖该条件', {
+            reason: 'SIDE_EFFECTS_UNKNOWN'
+          });
+      }
       if (!isJsonObject(input.run) || !isJsonObject(input.binding) || !isJsonObject(input.policy)
           || typeof input.policyDigest !== 'string'
           || ['missionId','projectId','requestId'].some(field => Object.hasOwn(input.run,field))) {
@@ -2429,12 +2491,14 @@ export function createDispatchRepository({
       conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
     }
     checkEligibility(row.run, { reserveSlot: true, stage: 'launch-current' });
+    const rateLimit = providerRateLimitState(row.run.provider);
     return {
       runId: row.run.id,
       version: row.run.version,
       generation: row.run.lease_generation,
       expiresAt: row.run.lease_expires_at,
-      dispatchStatus: row.dispatch.status
+      dispatchStatus: row.dispatch.status,
+      rateLimitCycleRevision: providerRateLimitCycleRevision(rateLimit)
     };
   }
 
@@ -2445,7 +2509,7 @@ export function createDispatchRepository({
       ORDER BY provider`).all(...ids).map(row => row.provider);
     return providers.map(provider => {
       const state = providerRateLimitState(provider);
-      const decisions = state ? providerRateLimitDecisions(db, state) : {
+      const decisions = state ? providerRateLimitDecisions(db, state, currentTime()) : {
         pending: [], effective: [], conflict: null
       };
       const waitingRun = db.prepare(`SELECT 1 AS found

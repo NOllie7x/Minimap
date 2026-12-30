@@ -2323,7 +2323,9 @@ export function createRepository({
       ].includes(current.context?.kind)) {
         const provider = current.context.provider;
         if (typeof provider !== 'string'
-            || !providerRateLimitDecisionIsCurrent(database, row, provider)) {
+            || !providerRateLimitDecisionIsCurrent(
+              database, row, provider, currentTime()
+            )) {
           throw repositoryError(409, 'RATE_LIMIT_DECISION_STALE',
             'Provider 限流状态已变化或决定不属于当前处置事实', {
               decisionId,

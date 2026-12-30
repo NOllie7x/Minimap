@@ -552,7 +552,8 @@ export async function createWorktreeFixture({
   integrationBeforeApply = null,
   verifier = null,
   adapterOptions = {},
-  rateLimitPolicy = {}
+  rateLimitPolicy = {},
+  workerPermissionOverrides = null
 } = {}) {
   const metrics = createFixtureMetrics({ label: `worktree:${name}` });
   const tempRoot = root || mkdtempSync(path.join(tmpdir(), `minimap-${name}-`));
@@ -670,7 +671,8 @@ export async function createWorktreeFixture({
     permissionScope: basePermission({
       tools: ['read_file', 'write_file', 'run_tests', 'create_artifact'],
       read: ['src/**'],
-      write: ['src/**']
+      write: ['src/**'],
+      ...(workerPermissionOverrides || {})
     }),
     budget: baseBudget({
       tokens: 20000, cost_micros: 20000,

@@ -30,6 +30,13 @@ export function readProviderRateLimitState(database, provider) {
   return latest;
 }
 
+export function providerRateLimitCycleRevision(state) {
+  if (!state) return 0;
+  if (state.status === 'cleared') return state.revision;
+  return Number.isSafeInteger(state.cycleRevision) && state.cycleRevision >= 0
+    ? state.cycleRevision : state.revision;
+}
+
 function decisionContext(row) {
   return parseJsonObject(row.context_json);
 }
@@ -38,15 +45,48 @@ function decisionResolution(row) {
   return parseJsonObject(row.resolution_json);
 }
 
-function rowTargetsProviderRun(database, row, provider) {
-  if (!row.run_id || !row.mission_id) return false;
-  return Boolean(database.prepare(`SELECT 1 AS found FROM agent_runs
-    WHERE project_id=? AND mission_id=? AND id=? AND provider=?`).get(
-    row.project_id, row.mission_id, row.run_id, provider
-  ));
+export function providerRateLimitRecoveryRunIsWaiting(database, {
+  projectId, missionId, planId, taskId, runId, provider,
+  attempt, generation, now
+}) {
+  if (![projectId, missionId, planId, taskId, runId, provider]
+    .every(value => typeof value === 'string' && value)
+      || !Number.isSafeInteger(attempt) || attempt < 1
+      || !Number.isSafeInteger(generation) || generation < 0
+      || !Number.isFinite(Date.parse(now))) {
+    return false;
+  }
+  const target = database.prepare(`SELECT r.attempt,r.lease_generation,
+      r.state AS runState,r.lease_owner AS leaseOwner,
+      r.lease_expires_at AS leaseExpiresAt,d.status AS dispatchStatus,
+      m.state AS missionState,p.archived_at AS archivedAt
+    FROM agent_runs r
+    JOIN run_dispatches d
+      ON d.project_id=r.project_id AND d.mission_id=r.mission_id AND d.run_id=r.id
+    JOIN missions m
+      ON m.project_id=r.project_id AND m.id=r.mission_id
+    JOIN projects p ON p.id=r.project_id
+    WHERE r.project_id=? AND r.mission_id=? AND r.plan_id=? AND r.task_id=?
+      AND r.id=? AND r.run_type='execution' AND r.provider=?`).get(
+    projectId, missionId, planId, taskId, runId, provider
+  );
+  if (!target || target.attempt !== attempt
+      || target.lease_generation !== generation
+      || target.runState !== 'dispatching'
+      || target.missionState !== 'running'
+      || target.archivedAt !== null) {
+    return false;
+  }
+  if (target.dispatchStatus === 'queued') {
+    return target.leaseOwner === null && target.leaseExpiresAt === null;
+  }
+  return target.dispatchStatus === 'claimed'
+    && target.leaseOwner !== null
+    && target.leaseExpiresAt !== null
+    && Date.parse(target.leaseExpiresAt) > Date.parse(now);
 }
 
-export function providerRateLimitDecisionMatchesState(database, row, state) {
+export function providerRateLimitDecisionMatchesState(database, row, state, now) {
   if (!state?.provider) return false;
   const context = decisionContext(row);
   if (!context || context.provider !== state.provider) return false;
@@ -60,12 +100,23 @@ export function providerRateLimitDecisionMatchesState(database, row, state) {
   }
   if (context.kind === PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND) {
     return context.rateLimitRevision === state.revision
-      && rowTargetsProviderRun(database, row, state.provider);
+      && context.runId === row.run_id
+      && providerRateLimitRecoveryRunIsWaiting(database, {
+        projectId: row.project_id,
+        missionId: row.mission_id,
+        planId: row.plan_id,
+        taskId: row.task_id,
+        runId: row.run_id,
+        provider: state.provider,
+        attempt: context.attempt,
+        generation: context.generation,
+        now
+      });
   }
   return false;
 }
 
-export function providerRateLimitDecisions(database, state) {
+export function providerRateLimitDecisions(database, state, now) {
   if (!state) return { pending: [], effective: [], conflict: null };
   const rows = database.prepare(`SELECT id,project_id,mission_id,plan_id,
       task_id,run_id,status,context_json,resolution_json,requested_by,
@@ -76,7 +127,10 @@ export function providerRateLimitDecisions(database, state) {
   const pending = [];
   const effective = [];
   for (const row of rows) {
-    if (!providerRateLimitDecisionMatchesState(database, row, state)) continue;
+    if (row.expires_at !== null
+        && (!Number.isFinite(Date.parse(now))
+          || Date.parse(row.expires_at) <= Date.parse(now))) continue;
+    if (!providerRateLimitDecisionMatchesState(database, row, state, now)) continue;
     if (row.status === 'pending') {
       pending.push(row);
       continue;
@@ -93,8 +147,8 @@ export function providerRateLimitDecisions(database, state) {
   return { pending, effective, conflict };
 }
 
-export function providerRateLimitDecisionIsCurrent(database, row, provider) {
+export function providerRateLimitDecisionIsCurrent(database, row, provider, now) {
   const state = readProviderRateLimitState(database, provider);
   if (!state || state.status !== 'exhausted') return false;
-  return providerRateLimitDecisionMatchesState(database, row, state);
+  return providerRateLimitDecisionMatchesState(database, row, state, now);
 }

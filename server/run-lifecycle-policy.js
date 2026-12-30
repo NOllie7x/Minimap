@@ -522,6 +522,10 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
   const maxAttempts = 1 + maxRetries;
   const strategy = workstream.failure_strategy;
   const attempt = Number(run.attempt);
+  const logicalRemain = remainingBudget(snapshot.budget, logicalUsage);
+  const missionRemain = remainingBudget(missionBudget, missionUsage);
+  const sideEffectsDenied =
+    (snapshot.permission_scope?.external_side_effects?.mode ?? 'deny') === 'deny';
   let reason;
   let recommendedAction;
   let requiresHumanDecision = false;
@@ -541,13 +545,11 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
     reason = 'RETRY_LIMIT_REACHED';
     recommendedAction = 'block_for_human';
     requiresHumanDecision = true;
-  } else if ((snapshot.permission_scope?.external_side_effects?.mode ?? 'deny') !== 'deny') {
+  } else if (!sideEffectsDenied) {
     reason = 'SIDE_EFFECTS_UNKNOWN';
     recommendedAction = 'block_for_human';
     requiresHumanDecision = true;
   } else {
-    const logicalRemain = remainingBudget(snapshot.budget, logicalUsage);
-    const missionRemain = remainingBudget(missionBudget, missionUsage);
     if (!logicalRemain.ok || !missionRemain.ok) {
       reason = 'BUDGET_EXHAUSTED';
       recommendedAction = 'block_for_human';
@@ -573,6 +575,12 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
     maxAttempts,
     failureStrategy: strategy,
     earliestRetryAt,
+    retryConditions: {
+      budgetAvailable: logicalRemain.ok && missionRemain.ok,
+      logicalBudget: logicalRemain,
+      missionBudget: missionRemain,
+      sideEffectsDenied
+    },
     budget: {
       logical: { ...logicalUsage },
       mission: { ...missionUsage }
