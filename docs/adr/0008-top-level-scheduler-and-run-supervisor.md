@@ -1,6 +1,6 @@
 # ADR-0008：顶层调度、Run Supervisor 与 Provider 限流事实
 
-> 状态：§6.1 已实施；首次独立复验后的 R1 返修已完成实施者自测，待架构师独立复验
+> 状态：§6.1 已实施；第二次独立复验后的 R2 返修已完成实施者专项自测，待架构师独立复验
 > 日期：2026-12-30
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`；Schema v12，无新增迁移
 > 关联：[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §6.1、[ADR-0002](0002-incremental-persistence.md)、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)、[ADR-0005](0005-mission-planning-command-authority.md)、[ADR-0006](0006-run-lifecycle-and-recovery.md)、[ADR-0007](0007-worktree-manager.md)
@@ -84,6 +84,8 @@ Provider 是受信 Run 身份中的不可变字段。限流状态以 Provider �
 
 同一 Provider 当前 revision 只允许一个 pending 或未消费的已批准处置事实。并发 late preflight 返回若属于已存在的冷却/耗尽事件，只能把自身 claimed 回队并引用现有处置，不再递增次数或创建第二个决定；新预检在调用 Adapter 前也会被同一守卫挡住。
 
+预检发起时同时固化 Provider 周期版本；活跃限流事件保存该版本，clear 后以 clear revision 开始下一周期。写事务若发现迟到结果属于旧周期，只按当前 Lease 回队对账，不重新扣次、创建决定或改写新周期。新发起且真实触发限流的请求仍按当前周期计次。
+
 发许可后的 `RATE_LIMITED` 仍按现有失败、显式 Retry 或 uncertain 契约关闭当前 Attempt，不回收许可，也不由 Scheduler 自动创建新 Attempt。
 
 ### 5. 阻塞退出仍需受信验证
@@ -99,6 +101,7 @@ Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证
 - **为每次退避修改 Run/Profile 字段或新建调度表**：已有不可变事件、revision 和 Human Decision 能承载同样的持久事实，且不扩大 Schema v12；拒绝。
 - **Provider 限流只影响单个 Run**：同 Provider 的其他自动调度仍会持续撞击限流；拒绝。
 - **耗尽后自动 Retry 或允许任意已批准 Decision 清限**：会无限重试或绕过人工授权范围；拒绝。
+- **让普通 Retry 决定覆盖预算或无副作用证明**：决定不增加预算，也不证明外部效果已经停止；拒绝。
 - **生产 Adapter/Verifier 为空时启动调度循环**：Scheduler 会创建无执行能力的占位 Run 或伪造完成；拒绝。
 
 ## 后果
@@ -117,6 +120,7 @@ Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证
 - 多个服务端实例共享同一 SQLite 仍不在支持范围内；“本实例”以唯一 Supervisor Actor 和数据库 Lease 事实识别。
 - Git、文件系统与 SQLite 提交之间仍存在宿主机 TOCTOU 窗口；现有 Worktree/Integration 证明和发许可前复核仍是最终边界。
 - 已耗尽且被人工拒绝或随 Mission 取消的 Provider 状态保持保守阻止，直到有权管理者从当前仍有排队 Run 的 Mission 提交并批准绑定当前 revision 的新 recovery Decision；不存在自动恢复或跨 Project 继承旧批准。
+- recovery Decision 的申请、批准和消费均复核原 Project、Mission、Plan、Task、Run、Provider、attempt/generation、限流 revision 与当前有效等待状态。绑定 Run 取消或租约失效后，历史回放仍可读取，但尚未消费的批准不能再产生清限效果，也不会自动转给同项目另一 Run 或其他 Project；它不阻塞符合条件的新申请。
 
 ## R1 首次独立复验后的返修
 
@@ -126,3 +130,11 @@ Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证
 - Scheduler 每次 Launcher 调用携带由当前扫描代际生成、可撤销的控制身份；`stop()` 撤销该代际，`resumeDispatch()` 建立新代际。Token preflight、工作区核验和 Provider preflight 都有默认 60 秒可信时钟上限，超限停止续租；Adapter preflight 的确定失败原子关闭当前 Attempt 并记录失败策略/人工决定，人工 `retry` 决定可授权显式新 Attempt，不能靠换代际无限重放。
 - Provider 限流读取运行事件最新 revision；一个 revision 至多一个有效处置事实，拒绝/取消/过期不会自动放行，也不会覆盖当前事实。恢复必须由受信管理角色在仍有同 Provider 排队 Run 的 Mission 中重新申请并批准当前 revision。
 - S46 正式注册入口始终执行全部用例；已退休的 `MINIMAP_SCHEDULER_TEST_CASE` 会使运行失败。开发者单例必须直接调用 `node tools/mission-scheduler-test.mjs --case=<name>`，未知名称直接失败。
+
+## R2 第二次独立复验后的返修
+
+第二次独立复验确认三类组合阻断：普通 Retry 决定可越过已用尽预算、旧预检在 clear 后落入新周期重复计次、recovery 决定在绑定 Run 取消后仍可批准或消费。R2 在既有模块边界内收紧：
+
+- Retry 始终独立复核逻辑累计与 Mission 剩余预算、外部副作用证明、当前批准 Plan/策略、精确人工决定、并发和有效执行策略。人工 `retry` 可处理有额度时的认证失败等人工原因，但不能增加预算或证明外部副作用已停止。
+- Launcher 在 Adapter 预检前固化受信 Provider 周期 revision，`deferRateLimitedRun` 在写事务内区分旧周期迟到与新周期真实失败。旧返回只与当前 Lease 对账；同周期并发不重复计次，clear 后新请求会建立新周期。
+- recovery Decision 的创建、批准和 provider guard/claim 消费共享当前等待资格检查；approved 过期或绑定 Run 取消后不再产生新授权，也不阻塞新的合格申请。同键历史回放仍返回原批准，但不被当作新的消费授权。

@@ -1,6 +1,6 @@
 # §6.1 顶层调度实施与验证报告
 
-> 状态：§6.1 R1 第一轮返修完成，CLI 最终自测通过，待架构师独立复验；不代表产品验收
+> 状态：§6.1 R2 第二轮返修完成，CLI 专项与受影响跨模块验证通过，待架构师独立复验；不代表产品验收
 > 日期：2026-12-30
 > 仓库：`D:\Minimap`
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`（`main`，阶段 4 受验版 `2cc6da7`）
@@ -307,3 +307,53 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 - 正常真实执行仍要求 Adapter 与独立 verifier；生产装配仍为空并 fail closed。真实远程 Provider、外部 MCP、原生 Subagent、Windows 之外平台和跨主机恢复未验证。
 - S05 的 Windows 临时目录清理竞态保留为环境首败；本批未扩大范围修订该既有套件。后续若再次出现，应作为测试基础设施改进单独评估，不影响本轮以完整 46/46 成功记录和 4 次 S05 重复结果为交付证据。
 - 交付状态：**R1 第一轮返修已完成并集中交付，等待架构师在固定新提交独立复验。**
+
+## 11. 第二次独立复验后的 R2 第二轮返修
+
+### 11.1 起点、范围与提交
+
+- 返修起点及架构师受验 HEAD：`a9e01eef5a8aa07db18bc802f2e96d2092f73736`。本批只处理 R2-01、R2-02、R2-03，止于 §6.1；未恢复 §6.0/T07，未进入 §6.2/§6.3，未触碰 `frontend/a`。
+- 运行代码、测试与测试夹具提交：`8dec179ef3a39a4578b893c5fd37b1b87033a95c`。提交在最终专项开始前形成；结束后仅更新本报告和 ADR-0008，没有改动运行或测试代码。
+- 受测工作区从 `a9e01ee` 起包含本批 7 个代码/测试文件差异；两个测试运行记录均报告 `untracked_code_file_count=0`、同一 `tracked_diff_sha256=a44ce219a4006aab4d181fcfe5946b35c46fb8850d8c86cdeca6513777835f4b`，测试内容与提交 `8dec179` 一致。既有开发清单及未跟踪文档未被暂存、改写或提交。
+- 环境为 Windows x64 10.0.26300、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。
+
+### 11.2 修前复现与修后探针
+
+在 `%TEMP%\minimap-r2-repro-20261230-cli` 的 `a9e01ee` 干净副本重放架构师三份探针。原始日志、首败 `.status` 和修后 `postfix-*` 日志均保留；修前均退出 1：
+
+| 任务 | 修前证据 | 修前实测 | 修后证据与实测 |
+| --- | --- | --- | --- |
+| R2-01 | `budget.log`、`budget.status`，34,025.60 ms | 999 tokens 时正常创建 Attempt 2；1,000 tokens 时策略为 `BUDGET_EXHAUSTED`，人工仅批准 retry 后仍创建 Attempt 2 并执行 1 次 | `postfix-budget.log/.status`，26,397.27 ms，退出 0；999 tokens 仍执行 1 次；1,000 tokens 的批准后重试返回 `RUN_RETRY_NOT_ALLOWED`，Attempt 2、许可和执行均为 0 |
+| R2-02 | `late.log`、`late.status`，30,444.33 ms | `before-clear` 正常；`after-clear` 中旧 B 将 cleared revision 2 推进到 exhausted revision 3，新增 1 个 pending 决定，A 的 generation 2 资格变为 `RATE_LIMIT_EXHAUSTED` | `postfix-late.log/.status`，29,776.58 ms，退出 0；两个顺序均保持 revision 2 cleared、pending 0，A 检查为 `allowed`，真实许可与执行均 0 |
+| R2-03 | `reauth.log`、`reauth.status`，28,190.65 ms | `cancel-before-approval` 仍批准并清限；`cancel-after-approval` 也在取消后由 A 领取并清限 | `postfix-reauth.log/.status`，28,089.59 ms，退出 0；正常批准清限；批准前取消返回 `RATE_LIMIT_DECISION_STALE`，批准后取消仍保留历史批准记录但 A 领取返回 `RATE_LIMIT_EXHAUSTED`，Provider 维持 exhausted |
+
+### 11.3 逐项修复与不变式
+
+| 任务 | 状态 | 实现位置 | 修复与拒绝后保持不变的事实 |
+| --- | --- | --- | --- |
+| R2-01 | 完成 | `server/run-lifecycle-policy.js`、`server/dispatch-repository.js` | `assessFailurePolicy` 始终独立计算逻辑/Mission 剩余预算和副作用是否被证明为 `deny`；`retryFailedRun` 在写事务内复核最新累计用量、当前批准 Plan/策略、精确人工决定、并发和有效执行策略。人工 `retry` 仍可解除有额度时的 `AUTH_FAILED` 等人工原因，但不能覆盖预算耗尽或未知外部副作用。普通重试决定不增加预算；拒绝不新增 Attempt、策略绑定、重试事件、成功回执、许可或执行，原失败事实不变。 |
+| R2-02 | 完成 | `server/provider-rate-limit-state.js`、`server/dispatch-repository.js`、`server/mission-run-launcher.js` | Launcher 在 Adapter 预检发起前取得受信 `rateLimitCycleRevision`；活跃事件固化所属周期。`deferRateLimitedRun` 在 `BEGIN IMMEDIATE` 中比较调用周期与当前周期，跨周期迟到结果只在当前租约匹配时回队并记录对账事件，不扣次、不建决定、不改写新周期。同周期并发返回仍去重；cleared 后新发起且真实限流的请求会建立下一周期，重开、同键历史回放和异代际新键均保守处理。 |
+| R2-03 | 完成 | `server/provider-rate-limit-state.js`、`server/dispatch-repository.js`、`server/repository.js` | 申请、批准和消费共用 `providerRateLimitRecoveryRunIsWaiting`，同时核对 Project、Mission、Plan、Task、Run、Provider、attempt/generation、限流 revision，以及 Mission/Project 可运行状态和 queued/有效 claimed 等待状态。失效 pending/approved 不再阻塞新申请；过期的未消费批准不授权。历史同键回放仍返回原批准，但取消绑定 Run 后不会把尚未消费的授权转给其他 Run 或项目；仍符合条件时可由新的明确申请获得新周期。拒绝后 Provider 限制不变，其他 Run 的代际、领取、许可、启动与执行无增量。 |
+
+### 11.4 R2 跨入口自审
+
+| 共同规则 | 入口与最终检查位置 | 正常与拒绝证据 |
+| --- | --- | --- |
+| Retry 的硬边界不能被普通人工决定扩张 | `assessFailurePolicy` 独立计算；`dispatch-repository.retryFailedRun` 与 Launcher/`checkEligibility` 共用当前预算、并发、限权和策略事实 | S46 `R2-01`：999 正常 Retry、同键回放、新键竞争与自动执行；1,000/1,001 在决定批准前后均拒绝；Mission 预算在批准后被其他 Run 消耗仍拒绝；外部副作用未知时即使 AUTH 已获批也拒绝；R1-02 的额度内授权 AUTH 正向及 S29 的正常退避继续通过。 |
+| Provider 周期只由预检发起时的受信事实归属 | `validateRunLaunchCurrent` 读取周期；Launcher 固化；`deferRateLimitedRun` 写事务裁决；`claimRunLease`/`confirmRunStarted` 写 cleared | S46 `R2-02`：before/after clear 两顺序、同时间戳、重开读取、旧键历史回放、新持有人异代际冲突、cleared 后真实新请求计次均通过；S46 D04 原有冷却、成功清限和提交失败回归继续通过。 |
+| 恢复授权的新效果必须再次满足当前绑定资格 | Provider 决策匹配由治理创建、`resolveHumanDecision`、guard、claim、Launcher 与列表查询共同使用；命令/决定幂等层只负责历史回放 | S46 `R2-03`：正常批准、批准前取消、批准后取消再消费、approved 过期后重新申请、同 Mission 另一 Run、跨 Project 竞争、独立连接重开、历史回放均命中预期；S46 R1-03 与 S28 的 Decision 隔离继续通过。 |
+| 拒绝与事务失败不留下部分事实 | 状态、Dispatch、Lease、限流事件、人工决定和命令回执在同一事务；外部等待不持有事务 | S46 `R2-02` 分别用 `BEFORE INSERT` 触发语句回滚和 deferred FK 触发真实 COMMIT 失败，状态、事件、决定、回执均保持原样；故障解除后同键提交一次。R2-01/R2-03 拒绝前后快照逐项一致。 |
+
+### 11.5 最终专项结果
+
+按产品负责人要求，本轮**不启动或排队全量回归，也不拆批跑遍全部套件**。测试运行器均显式限定套件，所有记录 `complete_registry_run=false`：
+
+1. `npm.cmd test -- --suite=S46`，退出 0。`selected/passed/failed/skipped/not_run=1/1/0/0/0`，注册表 `46` 中 `out_of_scope=45`；S46 实际输出 21 条，包含原 D/R1 18 条与新增 R2-01～03。运行器墙钟 `515,418.721 ms`，套件 `515,040.366 ms`。日志 `%TEMP%\minimap-r2-final-20261230\s46.log`；结构化记录 `%TEMP%\minimap-test-runner\run-20261230095119173-33948-ad90fe05\summary.json`。
+2. `npm.cmd test -- --suite=S27,S28,S29,S31`，退出 0。`selected/passed/failed/skipped/not_run=4/4/0/0/0`，注册表 `46` 中 `out_of_scope=42`；4 套共 57 条输出。墙钟 `60,160.474 ms`，套件合计 `59,594.276 ms`。日志 `%TEMP%\minimap-r2-final-20261230\related-s27-s28-s29-s31.log`；结构化记录 `%TEMP%\minimap-test-runner\run-20261230100001271-18240-9c483337\summary.json`。
+3. 上述结果均在最终运行/测试内容上得到；S46 直接包含每个 R2 修复的拒绝与正常对照，S27/S28/S29/S31 用于生命周期、治理、Runtime 与跨模块组合复核。没有引用 R1 的 46/46 作为 R2 结果。
+4. **全量回归未执行（按产品负责人要求）。** 阶段最终验收仍需架构师在固定新版本独立完成全量；本报告不宣称阶段验收通过。
+
+### 11.6 剩余限制与交付状态
+
+- 生产 Adapter 与独立 verifier 仍为空，真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台和跨主机恢复仍未验证；本批未进入 §6.2/§6.3。
+- R2-01～R2-03 均完成实现、回归、自审、补测、受影响专项和跨模块验证。交付状态：**R2 第二轮返修完成，等待架构师独立复验；未推送、未合并。**
