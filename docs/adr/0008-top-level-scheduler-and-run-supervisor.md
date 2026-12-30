@@ -1,0 +1,116 @@
+# ADR-0008：顶层调度、Run Supervisor 与 Provider 限流事实
+
+> 状态：§6.1 已实施，待架构师独立复验
+> 日期：2026-12-30
+> 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`；Schema v12，无新增迁移
+> 关联：[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §6.1、[ADR-0002](0002-incremental-persistence.md)、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)、[ADR-0005](0005-mission-planning-command-authority.md)、[ADR-0006](0006-run-lifecycle-and-recovery.md)、[ADR-0007](0007-worktree-manager.md)
+
+## 背景
+
+Plan 批准后已经能生成 1～3 个 Mission Task、依赖边、批准策略和 `not_dispatched` 结果；Run 生命周期、Dispatch、Lease、不可变事件、显式 Retry、Worktree、前驱集成基线和独立验证也已经存在。阶段 5.1 要补的是让已经批准的工作自动继续，同时不把“候选可排队”“执行名额可领取”“许可可发放”和“失败后允许重试”混成同一判断。
+
+在 `c14c499` 起点，`claimRunLease` 和 `beginRunLaunch` 只检查 Mission `concurrency_limit`。批准 Plan 的 `max_parallel` 与 `parallelizable=false` 没有在领取和发许可时落实，手动领取即可让两个应串行或超过 Plan 上限的 Run 同时进入 `claimed`。同时缺少常驻调度、Provider 冷却持久事实和本实例持有的长任务租约维护。
+
+## 决策
+
+### 1. Dispatch Repository 是名额与互斥的唯一最终裁决
+
+`server/dispatch-repository.js` 的统一资格判断读取当前 Project、Mission、批准 Plan、Task、依赖、Profile、工作区和 Provider 限流事实。它区分三种使用场景：
+
+- 排队检查不占名额，允许合法候选先写入 `queued`。
+- 调度预选调用只读 `assessRunDispatchEligibility()`，结果只用于决定是否尝试领取，不授予名额。
+- 手动/自动领取、Launcher 启动预检、`beginRunLaunch` 写事务和显式 Retry 都在 `BEGIN IMMEDIATE` 内重新检查占位。
+
+占用只认 Dispatch 的 `claimed`、`starting`、`running`、`uncertain`，以及无 Dispatch 历史记录中不能证明已经结束的保守状态。`queued`、`blocked/exited`、`failed/closed` 和确认取消/退休后的 `closed` 不占执行名额。`waiting_input` 对应 `running`，仍占名额；`uncertain` 保持名额直到精确恢复决定和退休事实。
+
+顶层 execution 同时满足：
+
+- Mission `concurrency_limit`；
+- 当前批准 Plan 的 `max_parallel`；
+- MVP 上限 3（Mission 与 Plan 校验已经把它限制在 1～3）；
+- 任一候选或占用项 `parallelizable=false` 时的双向独占。
+
+拒绝返回稳定错误码：`MISSION_CONCURRENCY_LIMIT`、`PLAN_CONCURRENCY_LIMIT`、`WORKSTREAM_SERIAL_CONFLICT`、`PROJECT_ACTIVE_MISSION_CONFLICT`。失败方不增加 Run、不改变版本/代际/占位、不写成功回执或领取事件、不启动进程。
+
+### 2. Scheduler 只协调既有受信服务
+
+`server/mission-scheduler.js` 只处理 `running` Mission 当前批准 Plan 内的 execution Task，并按 Task 的稳定物化顺序处理。它不创建第二套 Run、Lease、Dispatch 或 Plan 状态，而是依次调用既有生命周期服务与 Launcher：
+
+```text
+createExecutionRun
+  → prepareExecutionWorkspace（受信 Worktree / 前驱基线）
+  → enqueueExecutionRun
+  → claimExecutionRun
+  → Launcher.launch
+  → verifyRun（仅在 blocked/exited 且存在受信 verifier 时）
+```
+
+Scheduler 为每个 Mission 分别生成模块私有受信管理上下文与 Worker 上下文；它不接受 HTTP 请求提供的 Actor、路径、预算、时钟、generation 或通过标志。Plan 的 `max_parallel` 和 `parallelizable` 仍以当前批准 Plan 为准，排队快照不成为授权来源。
+
+调度命令键由 action、Project、Mission、Plan/摘要、Task、Run、Attempt、generation 和适用的 pre-action 版本稳定派生。`launch` 键不包含会在 Lease 续租时递增的 Run `version`，避免已领取的长 preflight 在续租后被重复识别并再次调用 Launcher。领取键包含排队版本，因此过期回队后下一次领取使用新键和递增 generation；旧键只回放旧回执，不能产生新领取或许可。
+
+一个执行的长 Launcher Promise 不阻塞同一扫描继续处理其他就绪 Task，但同一 Run/generation 的 launch 在内存中只保留一个在途入口。扫描、唤醒和重启都不会根据“扫描到活动行”猜测或重发许可。
+
+### 3. Run Supervisor 负责恢复屏障、循环和本实例租约
+
+`server/run-supervisor.js` 在第一次调度前强制按 Worktree → Integration → Run 顺序执行恢复；调用方不能通过 `runOnce({recover:false})` 绕过。恢复入口仍不启动进程。后续扫描可调用既有启动扫描处理新的过期租约，但不会代替人工确认停止。
+
+Supervisor 提供单次 `runOnce()`、可停止定时循环、去重 `wake()`、`stop()`、`status()` 和 `drain()`：
+
+- 恢复、扫描或排空期间调用多次 `wake()` 只排队一次后续扫描。
+- `stop()` 立即禁止 Scheduler 在仍未结束的扫描中产生下一步新效果，并清除扫描/心跳定时器。
+- 停止循环不声明进程或远端会话已经停止；`processStopConfirmed=false`，`inFlight` 和 `drain()` 如实保留在途工作。
+- 只有本 Supervisor 在内存中记录、且数据库仍匹配本实例 Actor 与 generation 的 Lease 才调用 `renewRunLease()`。扫描到其他实例的 claimed/starting/running 只跟踪，不续租、不抢占。
+- 续租失败、所有权变化或过期后立即停止续租；恢复沿既有 uncertain/manual retirement 路径处理，旧代际不能复活。
+
+生产装配默认不启动循环。只有服务端配置显式请求、已注册经审查 Adapter、并且存在独立 verifier 时才允许启动；当前 `productionAdapters=[]` 且生产 verifier 为 `null`，因此即使打开服务端请求配置也保持失败关闭，不自动接管 Mission 或生成执行效果。
+
+### 4. Provider 限流使用不可变事件和既有 Human Decision
+
+Adapter preflight 在领取后、发许可前抛出 `RATE_LIMITED` 时，Launcher 不释放 Lease 后再补状态；它在同一 Dispatch 写事务内完成：
+
+1. 核对当前 holder、generation、Lease 有效性和未取消状态；
+2. 计算 Provider 级下一次允许时间；
+3. 将 Dispatch 回队并清空执行 Lease；
+4. 追加 `scheduler.provider_rate_limit` 不可变事件，保存 revision、次数、上限、下次时间、Run/generation；
+5. 达到上限时原子创建 `clarification` Human Decision，并在事件中绑定该决定。
+
+Provider 是受信 Run 身份中的不可变字段。限流状态以 Provider 为范围跨 Mission 有效，不同 Provider 互不阻塞。状态不新增表：每次状态变化以递增 `revision` 追加到现有 `run_events`，读取时取该 Provider 最大 revision，写锁内完成下一 revision 计算，因此重启、重放和独立连接不会清零或倒退限制。
+
+冷却以 `now < blockedUntil` 为准，恰好到期允许下一次领取。达到次数或时间上限后状态变为 `exhausted`。自动调度、手动领取、Launcher 预检与 `beginRunLaunch` 共用同一 Provider 守卫。
+
+耗尽后没有自动无限重试。人工操作复用现有 Mission `resolve-decision` 授权入口，使用该事件绑定的 Decision，以 `outcome=approved` 和 `resolution.action="retry"` 显式授权一个有界新周期。只有 Project、Mission、Plan、Task、Run、generation、Provider 与事件上下文完全匹配的已批准 Decision 才可清限；无权、过期、取消、拒绝或不匹配的决定只读回放原拒绝。一次有效批准只追加一次 `cleared` 状态转换，后续领取按新的周期计数。
+
+发许可后的 `RATE_LIMITED` 仍按现有失败、显式 Retry 或 uncertain 契约关闭当前 Attempt，不回收许可，也不由 Scheduler 自动创建新 Attempt。
+
+### 5. 阻塞退出仍需受信验证
+
+Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证。没有 verifier 时保留 `blocked/exited` 并报告 `RUN_VERIFIER_UNAVAILABLE`；不得因为退出码为 0、旧快照、手动修改 Task 或存在 Run 记录就解锁后继。验证通过由既有事务更新 Task/dependency，下一次扫描才为后继准备 Worktree。后继基线由 Integration Manager 从已验证前驱冻结点计算，并由 Worktree Manager/Launcher 在准备、领取、预检和发许可前复核。
+
+## 被拒绝的方案
+
+- **只在 Scheduler 里过滤名额**：手动领取、Launcher 和 Retry 仍可绕过；拒绝。
+- **用 `updated_at` 当乐观锁或把 Run `version` 放进已领取启动键**：续租会改变版本，造成假的新请求；拒绝。
+- **用数据库删除/抢占旧 Lease 来回收名额**：无法证明旧进程/远端会话已停止；拒绝。
+- **停止循环时自动终止所有活动执行**：会把调度循环停止误写成进程停止证明；拒绝。
+- **为每次退避修改 Run/Profile 字段或新建调度表**：已有不可变事件、revision 和 Human Decision 能承载同样的持久事实，且不扩大 Schema v12；拒绝。
+- **Provider 限流只影响单个 Run**：同 Provider 的其他自动调度仍会持续撞击限流；拒绝。
+- **耗尽后自动 Retry 或允许任意已批准 Decision 清限**：会无限重试或绕过人工授权范围；拒绝。
+- **生产 Adapter/Verifier 为空时启动调度循环**：Scheduler 会创建无执行能力的占位 Run 或伪造完成；拒绝。
+
+## 后果
+
+正面：
+
+- 手动、自动、Launcher 预检、发许可和 Retry 共享同一名额与互斥规则。
+- 已经批准的可执行工作可以自动推进；依赖后继只消费当前受信集成基线。
+- 长任务由实际持有人续租；重启、失去所有权和停止循环都不会猜测停止或重复发许可。
+- Provider 冷却跨进程/重启持久，次数和等待时间有上限，耗尽后可经现有授权入口人工恢复。
+- 没有新增 HTTP 控制面、身份开关、Schema 迁移或外部 Provider 调用。
+
+限制：
+
+- 生产 Adapter 仍为空，独立 verifier 仍为 `null`，因此生产自动调度保持关闭；真实 Provider、外部 MCP、Subagent 和阶段 7～8 接线仍未验证。
+- 多个服务端实例共享同一 SQLite 仍不在支持范围内；“本实例”以唯一 Supervisor Actor 和数据库 Lease 事实识别。
+- Git、文件系统与 SQLite 提交之间仍存在宿主机 TOCTOU 窗口；现有 Worktree/Integration 证明和发许可前复核仍是最终边界。
+- 已耗尽且被人工拒绝或随 Mission 取消的 Provider 状态保持保守阻止，不自动恢复；需要明确的人工处置策略，不在本 ADR 扩大为新的 Provider 运维控制面。
