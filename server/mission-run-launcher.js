@@ -25,8 +25,12 @@ import {
   createSubagentBudgetController, evaluateSubagentPolicy
 } from './subagent-policy.js';
 import { normalizeRateLimitPolicy } from './scheduler-policy.js';
+import {
+  createDispatchControl, DEFAULT_LAUNCH_TIMEOUT_SECONDS
+} from './dispatch-control.js';
 
 const TRUSTED_CONTEXTS = new WeakSet();
+const TRUSTED_CONTROLS = new WeakMap();
 const trustedRoles = new Set(['worker', 'manager', 'admin']);
 const requestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
 const cancelRequestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'requestId'];
@@ -35,7 +39,7 @@ const inputDeliveryFields = [
 ];
 
 export function createTrustedMissionRunContext({ actor, projectId, missionId, role = 'worker',
-  grants = [], actions = ['launch', 'cancel', 'status'] }) {
+  grants = [], actions = ['launch', 'cancel', 'status'], control = null }) {
   if (typeof actor !== 'string' || !actor.trim() || actor.length > 256
       || typeof projectId !== 'string' || !projectId || typeof missionId !== 'string' || !missionId
       || !trustedRoles.has(role)) {
@@ -53,6 +57,7 @@ export function createTrustedMissionRunContext({ actor, projectId, missionId, ro
     actions: Object.freeze([...actions])
   });
   TRUSTED_CONTEXTS.add(context);
+  if (control !== null) TRUSTED_CONTROLS.set(context, control);
   return context;
 }
 
@@ -147,9 +152,14 @@ export function createMissionRunLauncher({
   integrationManager = null,
   authorize = null,
   currentTime = () => new Date().toISOString(),
-  rateLimitPolicy = {}
+  rateLimitPolicy = {},
+  preflightTimeoutSeconds = DEFAULT_LAUNCH_TIMEOUT_SECONDS
 }) {
   if (!repository || !runtimeMatrix) throw new Error('launcher 需要 repository 与 runtimeMatrix');
+  if (!Number.isSafeInteger(preflightTimeoutSeconds)
+      || preflightTimeoutSeconds < 1 || preflightTimeoutSeconds > 86400) {
+    throw new Error('preflightTimeoutSeconds 必须是 1..86400 的安全整数');
+  }
   const normalizedRateLimitPolicy = normalizeRateLimitPolicy(rateLimitPolicy);
   const adapterMap = new Map();
   for (const adapter of adapters) {
@@ -161,6 +171,69 @@ export function createMissionRunLauncher({
     adapterMap.set(key, adapter);
   }
   const active = new Map();
+
+  function trustedNowMs() {
+    const value = currentTime();
+    const milliseconds = Date.parse(value);
+    if (!Number.isFinite(milliseconds)) {
+      throw createRuntimeError('CLOCK_FAILURE', 'Launcher 时钟无效');
+    }
+    return milliseconds;
+  }
+
+  function controlError(reason, stage) {
+    const code = ['SCHEDULER_DISPATCH_STOPPED',
+      'ADAPTER_PREFLIGHT_TIMEOUT', 'ADAPTER_LAUNCH_TIMEOUT'].includes(reason)
+      ? reason
+      : 'SCHEDULER_DISPATCH_STOPPED';
+    const message = code === 'ADAPTER_PREFLIGHT_TIMEOUT'
+      ? '启动前外部检查超过受信时间上限'
+      : code === 'ADAPTER_LAUNCH_TIMEOUT'
+        ? '启动许可发出后、执行前检查超过受信时间上限'
+        : '本次自动调度身份已经停止，禁止继续产生新效果';
+    return createRuntimeError(code, message, { details: { stage, reason } });
+  }
+
+  function assertControlUsable(control, stage) {
+    if (!control.active) throw controlError(control.reason, stage);
+    if (control.phase === 'executing') return;
+    if (trustedNowMs() >= control.deadlineAt) {
+      const reason = control.phase === 'pre-permit'
+        ? 'ADAPTER_PREFLIGHT_TIMEOUT'
+        : 'ADAPTER_LAUNCH_TIMEOUT';
+      control.revoke(reason);
+      throw controlError(reason, stage);
+    }
+  }
+
+  async function awaitControlled(control, operation, stage) {
+    assertControlUsable(control, stage);
+    let timer = null;
+    let unsubscribe = () => {};
+    const cancelled = new Promise((_, reject) => {
+      unsubscribe = control.subscribe(reason => reject(controlError(reason, stage)));
+      if (control.phase !== 'executing') {
+        const remaining = Math.max(0, control.deadlineAt - trustedNowMs());
+        timer = setTimeout(() => {
+          if (control.phase !== 'executing'
+              && trustedNowMs() >= control.deadlineAt) {
+            control.revoke(control.phase === 'pre-permit'
+              ? 'ADAPTER_PREFLIGHT_TIMEOUT' : 'ADAPTER_LAUNCH_TIMEOUT');
+          }
+        }, Math.min(remaining + 1, 2_147_483_647));
+        timer?.unref?.();
+      }
+    });
+    try {
+      return await Promise.race([
+        Promise.resolve().then(operation),
+        cancelled
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      unsubscribe();
+    }
+  }
 
   async function assertAuthorized(trusted, run, stage) {
     if (!authorize) return;
@@ -208,7 +281,7 @@ export function createMissionRunLauncher({
     });
   }
 
-  async function preflight(trusted, request) {
+  async function preflight(trusted, request, control) {
     const ids = {
       projectId: trusted.projectId,
       missionId: trusted.missionId
@@ -232,27 +305,59 @@ export function createMissionRunLauncher({
         || pickRun(run, 'lease_expires_at', 'leaseExpiresAt') <= now) {
       throw createRuntimeError('RUN_LEASE_NOT_HELD', 'Run 租约已过期');
     }
-    await assertAuthorized(trusted, run, 'pre-adapter');
+    assertControlUsable(control, 'pre-adapter-authorized');
+    await awaitControlled(
+      control, () => assertAuthorized(trusted, run, 'pre-adapter'),
+      'pre-adapter-authorized'
+    );
+    assertControlUsable(control, 'pre-adapter-authorized');
     // Read-only fast check before credentials and Adapter hooks. The same
     // mutable facts are checked again under the write lock in beginRunLaunch.
     repository.validateRunDispatchEligibility({ ...ids, runId:run.id });
+    repository.validateRunLaunchCurrent({
+      ...ids,
+      runId: run.id,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration
+    });
 
     // Worktree ownership is part of pre-permit eligibility. Check it before
     // runtime/adapter lookup, credential access and Adapter preflight so an
     // unbound or replaced workspace cannot reach an external runtime boundary.
     let managedWorkspace = null;
     if (worktreeManager) {
-      managedWorkspace = await worktreeManager.verifyRunWorkspace({
-        projectId:trusted.projectId,
-        missionId:trusted.missionId,
-        runId:run.id,
-        purpose:'pre-adapter',
-        requireClean:run.workspaceMode !== 'read_only',
-        expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
-        requireActive:run.workspaceMode !== 'read_only'
+      managedWorkspace = await awaitControlled(
+        control,
+        () => worktreeManager.verifyRunWorkspace({
+          projectId:trusted.projectId,
+          missionId:trusted.missionId,
+          runId:run.id,
+          purpose:'pre-adapter',
+          requireClean:run.workspaceMode !== 'read_only',
+          expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
+          requireActive:run.workspaceMode !== 'read_only'
+        }),
+        'pre-adapter-workspace'
+      );
+      assertControlUsable(control, 'pre-adapter-workspace');
+      repository.validateRunLaunchCurrent({
+        ...ids,
+        runId: run.id,
+        actor: trusted.actor,
+        expectedGeneration: request.expectedGeneration
       });
     }
-    await assertRunBaselineCurrent(trusted, run, 'pre-adapter');
+    await awaitControlled(
+      control, () => assertRunBaselineCurrent(trusted, run, 'pre-adapter'),
+      'pre-adapter-baseline'
+    );
+    assertControlUsable(control, 'pre-adapter-baseline');
+    repository.validateRunLaunchCurrent({
+      ...ids,
+      runId: run.id,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration
+    });
 
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
@@ -443,8 +548,17 @@ export function createMissionRunLauncher({
       parentPermission: permissionScope
     });
 
-    const workspaceObservation = await inspectRunWorkspaceRoot({
-      mission, run, managedWorkspace
+    const workspaceObservation = await awaitControlled(
+      control,
+      () => inspectRunWorkspaceRoot({ mission, run, managedWorkspace }),
+      'pre-adapter-workspace-root'
+    );
+    assertControlUsable(control, 'pre-adapter-workspace-root');
+    repository.validateRunLaunchCurrent({
+      ...ids,
+      runId: run.id,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration
     });
     if (!workspaceObservation.valid) {
       throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', workspaceObservation.message, {
@@ -472,31 +586,74 @@ export function createMissionRunLauncher({
       if (!credentialStore) {
         throw createRuntimeError('CREDENTIAL_BACKEND_UNAVAILABLE', '没有可用的安全凭证后端');
       }
-      await credentialStore.inspectBinding({ ref: credentialRef, context: credentialBinding });
+      await awaitControlled(
+        control,
+        () => credentialStore.inspectBinding({
+          ref: credentialRef, context: credentialBinding
+        }),
+        'pre-adapter-credential'
+      );
+      assertControlUsable(control, 'pre-adapter-credential');
     }
+    assertControlUsable(control, 'adapter-preflight');
+    repository.validateRunLaunchCurrent({
+      ...ids,
+      runId: run.id,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration
+    });
+    const preflightStartedAt = currentTime();
+    control.preflightStartedAt = preflightStartedAt;
     if (typeof adapter.preflight === 'function') {
-      await adapter.preflight({
+      try {
+        await awaitControlled(
+          control,
+          () => adapter.preflight({
+            runId: run.id,
+            projectId: trusted.projectId,
+            missionId: trusted.missionId,
+            provider: run.provider,
+            model: run.model,
+            workspaceMode: run.workspaceMode,
+            workspacePath,
+            budget: structuredClone(budget),
+            permissionScope: structuredClone(permissionScope),
+            timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
+          }),
+          'adapter-preflight'
+        );
+      } catch (error) {
+        control.preflightFailureSource = 'adapter';
+        throw error;
+      }
+      assertControlUsable(control, 'adapter-preflight');
+      repository.validateRunLaunchCurrent({
+        ...ids,
         runId: run.id,
-        projectId: trusted.projectId,
-        missionId: trusted.missionId,
-        provider: run.provider,
-        model: run.model,
-        workspaceMode: run.workspaceMode,
-        workspacePath,
-        budget: structuredClone(budget),
-        permissionScope: structuredClone(permissionScope),
-        timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
+        actor: trusted.actor,
+        expectedGeneration: request.expectedGeneration
       });
     }
     if (worktreeManager) {
-      const postAdapterWorkspace = await worktreeManager.verifyRunWorkspace({
-        projectId:trusted.projectId,
-        missionId:trusted.missionId,
-        runId:run.id,
-        purpose:'post-adapter-preflight',
-        requireClean:run.workspaceMode !== 'read_only',
-        expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
-        requireActive:run.workspaceMode !== 'read_only'
+      const postAdapterWorkspace = await awaitControlled(
+        control,
+        () => worktreeManager.verifyRunWorkspace({
+          projectId:trusted.projectId,
+          missionId:trusted.missionId,
+          runId:run.id,
+          purpose:'post-adapter-preflight',
+          requireClean:run.workspaceMode !== 'read_only',
+          expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
+          requireActive:run.workspaceMode !== 'read_only'
+        }),
+        'post-adapter-preflight-workspace'
+      );
+      assertControlUsable(control, 'post-adapter-preflight-workspace');
+      repository.validateRunLaunchCurrent({
+        ...ids,
+        runId: run.id,
+        actor: trusted.actor,
+        expectedGeneration: request.expectedGeneration
       });
       if (!sameRunWorkspaceRoot(workspaceObservation, postAdapterWorkspace)) {
         throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
@@ -505,15 +662,26 @@ export function createMissionRunLauncher({
           });
       }
     }
-    await assertRunBaselineCurrent(
-      trusted, run, 'post-adapter-preflight'
+    await awaitControlled(
+      control,
+      () => assertRunBaselineCurrent(
+        trusted, run, 'post-adapter-preflight'
+      ),
+      'post-adapter-preflight-baseline'
     );
+    assertControlUsable(control, 'post-adapter-preflight-baseline');
+    repository.validateRunLaunchCurrent({
+      ...ids,
+      runId: run.id,
+      actor: trusted.actor,
+      expectedGeneration: request.expectedGeneration
+    });
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
       workspacePath, workspaceObservation, credentialBinding, credentialRef,
       policy: effectiveCapabilities,
-      boundPolicy
+      boundPolicy, preflightStartedAt
     };
   }
 
@@ -596,6 +764,28 @@ export function createMissionRunLauncher({
     };
     await captureOutcomeSnapshot(input, plan.run.id, false);
     return result;
+  }
+
+  async function postPreflightFailure(input, run, error) {
+    const serialized = safeErrorMessage(error);
+    try {
+      await Promise.resolve(repository.recordPreflightFailure({
+        projectId: input.projectId,
+        missionId: input.missionId,
+        runId: run.id,
+        actor: input.actor,
+        expectedGeneration: input.generation,
+        idempotencyKey: commandKey(
+          'preflight-failed', run.id, input.generation
+        ),
+        failureCode: serialized.code,
+        failureSummary: serialized.message
+      }));
+      return true;
+    } catch {
+      // A concurrent cancel, recovery or lease change remains authoritative.
+      return false;
+    }
   }
 
   async function markUncertain(input, plan, error, visibleResult = null, started = true) {
@@ -703,13 +893,25 @@ export function createMissionRunLauncher({
       }
       return replayLaunchResult(request.runId, replay);
     }
+    const scheduledControl = TRUSTED_CONTROLS.get(trusted) || null;
+    const localNow = trustedNowMs();
+    const leaseDeadline = initialRun?.leaseExpiresAt
+      ? Date.parse(initialRun.leaseExpiresAt) : Number.MAX_SAFE_INTEGER;
+    const control = scheduledControl || createDispatchControl({
+      deadlineAt: Math.min(
+        localNow + preflightTimeoutSeconds * 1000,
+        leaseDeadline > localNow ? leaseDeadline - 1 : leaseDeadline
+      ),
+      label: `manual-launch:${request.runId}:${request.expectedGeneration}`
+    });
     let plan;
     try {
-      plan = await preflight(trusted, request);
+      plan = await preflight(trusted, request, control);
     } catch (error) {
       if (error?.code === 'RATE_LIMITED' && initialDispatch?.status === 'claimed') {
         const deferred = repository.deferRateLimitedRun({
           ...launchInput,
+          preflightStartedAt: control.preflightStartedAt ?? currentTime(),
           baseDelaySeconds: normalizedRateLimitPolicy.baseDelaySeconds,
           maxDelaySeconds: normalizedRateLimitPolicy.maxDelaySeconds,
           maxAttempts: normalizedRateLimitPolicy.maxAttempts,
@@ -723,38 +925,96 @@ export function createMissionRunLauncher({
         const deferred = repository.requeueProviderBlockedClaim(launchInput);
         return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
       }
+      if (initialDispatch?.status === 'claimed'
+          && error?.code !== 'SCHEDULER_DISPATCH_STOPPED'
+          && (
+            error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
+            || control.preflightFailureSource === 'adapter'
+          )) {
+        error.preflightFailureSource = 'adapter';
+        await postPreflightFailure({
+          ...ids,
+          actor: trusted.actor,
+          generation: request.expectedGeneration
+        }, initialRun, error);
+      }
       throw error;
     }
-    const strictCurrent = worktreeManager
-      ? await worktreeManager.verifyRunWorkspace({
-        projectId:trusted.projectId,
-        missionId:trusted.missionId,
-        runId:plan.run.id,
-        purpose:'pre-permit',
-        requireClean:plan.run.workspaceMode !== 'read_only',
-        expectedHead:plan.run.workspaceMode === 'read_only' ? null : plan.run.baseCommit,
-        requireActive:plan.run.workspaceMode !== 'read_only'
-      })
-      : null;
-    const currentWorkspace = await inspectRunWorkspaceRoot({
-      mission: plan.mission, run: plan.run,
-      managedWorkspace: strictCurrent
-    });
-    if (!currentWorkspace.valid) {
-      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', currentWorkspace.message, {
-        details: { reason: currentWorkspace.reason }
+    let strictCurrent;
+    try {
+      assertControlUsable(control, 'pre-permit-workspace');
+      strictCurrent = worktreeManager
+        ? await awaitControlled(
+          control,
+          () => worktreeManager.verifyRunWorkspace({
+            projectId:trusted.projectId,
+            missionId:trusted.missionId,
+            runId:plan.run.id,
+            purpose:'pre-permit',
+            requireClean:plan.run.workspaceMode !== 'read_only',
+            expectedHead:plan.run.workspaceMode === 'read_only'
+              ? null : plan.run.baseCommit,
+            requireActive:plan.run.workspaceMode !== 'read_only'
+          }),
+          'pre-permit-workspace'
+        )
+        : null;
+      assertControlUsable(control, 'pre-permit-workspace');
+      repository.validateRunLaunchCurrent({
+        ...ids,
+        runId: plan.run.id,
+        actor: trusted.actor,
+        expectedGeneration: request.expectedGeneration
       });
+    } catch (error) {
+      if (error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
+          || control.preflightFailureSource === 'adapter') {
+        await postPreflightFailure({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan.run, error);
+      }
+      throw error;
     }
-    if (!sameRunWorkspaceRoot(plan.workspaceObservation, currentWorkspace)) {
-      throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
-        'Run 工作区在 preflight 期间被替换，拒绝发放启动许可', {
-          details: { reason: 'RUN_ROOT_CHANGED_DURING_PREFLIGHT' }
+    try {
+      const currentWorkspace = await awaitControlled(
+        control,
+        () => inspectRunWorkspaceRoot({
+          mission: plan.mission, run: plan.run,
+          managedWorkspace: strictCurrent
+        }),
+        'pre-permit-workspace-root'
+      );
+      assertControlUsable(control, 'pre-permit-workspace-root');
+      if (!currentWorkspace.valid) {
+        throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', currentWorkspace.message, {
+          details: { reason: currentWorkspace.reason }
         });
+      }
+      if (!sameRunWorkspaceRoot(plan.workspaceObservation, currentWorkspace)) {
+        throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
+          'Run 工作区在 preflight 期间被替换，拒绝发放启动许可', {
+            details: { reason: 'RUN_ROOT_CHANGED_DURING_PREFLIGHT' }
+          });
+      }
+      await awaitControlled(
+        control, () => assertRunBaselineCurrent(trusted, plan.run, 'pre-permit'),
+        'pre-permit-baseline'
+      );
+      assertControlUsable(control, 'pre-permit-baseline');
+      await awaitControlled(
+        control, () => assertAuthorized(trusted, plan.run, 'pre-permit'),
+        'pre-permit-authorized'
+      );
+      assertControlUsable(control, 'pre-permit-authorized');
+    } catch (error) {
+      if (error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
+          || control.preflightFailureSource === 'adapter') {
+        await postPreflightFailure({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan.run, error);
+      }
+      throw error;
     }
-    await assertRunBaselineCurrent(
-      trusted, plan.run, 'pre-permit'
-    );
-    await assertAuthorized(trusted, plan.run, 'pre-permit');
 
     let permit;
     try {
@@ -768,6 +1028,7 @@ export function createMissionRunLauncher({
       throw error;
     }
     if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
+    control.setPhase('post-permit');
 
     const activeKey = `${plan.run.id}\0${request.expectedGeneration}`;
     const controller = new AbortController();
@@ -845,34 +1106,69 @@ export function createMissionRunLauncher({
 
     try {
       try {
-        await assertRunBaselineCurrent(
-          trusted, plan.run, 'post-permit'
+        await awaitControlled(
+          control,
+          () => assertRunBaselineCurrent(
+            trusted, plan.run, 'post-permit'
+          ),
+          'post-permit-baseline'
         );
+        assertControlUsable(control, 'post-permit-baseline');
+        repository.validateRunLaunchCurrent({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration
+        });
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
         }, plan, error, null, false);
       }
       if (plan.credentialRef) {
-        credential = await credentialStore.resolve({
-          ref: plan.credentialRef,
-          context: plan.credentialBinding
-        });
-        secrets.push(credential);
+        try {
+          assertControlUsable(control, 'post-permit-credential');
+          credential = await awaitControlled(
+            control,
+            () => credentialStore.resolve({
+              ref: plan.credentialRef,
+              context: plan.credentialBinding
+            }),
+            'post-permit-credential'
+          );
+          assertControlUsable(control, 'post-permit-credential');
+          repository.validateRunLaunchCurrent({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration
+          });
+          secrets.push(credential);
+        } catch (error) {
+          return await markUncertain({
+            ...ids, actor:trusted.actor, generation:request.expectedGeneration
+          }, plan, error, null, false);
+        }
       }
       let executionWorkspacePath = plan.workspacePath;
       if (worktreeManager) {
         try {
-          const postPermitWorkspace = await worktreeManager.verifyRunWorkspace({
-            projectId:trusted.projectId,
-            missionId:trusted.missionId,
-            runId:plan.run.id,
-            purpose:'post-permit',
-            requireClean:plan.run.workspaceMode !== 'read_only',
-            expectedHead:plan.run.workspaceMode === 'read_only'
-              ? null : plan.run.baseCommit,
-            requireActive:plan.run.workspaceMode !== 'read_only'
-          });
+          assertControlUsable(control, 'post-permit-workspace');
+          const postPermitWorkspace = await awaitControlled(
+            control,
+            () => worktreeManager.verifyRunWorkspace({
+              projectId:trusted.projectId,
+              missionId:trusted.missionId,
+              runId:plan.run.id,
+              purpose:'post-permit',
+              requireClean:plan.run.workspaceMode !== 'read_only',
+              expectedHead:plan.run.workspaceMode === 'read_only'
+                ? null : plan.run.baseCommit,
+              requireActive:plan.run.workspaceMode !== 'read_only'
+            }),
+            'post-permit-workspace'
+          );
+          assertControlUsable(control, 'post-permit-workspace');
           if (!sameRunWorkspaceRoot(plan.workspaceObservation, postPermitWorkspace)) {
             throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
               '发放启动许可后 Run 工作区被替换，拒绝调用执行器', {
@@ -880,6 +1176,12 @@ export function createMissionRunLauncher({
               });
           }
           executionWorkspacePath = postPermitWorkspace.path;
+          repository.validateRunLaunchCurrent({
+            ...ids,
+            runId: plan.run.id,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration
+          });
         } catch (error) {
           return await markUncertain({
             ...ids, actor:trusted.actor, generation:request.expectedGeneration
@@ -887,9 +1189,20 @@ export function createMissionRunLauncher({
         }
       }
       try {
-        await assertRunBaselineCurrent(
-          trusted, plan.run, 'post-permit-workspace'
+        await awaitControlled(
+          control,
+          () => assertRunBaselineCurrent(
+            trusted, plan.run, 'post-permit-workspace'
+          ),
+          'post-permit-workspace-baseline'
         );
+        assertControlUsable(control, 'post-permit-workspace-baseline');
+        repository.validateRunLaunchCurrent({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration
+        });
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
@@ -1080,6 +1393,31 @@ export function createMissionRunLauncher({
           }
         }
       });
+
+      try {
+        // This is the final synchronous fence before entering Adapter code.
+        // No await is allowed between these checks and execute(), so a stop,
+        // cancellation, lease loss, profile change or deadline can no longer
+        // race a new child start through this JavaScript turn.
+        assertControlUsable(control, 'pre-execute');
+        repository.validateRunLaunchCurrent({
+          ...ids,
+          runId: plan.run.id,
+          actor: trusted.actor,
+          expectedGeneration: request.expectedGeneration
+        });
+        if (controller.signal.aborted || activeEntry.cancelRequested) {
+          throw createRuntimeError(
+            'RUN_CANCELLATION_REQUESTED',
+            'Run 已收到取消信号，禁止调用执行器'
+          );
+        }
+        control.setPhase('executing');
+      } catch (error) {
+        return await markUncertain({
+          ...ids, actor:trusted.actor, generation:request.expectedGeneration
+        }, plan, error, null, false);
+      }
 
       let rawResult;
       try {

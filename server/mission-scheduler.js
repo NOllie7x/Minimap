@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
 import { createTrustedMissionRunContext } from './mission-run-launcher.js';
+import {
+  createDispatchControl, DEFAULT_LAUNCH_TIMEOUT_SECONDS
+} from './dispatch-control.js';
 
 const RUNNABLE_TASK_STATES = new Set(['ready', 'in_progress']);
 const TERMINAL_RUN_STATES = new Set(['completed', 'failed', 'cancelled']);
@@ -40,6 +43,8 @@ function issue(error) {
     code: typeof error?.code === 'string' ? error.code : 'SCHEDULER_ERROR',
     status: Number.isSafeInteger(error?.status) ? error.status : 500,
     message: typeof error?.message === 'string' ? error.message : String(error),
+    ...(error?.preflightFailureSource
+      ? { preflightFailureSource: error.preflightFailureSource } : {}),
     details: error?.details && typeof error.details === 'object'
       ? structuredClone(error.details) : {}
   };
@@ -51,7 +56,8 @@ export function createMissionScheduler({
   launcher,
   clock = () => new Date(),
   actor = `system:scheduler:${process.pid}:${crypto.randomUUID()}`,
-  leaseTtlSeconds = 30
+  leaseTtlSeconds = 30,
+  preflightTimeoutSeconds = DEFAULT_LAUNCH_TIMEOUT_SECONDS
 }) {
   if (!repository || !lifecycle || !launcher) {
     throw schedulerError('Scheduler 需要 repository、lifecycle 与 launcher');
@@ -60,10 +66,13 @@ export function createMissionScheduler({
     throw schedulerError('Scheduler actor 无效');
   }
   positiveInteger(leaseTtlSeconds, 'leaseTtlSeconds');
+  positiveInteger(preflightTimeoutSeconds, 'preflightTimeoutSeconds');
   const inflight = new Map();
   const ownedLeases = new Map();
   const failedLaunches = new Map();
   let dispatchAllowed = true;
+  let dispatchEpoch = { active: true, id: 0 };
+  let activeScans = 0;
 
   function currentIso() {
     const value = clock();
@@ -95,6 +104,17 @@ export function createMissionScheduler({
     return { manager, worker };
   }
 
+  function launchContext(projectId, missionId, control) {
+    return createTrustedMissionRunContext({
+      actor,
+      projectId,
+      missionId,
+      role: 'worker',
+      actions: ['launch', 'status'],
+      control
+    });
+  }
+
   function keyFor(action, mission, plan, task, run = null, extra = {}) {
     const version = Object.hasOwn(extra, 'version')
       ? extra.version
@@ -124,8 +144,8 @@ export function createMissionScheduler({
     record(result.waiting, action, details);
   }
 
-  function stopAtPause(result, mission, task, action) {
-    if (dispatchAllowed) return false;
+  function stopAtPause(result, mission, task, action, epoch = dispatchEpoch) {
+    if (dispatchAllowed && epoch.active && epoch === dispatchEpoch) return false;
     result.paused = true;
     record(result.skipped, action, {
       projectId: mission.projectId,
@@ -136,7 +156,18 @@ export function createMissionScheduler({
     return true;
   }
 
-  function startLaunch({ mission, plan, task, run, contexts, result }) {
+  function startLaunch({ mission, plan, task, run, result, epoch }) {
+    if (!epoch.active || epoch !== dispatchEpoch) {
+      result.paused = true;
+      record(result.skipped, 'launch_discarded_after_stop', {
+        projectId: mission.projectId,
+        missionId: mission.missionId,
+        taskId: task.id,
+        runId: run.id,
+        generation: run.leaseGeneration
+      });
+      return;
+    }
     const launchKey = keyFor('launch', mission, plan, task, run);
     const leaseKey = `${run.id}\0${run.leaseGeneration}`;
     if (inflight.has(launchKey)) {
@@ -160,8 +191,15 @@ export function createMissionScheduler({
       });
       return;
     }
+    const control = createDispatchControl({
+      deadlineAt: Date.parse(currentIso()) + preflightTimeoutSeconds * 1000,
+      label: `scheduler-launch:${run.id}:${run.leaseGeneration}`
+    });
+    const launchTrusted = launchContext(
+      mission.projectId, mission.missionId, control
+    );
     const launchPromise = Promise.resolve()
-      .then(() => launcher.launch(contexts.worker, {
+      .then(() => launcher.launch(launchTrusted, {
         runId: run.id,
         expectedGeneration: run.leaseGeneration,
         idempotencyKey: launchKey
@@ -185,7 +223,7 @@ export function createMissionScheduler({
     const trackedPromise = launchPromise;
     entry.promise = trackedPromise;
     inflight.set(launchKey, entry);
-    trackedPromise.then(settled => {
+    trackedPromise.then(async settled => {
       if (settled.ok) {
         const value = settled.value;
         if (value?.rateLimited === true) {
@@ -211,6 +249,77 @@ export function createMissionScheduler({
           });
         }
       } else {
+        if (settled.error.code === 'SCHEDULER_DISPATCH_STOPPED') {
+          try {
+            const currentRun = reloadRun(
+              mission.projectId, mission.missionId, run.id
+            );
+            const currentDispatch = repository.getRunDispatch({
+              projectId: mission.projectId,
+              missionId: mission.missionId,
+              runId: run.id
+            });
+            if (currentDispatch?.status === 'claimed'
+                && currentRun.leaseOwner === actor
+                && currentRun.leaseGeneration === run.leaseGeneration) {
+              repository.releaseRunLease({
+                projectId: mission.projectId,
+                missionId: mission.missionId,
+                runId: run.id,
+                actor,
+                expectedGeneration: run.leaseGeneration,
+                idempotencyKey: keyFor(
+                  'release-stopped', mission, plan, task, currentRun, {
+                    generation: run.leaseGeneration
+                  }
+                )
+              });
+            }
+          } catch {
+            // Lease expiry recovery remains authoritative when release races.
+          }
+          record(result.skipped, 'launch_revoked_after_stop', {
+            projectId: mission.projectId,
+            missionId: mission.missionId,
+            taskId: task.id,
+            runId: run.id,
+            generation: run.leaseGeneration
+          });
+          return;
+        }
+        try {
+          const currentRun = reloadRun(
+            mission.projectId, mission.missionId, run.id
+          );
+          const currentDispatch = repository.getRunDispatch({
+            projectId: mission.projectId,
+            missionId: mission.missionId,
+            runId: run.id
+          });
+          if ((settled.error.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
+              || settled.error.preflightFailureSource === 'adapter')
+              && currentRun.state === 'dispatching'
+              && currentDispatch?.status === 'claimed'
+              && currentRun.leaseOwner === actor
+              && currentRun.leaseGeneration === run.leaseGeneration) {
+            repository.recordPreflightFailure({
+              projectId: mission.projectId,
+              missionId: mission.missionId,
+              runId: run.id,
+              actor,
+              expectedGeneration: run.leaseGeneration,
+              idempotencyKey: keyFor(
+                'preflight-failed', mission, plan, task, currentRun, {
+                  generation: run.leaseGeneration
+                }
+              ),
+              failureCode: settled.error.code,
+              failureSummary: settled.error.message
+            });
+          }
+        } catch {
+          // The Launcher or lease recovery may already have settled this claim.
+        }
         if (failedLaunches.size >= 256) {
           failedLaunches.delete(failedLaunches.keys().next().value);
         }
@@ -224,14 +333,15 @@ export function createMissionScheduler({
           error: settled.error
         });
       }
-    });
+    }).catch(() => {});
     ownedLeases.set(leaseKey, {
       leaseKey,
       launchKey,
       projectId: mission.projectId,
       missionId: mission.missionId,
       runId: run.id,
-      generation: run.leaseGeneration
+      generation: run.leaseGeneration,
+      control
     });
     record(result.started, 'launch_started', {
       projectId: mission.projectId,
@@ -242,8 +352,8 @@ export function createMissionScheduler({
     });
   }
 
-  async function processTask(mission, plan, task, missionContexts, result) {
-    if (stopAtPause(result, mission, task, 'dispatch_paused_before_task')) return;
+  async function processTask(mission, plan, task, missionContexts, result, epoch) {
+    if (stopAtPause(result, mission, task, 'dispatch_paused_before_task', epoch)) return;
     if (!RUNNABLE_TASK_STATES.has(task.state)) {
       if (task.state !== 'done') {
         record(result.skipped, 'task_not_runnable', {
@@ -265,7 +375,7 @@ export function createMissionScheduler({
     });
     let run = attempts.at(-1) || null;
     if (!run) {
-      if (stopAtPause(result, mission, task, 'dispatch_paused_before_create')) return;
+      if (stopAtPause(result, mission, task, 'dispatch_paused_before_create', epoch)) return;
       const attempt = 1;
       const createKey = keyFor('create', mission, plan, task, null, { attempt });
       const created = lifecycle.createExecutionRun(missionContexts.manager, {
@@ -296,7 +406,7 @@ export function createMissionScheduler({
 
     if (run.state === 'pending') {
       if (!run.worktreePath) {
-        if (stopAtPause(result, mission, task, 'dispatch_paused_before_prepare')) return;
+        if (stopAtPause(result, mission, task, 'dispatch_paused_before_prepare', epoch)) return;
         const prepareKey = keyFor('prepare', mission, plan, task, run);
         await lifecycle.prepareExecutionWorkspace(missionContexts.manager, {
           missionId: mission.missionId,
@@ -312,9 +422,9 @@ export function createMissionScheduler({
           runId: run.id,
           version: run.version
         });
-        if (stopAtPause(result, mission, task, 'dispatch_paused_after_prepare')) return;
+        if (stopAtPause(result, mission, task, 'dispatch_paused_after_prepare', epoch)) return;
       }
-      if (stopAtPause(result, mission, task, 'dispatch_paused_before_enqueue')) return;
+      if (stopAtPause(result, mission, task, 'dispatch_paused_before_enqueue', epoch)) return;
       const enqueueKey = keyFor('enqueue', mission, plan, task, run);
       await lifecycle.enqueueExecutionRun(missionContexts.manager, {
         missionId: mission.missionId,
@@ -330,7 +440,7 @@ export function createMissionScheduler({
         runId: run.id,
         version: run.version
       });
-      if (stopAtPause(result, mission, task, 'dispatch_paused_after_enqueue')) return;
+      if (stopAtPause(result, mission, task, 'dispatch_paused_after_enqueue', epoch)) return;
     }
 
     let dispatch = repository.getRunDispatch({
@@ -339,7 +449,7 @@ export function createMissionScheduler({
       runId: run.id
     });
     if (run.state === 'dispatching' && dispatch?.status === 'queued') {
-      if (stopAtPause(result, mission, task, 'dispatch_paused_before_claim')) return;
+      if (stopAtPause(result, mission, task, 'dispatch_paused_before_claim', epoch)) return;
       const assessment = repository.assessRunDispatchEligibility({
         projectId: mission.projectId,
         missionId: mission.missionId,
@@ -377,7 +487,7 @@ export function createMissionScheduler({
         runId: run.id,
         generation: claimed.generation
       });
-      if (!dispatchAllowed) {
+      if (!dispatchAllowed || !epoch.active || epoch !== dispatchEpoch) {
         const releaseKey = keyFor('release-paused', mission, plan, task, run, {
           generation: claimed.generation
         });
@@ -436,8 +546,8 @@ export function createMissionScheduler({
         });
         return;
       }
-      if (stopAtPause(result, mission, task, 'dispatch_paused_before_launch')) return;
-      startLaunch({ mission, plan, task, run, contexts: missionContexts, result });
+      if (stopAtPause(result, mission, task, 'dispatch_paused_before_launch', epoch)) return;
+      startLaunch({ mission, plan, task, run, result, epoch });
       return;
     }
 
@@ -455,7 +565,7 @@ export function createMissionScheduler({
     }
 
     if (run.state === 'blocked' && dispatch?.status === 'exited') {
-      if (stopAtPause(result, mission, task, 'dispatch_paused_before_verify')) return;
+      if (stopAtPause(result, mission, task, 'dispatch_paused_before_verify', epoch)) return;
       const verificationId = `scheduler-verify-${run.id}-a${run.attempt}-g${run.leaseGeneration}`;
       const verifyKey = keyFor('verify', mission, plan, task, run, {
         generation: run.leaseGeneration,
@@ -509,6 +619,8 @@ export function createMissionScheduler({
 
   async function scanOnce() {
     const startedAt = currentIso();
+    const epoch = dispatchEpoch;
+    activeScans += 1;
     const result = {
       startedAt,
       completedAt: null,
@@ -530,7 +642,7 @@ export function createMissionScheduler({
       paused: false
     };
     try {
-      if (!dispatchAllowed) {
+      if (!dispatchAllowed || !epoch.active || epoch !== dispatchEpoch) {
         result.paused = true;
         return result;
       }
@@ -538,6 +650,7 @@ export function createMissionScheduler({
       const missions = repository.listRunningMissionsForDispatch();
       result.scannedMissions = missions.length;
       for (const mission of missions) {
+        if (!dispatchAllowed || !epoch.active || epoch !== dispatchEpoch) break;
         const plan = repository.getApprovedMissionPlan(
           mission.projectId, mission.missionId
         );
@@ -563,9 +676,13 @@ export function createMissionScheduler({
         );
         for (const task of tasks) {
           result.scannedTasks += 1;
-          if (stopAtPause(result, mission, task, 'dispatch_paused_before_scan_task')) break;
+          if (stopAtPause(
+            result, mission, task, 'dispatch_paused_before_scan_task', epoch
+          )) break;
           try {
-            await processTask(mission, plan, task, missionContexts, result);
+            await processTask(
+              mission, plan, task, missionContexts, result, epoch
+            );
           } catch (error) {
             result.errors.push({
               action: 'task_schedule_failed',
@@ -579,6 +696,7 @@ export function createMissionScheduler({
       }
       return result;
     } finally {
+      activeScans = Math.max(0, activeScans - 1);
       result.completedAt = currentIso();
     }
   }
@@ -586,7 +704,39 @@ export function createMissionScheduler({
   function maintainLeases() {
     const renewed = [];
     const lost = [];
+    const now = currentIso();
+    const nowMs = Date.parse(now);
     for (const lease of [...ownedLeases.values()]) {
+      if (lease.control) {
+        if (!lease.control.active) {
+          ownedLeases.delete(lease.leaseKey);
+          lost.push({
+            runId: lease.runId,
+            generation: lease.generation,
+            error: {
+              code: lease.control.reason || 'SCHEDULER_DISPATCH_STOPPED',
+              message: '本次自动调度身份已失效，停止续租'
+            }
+          });
+          continue;
+        }
+        if (lease.control.phase !== 'executing' && nowMs >= lease.control.deadlineAt) {
+          const reason = lease.control.phase === 'pre-permit'
+            ? 'ADAPTER_PREFLIGHT_TIMEOUT'
+            : 'ADAPTER_LAUNCH_TIMEOUT';
+          lease.control.revoke(reason);
+          ownedLeases.delete(lease.leaseKey);
+          lost.push({
+            runId: lease.runId,
+            generation: lease.generation,
+            error: {
+              code: reason,
+              message: '启动前检查超过受信时间上限，停止续租'
+            }
+          });
+          continue;
+        }
+      }
       try {
         const receipt = repository.renewRunLease({
           projectId: lease.projectId,
@@ -628,7 +778,9 @@ export function createMissionScheduler({
     return {
       actor,
       leaseTtlSeconds,
+      preflightTimeoutSeconds,
       dispatchAllowed,
+      scanInFlight: activeScans,
       inFlight: [...inflight.values()].map(item => ({
         runId: item.runId,
         generation: item.generation,
@@ -644,11 +796,19 @@ export function createMissionScheduler({
 
   function pauseDispatch() {
     dispatchAllowed = false;
+    dispatchEpoch.active = false;
+    for (const lease of ownedLeases.values()) {
+      lease.control?.revoke('SCHEDULER_DISPATCH_STOPPED');
+    }
     return status();
   }
 
   function resumeDispatch() {
     dispatchAllowed = true;
+    dispatchEpoch = {
+      active: true,
+      id: dispatchEpoch.id + 1
+    };
     return status();
   }
 

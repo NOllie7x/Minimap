@@ -487,9 +487,17 @@ async function failureAndRecoveryCases() {
       assert.equal(adapter.calls, 0);
       assert.equal(prepared.repository.getRunDispatch({
         projectId: 'p', missionId: 'm', runId: prepared.run.id
-      }).status, 'claimed');
+      }).status, 'closed');
+      const failedRun = prepared.repository.getAgentRun({
+        projectId: 'p', missionId: 'm', id: prepared.run.id
+      });
+      assert.equal(failedRun.state, 'failed');
+      assert.equal(failedRun.failureCode, 'AUTH_FAILED');
+      assert.equal(failedRun.leaseOwner, null);
       assert.equal(projectEvents(prepared, prepared.run.id)
         .some(event => event.type === 'run.launch_requested'), false);
+      assert.equal(projectEvents(prepared, prepared.run.id)
+        .filter(event => event.type === 'run.preflight_failed').length, 1);
     } finally { closePreparedRun(prepared); }
   }
   {

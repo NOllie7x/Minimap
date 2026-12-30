@@ -29,6 +29,11 @@ import {
   ACTIVE_MISSION_STATES, PLAN_SCHEMA_VERSION, PLAN_VALIDATOR_VERSION,
   validatePlannerProfile
 } from './mission-plan-validator.js';
+import {
+  PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
+  PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND,
+  providerRateLimitDecisionIsCurrent
+} from './provider-rate-limit-state.js';
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -2152,6 +2157,13 @@ export function createRepository({
       throw invalidArgument('INVALID_DECISION', 'requestedAt 由内部时钟生成，不能由调用方提供');
     }
     const common = decisionCommonValidation(input, GENERIC_DECISION_TYPES);
+    if ([
+      PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
+      PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
+    ].includes(common.context?.kind)) {
+      throw repositoryError(409, 'USE_PROVIDER_RATE_LIMIT_RECOVERY_SERVICE',
+        'Provider 限流恢复决定必须通过受信治理服务申请');
+    }
 
     return decisionTransaction('create', input, common.requestedBy, uow => {
       validateDecisionRelations(common);
@@ -2304,6 +2316,31 @@ export function createRepository({
           decisionId,
           status: current.status
         });
+      }
+      if ([
+        PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
+        PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
+      ].includes(current.context?.kind)) {
+        const provider = current.context.provider;
+        if (typeof provider !== 'string'
+            || !providerRateLimitDecisionIsCurrent(database, row, provider)) {
+          throw repositoryError(409, 'RATE_LIMIT_DECISION_STALE',
+            'Provider 限流状态已变化或决定不属于当前处置事实', {
+              decisionId,
+              provider: typeof provider === 'string' ? provider : null
+            });
+        }
+        if (outcome === 'approved' && resolution?.action !== 'retry') {
+          throw invalidArgument('INVALID_PROVIDER_RATE_LIMIT_RESOLUTION',
+            '批准 Provider 限流决定必须显式选择 retry');
+        }
+      }
+      if (current.context?.kind === 'run_failure_policy'
+          && outcome === 'approved'
+          && !['retry', 'keep_blocked', 'abandon_attempt']
+            .includes(resolution?.action)) {
+        throw invalidArgument('INVALID_RUN_FAILURE_RESOLUTION',
+          '批准 Run 失败决定必须显式选择 retry、keep_blocked 或 abandon_attempt');
       }
       if (current.type === 'run_recovery' && outcome === 'approved' &&
           database.prepare("SELECT 1 FROM run_dispatches WHERE run_id=? AND recovery_decision_id=? AND status='uncertain'")

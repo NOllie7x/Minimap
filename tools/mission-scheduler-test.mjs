@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import {
   createWorktreeFixture, deterministicVerifier, planV2, workstream
@@ -11,7 +13,9 @@ import {
 } from '../server/run-supervisor.js';
 import { createControllableClock } from './controllable-clock.mjs';
 import { createRuntimeError } from '../server/runtime-errors.js';
-import { createTrustedMissionRunContext } from '../server/mission-run-launcher.js';
+import {
+  createMissionRunLauncher, createTrustedMissionRunContext
+} from '../server/mission-run-launcher.js';
 import { createRepository } from '../server/repository.js';
 import {
   createMissionGovernanceService, createTrustedMissionContext
@@ -114,7 +118,7 @@ async function runWorkers(entries) {
 
 function createAutomation(setup, {
   actor = `scheduler-${setup.name}`, leaseTtlSeconds = 30,
-  supervisorOptions = {}
+  supervisorOptions = {}, schedulerOptions = {}
 } = {}) {
   const scheduler = createMissionScheduler({
     repository: setup.repository,
@@ -122,7 +126,8 @@ function createAutomation(setup, {
     launcher: setup.launcher,
     clock: setup.clock,
     actor,
-    leaseTtlSeconds
+    leaseTtlSeconds,
+    ...schedulerOptions
   });
   const supervisor = createRunSupervisor({
     scheduler,
@@ -2304,23 +2309,956 @@ async function d03PredecessorInvalidatedDuringPreflight() {
   console.log('ok: D03 predecessor workspace drift during successor preflight prevents permit and execution');
 }
 
-const selectedCase = process.env.MINIMAP_SCHEDULER_TEST_CASE || null;
-const selected = name => selectedCase === null || selectedCase === name;
-if (selected('d01')) await d01aConcurrencyRegression();
-if (selected('d02-state')) await d02StateOccupancyAndRetirement();
-if (selected('d02-race')) await d02IndependentConnectionRace();
-if (selected('d02-retry')) await d02RetryKeepsConcurrencyLimits();
-if (selected('d03')) await d03DependencyDrivenProgress();
-if (selected('d04')) await d04RateLimitBackoffAndManualRecovery();
-if (selected('d04-lease')) await d04LeaseOwnershipAndStopBoundary();
-if (selected('d04-race')) await d04RateLimitRaceAndCommitRecovery();
-if (selected('d04-preflight-dedupe')) {
-  await d04ClaimedPreflightDedupeAcrossRenewal();
+async function r1EntrySelectionRules() {
+  const inherited = { ...process.env };
+  delete inherited.MINIMAP_SCHEDULER_TEST_CASE;
+  const legacy = spawnSync(
+    process.execPath,
+    ['tools/mission-scheduler-test.mjs'],
+    {
+      cwd: process.cwd(),
+      env: { ...inherited, MINIMAP_SCHEDULER_TEST_CASE: 'd03-startup' },
+      encoding: 'utf8',
+      timeout: 30000
+    }
+  );
+  assert.equal(legacy.status, 1);
+  assert.match(legacy.stderr, /MINIMAP_SCHEDULER_TEST_CASE is retired/);
+  assert.doesNotMatch(legacy.stdout, /PASS S46/);
+
+  const unknown = spawnSync(
+    process.execPath,
+    ['tools/mission-scheduler-test.mjs', '--case=arch-unknown'],
+    {
+      cwd: process.cwd(),
+      env: inherited,
+      encoding: 'utf8',
+      timeout: 30000
+    }
+  );
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /unknown developer case: arch-unknown/);
+  assert.equal((unknown.stdout.match(/^ok:/gm) || []).length, 0);
+
+  const valid = spawnSync(
+    process.execPath,
+    ['tools/mission-scheduler-test.mjs', '--case=d03-startup'],
+    {
+      cwd: process.cwd(),
+      env: inherited,
+      encoding: 'utf8',
+      timeout: 120000
+    }
+  );
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal((valid.stdout.match(/^ok:/gm) || []).length, 1);
+  assert.match(valid.stdout, /D03 startup recovery/);
+  console.log('ok: R1-04 retired environment selection cannot silently trim registered S46 execution');
 }
-if (selected('d03-controls')) await d03FailureIsolationAndControlBoundaries();
-if (selected('d03-startup')) await d03StartupRecoveryOrderAndDedupe();
-if (selected('d03-async')) await d03AsyncGuardsAndStopBoundary();
-if (selected('d03-predecessor-preflight')) {
-  await d03PredecessorInvalidatedDuringPreflight();
+
+async function r1PreflightDeadlineFailureAndDrain() {
+  {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    const entered = gate();
+    const release = gate();
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-preflight-timeout',
+        clock: clock.clock,
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async () => {
+            entered.open();
+            await release.promise;
+          }
+        }
+      });
+      ({ scheduler, supervisor } = createAutomation(setup, {
+        actor: 'scheduler-r1-timeout',
+        leaseTtlSeconds: 30,
+        schedulerOptions: { preflightTimeoutSeconds: 30 }
+      }));
+      const cycle = supervisor.runOnce();
+      await withDeadline(entered.promise, 'stalled preflight');
+      clock.advance(15000);
+      const first = await supervisor.heartbeatOnce();
+      assert.equal(first.renewed.length, 1);
+      clock.advance(15000);
+      const second = await supervisor.heartbeatOnce();
+      assert.equal(second.renewed.length, 0);
+      await withDeadline(scheduler.waitForIdle(), 'timed-out launch settlement');
+      await cycle;
+
+      const run = row(setup, `SELECT id,state,attempt,lease_owner,lease_generation
+        FROM agent_runs WHERE project_id=? AND mission_id=?`,
+      setup.projectId, setup.missionId);
+      assert.equal(run.state, 'failed');
+      assert.equal(run.attempt, 1);
+      assert.equal(run.lease_owner, null);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches WHERE run_id=?`,
+        run.id).status, 'closed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, run.id).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, run.id).n, 0);
+      assert.equal(setup.adapterCounter.calls, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM human_decisions
+        WHERE run_id=? AND status='pending'`, run.id).n, 1);
+
+      release.open();
+      clock.advance(60000);
+      await runAndDrain(supervisor, scheduler, false);
+      assert.equal(row(setup, `SELECT lease_generation AS generation
+        FROM agent_runs WHERE id=?`, run.id).generation, 1);
+      assert.equal(setup.adapterCounter.calls, 0);
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+
+  {
+    let aRunId = null;
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-independent-slot',
+        workstreams: fixture => [
+          workstream(fixture, 'A'),
+          workstream(fixture, 'B')
+        ],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async ({ runId }) => {
+            if (runId === aRunId) {
+              throw createRuntimeError('AUTH_FAILED', 'fixture authentication failure');
+            }
+          }
+        }
+      });
+      const { runA } = await prepareTwoQueued(setup, {
+        aParallelizable: true,
+        bParallelizable: true
+      });
+      aRunId = runA.runId;
+      ({ scheduler, supervisor } = createAutomation(setup, {
+        actor: 'scheduler-r1-slot'
+      }));
+      await runAndDrain(supervisor, scheduler, true);
+      await runAndDrain(supervisor, scheduler, false);
+
+      const states = rows(setup, `SELECT t.workstream_key AS workstreamKey,
+          a.state,d.status,a.attempt,a.lease_generation AS generation
+        FROM agent_runs a JOIN run_dispatches d ON d.run_id=a.id
+        JOIN tasks t ON t.id=a.task_id ORDER BY t.workstream_key`);
+      const a = states.find(item => item.workstreamKey === 'A');
+      const b = states.find(item => item.workstreamKey === 'B');
+      assert.equal(a.state, 'failed');
+      assert.equal(a.status, 'closed');
+      assert.equal(a.attempt, 1);
+      assert.equal(a.generation, 1);
+      assert.equal(b.generation, 1);
+      assert.ok(['blocked', 'completed'].includes(b.state));
+      assert.notEqual(b.status, 'queued');
+      assert.equal(setup.adapterCounter.calls, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, aRunId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, aRunId).n, 0);
+      const failureDecision = row(setup, `SELECT id,context_json
+        FROM human_decisions
+        WHERE run_id=? AND status='pending'
+          AND json_extract(context_json,'$.kind')='run_failure_policy'
+        ORDER BY requested_at DESC,id DESC LIMIT 1`, aRunId);
+      assert.ok(failureDecision);
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: failureDecision.id,
+        outcome: 'approved',
+        resolution: { action: 'retry', reason: 'credential repaired' },
+        idempotencyKey: 'r1-authorize-retry-after-auth'
+      });
+      const retryContext = createTrustedMissionRunContext({
+        actor: 'owner',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'manager',
+        actions: ['retry-run']
+      });
+      const retried = await setup.lifecycle.retryRun(retryContext, {
+        missionId: setup.missionId,
+        runId: aRunId,
+        expectedGeneration: a.generation,
+        expectedAttempt: a.attempt,
+        idempotencyKey: 'r1-explicit-retry-after-auth'
+      });
+      assert.equal(retried.attempt, 2);
+      assert.equal(retried.humanDecisionId, failureDecision.id);
+    } finally {
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+
+  {
+    const entered = gate();
+    const release = gate();
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-drain-preparation',
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        })
+      });
+      const lifecycle = {
+        ...setup.lifecycle,
+        async prepareExecutionWorkspace(trusted, input) {
+          entered.open();
+          await release.promise;
+          return setup.lifecycle.prepareExecutionWorkspace(trusted, input);
+        }
+      };
+      ({ scheduler, supervisor } = createAutomation({ ...setup, lifecycle }, {
+        actor: 'scheduler-r1-drain'
+      }));
+      const cycle = supervisor.runOnce();
+      await withDeadline(entered.promise, 'delayed workspace preparation');
+      supervisor.stop();
+      let drained = false;
+      const draining = supervisor.drain().then(value => {
+        drained = true;
+        return value;
+      });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(drained, false);
+      assert.equal(supervisor.status().cycleInFlight, true);
+      release.open();
+      await cycle;
+      const result = await withDeadline(draining, 'drain after preparation');
+      assert.equal(result.inFlight, 0);
+      assert.equal(result.scanInFlight, 0);
+      const run = row(setup, `SELECT id,state FROM agent_runs
+        WHERE project_id=? AND mission_id=?`, setup.projectId, setup.missionId);
+      assert.equal(run.state, 'pending');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, run.id).n, 0);
+      assert.equal(setup.adapterCounter.calls, 0);
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+  console.log('ok: R1-02 preflight timeout persists bounded failure, frees ready slots, and drain waits for scan work');
 }
-if (selected('d03-wake')) await d03WakeDuringRecoveryAndStopTimers();
+
+async function r1LaunchFinalGuardsAcrossAsyncWaits() {
+  const createGuardedAutomation = (setup, worktreeManager, actor) => {
+    const launcher = createMissionRunLauncher({
+      repository: setup.repository,
+      runtimeMatrix: setup.runtimeMatrix,
+      adapters: [setup.adapter],
+      worktreeManager,
+      integrationManager: setup.integration,
+      currentTime: () => setup.clock().toISOString()
+    });
+    const lifecycle = createMissionRunLifecycleService({
+      repository: setup.repository,
+      runtimeMatrix: setup.runtimeMatrix,
+      launcher,
+      verifier: deterministicVerifier(),
+      worktreeManager,
+      integrationManager: setup.integration,
+      clock: setup.clock
+    });
+    const scheduler = createMissionScheduler({
+      repository: setup.repository,
+      lifecycle,
+      launcher,
+      clock: setup.clock,
+      actor,
+      leaseTtlSeconds: 30
+    });
+    const supervisor = createRunSupervisor({
+      scheduler,
+      worktreeManager,
+      integrationManager: setup.integration,
+      runRecoveryService: setup.recovery
+    });
+    return { launcher, lifecycle, scheduler, supervisor };
+  };
+  const pausedManager = (setup, purpose, entered, release) => {
+    let paused = false;
+    return new Proxy({ ...setup.manager }, {
+      get(target, property) {
+        if (property !== 'verifyRunWorkspace') return target[property];
+        return async input => {
+          const value = await target.verifyRunWorkspace(input);
+          if (!paused && input.purpose === purpose) {
+            paused = true;
+            entered.open();
+            await release.promise;
+          }
+          return value;
+        };
+      }
+    });
+  };
+  const cancelRun = async (setup, lifecycle, idempotencyKey) => {
+    const run = row(setup, `SELECT id,version,lease_generation
+      FROM agent_runs WHERE project_id=? AND mission_id=?`,
+    setup.projectId, setup.missionId);
+    return lifecycle.cancelRun(createTrustedMissionRunContext({
+      actor: 'owner',
+      projectId: setup.projectId,
+      missionId: setup.missionId,
+      role: 'manager',
+      actions: ['cancel']
+    }), {
+      missionId: setup.missionId,
+      runId: run.id,
+      expectedVersion: run.version,
+      expectedGeneration: run.lease_generation,
+      idempotencyKey
+    });
+  };
+  const narrowProfile = setup => {
+    const profile = setup.repository.getAgentProfile(
+      setup.projectId, setup.worker.id
+    );
+    setup.repository.updateAgentProfile(setup.projectId, profile.id, {
+      expectedVersion: profile.version,
+      permissionScope: basePermission({
+        tools: ['read_file'],
+        read: ['src/**'],
+        write: []
+      })
+    });
+  };
+
+  {
+    const entered = gate();
+    const release = gate();
+    let preflightCalls = 0;
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-stop-before-permit',
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async () => {
+            preflightCalls += 1;
+          }
+        }
+      });
+      const manager = pausedManager(setup, 'pre-adapter', entered, release);
+      ({ scheduler, supervisor } = createGuardedAutomation(
+        setup, manager, 'scheduler-r1-stop-before-permit'
+      ));
+      const cycle = supervisor.runOnce();
+      await withDeadline(entered.promise, 'pre-adapter workspace pause');
+      supervisor.stop();
+      await withDeadline(scheduler.waitForIdle(), 'stopped preflight');
+      assert.equal(preflightCalls, 0);
+
+      release.open();
+      await new Promise(resolve => setTimeout(resolve, 30));
+      scheduler.resumeDispatch();
+      await new Promise(resolve => setTimeout(resolve, 30));
+      assert.equal(preflightCalls, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE project_id=? AND mission_id=? AND type='run.launch_requested'`,
+      setup.projectId, setup.missionId).n, 0);
+
+      await cycle;
+      const resumed = await supervisor.runOnce();
+      await scheduler.waitForIdle();
+      assert.equal(resumed.scan.paused, false);
+      assert.equal(preflightCalls, 1);
+      assert.equal(setup.adapterCounter.calls, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE project_id=? AND mission_id=? AND type='run.launch_requested'`,
+      setup.projectId, setup.missionId).n, 1);
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+
+  for (const mode of ['cancel', 'expired', 'profile']) {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    const entered = gate();
+    const release = gate();
+    let hooks = 0;
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: `scheduler-r1-pre-${mode}`,
+        clock: clock.clock,
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async () => {
+            hooks += 1;
+          }
+        }
+      });
+      const manager = pausedManager(setup, 'pre-adapter', entered, release);
+      let lifecycle;
+      ({ lifecycle, scheduler, supervisor } = createGuardedAutomation(
+        setup, manager, `scheduler-r1-pre-${mode}`
+      ));
+      const cycle = supervisor.runOnce();
+      await withDeadline(entered.promise, `pre-adapter ${mode}`);
+      if (mode === 'cancel') {
+        await cancelRun(setup, lifecycle, 'r1-pre-cancel');
+      } else if (mode === 'expired') {
+        clock.advance(30000);
+        setup.repository.recoverDispatchesOnStartup();
+      } else {
+        narrowProfile(setup);
+      }
+      release.open();
+      await cycle;
+      await scheduler.waitForIdle();
+      assert.equal(hooks, 0, `${mode} must not reach Adapter preflight`);
+      assert.equal(setup.adapterCounter.calls, 0, `${mode} must not execute`);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE project_id=? AND mission_id=? AND type='run.launch_requested'`,
+      setup.projectId, setup.missionId).n, 0);
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+
+  for (const mode of ['cancel', 'expired', 'profile', 'stop']) {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    const entered = gate();
+    const release = gate();
+    let hooks = 0;
+    let setup;
+    let lifecycle;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: `scheduler-r1-post-${mode}`,
+        clock: clock.clock,
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        adapterOptions: {
+          preflight: async () => {
+            hooks += 1;
+          }
+        }
+      });
+      const manager = pausedManager(setup, 'post-permit', entered, release);
+      ({ lifecycle, scheduler, supervisor } = createGuardedAutomation(
+        setup, manager, `scheduler-r1-post-${mode}`
+      ));
+      const cycle = supervisor.runOnce();
+      await withDeadline(entered.promise, `post-permit ${mode}`);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE project_id=? AND mission_id=? AND type='run.launch_requested'`,
+      setup.projectId, setup.missionId).n, 1);
+      assert.equal(setup.adapterCounter.calls, 0);
+      if (mode === 'cancel') {
+        await cancelRun(setup, lifecycle, 'r1-post-cancel');
+      } else if (mode === 'expired') {
+        clock.advance(30000);
+        setup.repository.recoverDispatchesOnStartup();
+      } else if (mode === 'profile') {
+        narrowProfile(setup);
+      } else {
+        supervisor.stop();
+      }
+      release.open();
+      await cycle;
+      await withDeadline(scheduler.waitForIdle(), `post-permit ${mode} idle`);
+      assert.equal(hooks, 1);
+      assert.equal(setup.adapterCounter.calls, 0, `${mode} must not start execution`);
+      assert.equal(setup.adapterCounter.observations.length, 0);
+      const state = row(setup, `SELECT d.status
+        FROM run_dispatches d WHERE d.project_id=? AND d.mission_id=?`,
+      setup.projectId, setup.missionId);
+      assert.equal(state.status, 'uncertain');
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+  console.log('ok: R1-01 stop identity, pre-adapter invalidation, and post-permit races cannot create new permits or children');
+}
+
+async function r1ProviderRateLimitRecoveryAndConcurrency() {
+  {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    let preflightCalls = 0;
+    let setup;
+    let scheduler;
+    let supervisor;
+    try {
+      setup = await createWorktreeFixture({
+        name: 'scheduler-r1-rate-recovery',
+        clock: clock.clock,
+        workstreams: fixture => [workstream(fixture, 'A')],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 1
+        }),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 2,
+          maxAttempts: 1
+        },
+        adapterOptions: {
+          preflight: async () => {
+            preflightCalls += 1;
+            throw createRuntimeError('RATE_LIMITED', 'fixture provider limit');
+          }
+        }
+      });
+      ({ scheduler, supervisor } = createAutomation(setup, {
+        actor: 'scheduler-r1-rate-recovery'
+      }));
+      await runAndDrain(supervisor, scheduler, true);
+      const initial = providerRateLimitSnapshot(setup).at(-1);
+      assert.equal(initial.status, 'exhausted');
+      assert.equal(initial.failureCount, 1);
+      assert.equal(providerRateLimitSnapshot(setup).length, 1);
+
+      const other = await createProviderBQueuedRun(setup, {
+        identity: setup.identity,
+        suffix: 'same_provider',
+        prefix: 'SAMEP'
+      });
+      const provider = setup.identity.provider;
+      const claimOther = async key => await other.lifecycle.claimExecutionRun(
+        other.workerContext,
+        {
+          missionId: other.missionId,
+          runId: other.runId,
+          ttlSeconds: 30,
+          idempotencyKey: key
+        }
+      );
+      await assert.rejects(
+        () => claimOther('r1-other-before'),
+        { code: 'RATE_LIMIT_EXHAUSTED' }
+      );
+
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: initial.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort', reason: 'operator declined retry' },
+        idempotencyKey: 'r1-reject-initial'
+      });
+      await assert.rejects(
+        () => claimOther('r1-other-after-reject'),
+        { code: 'RATE_LIMIT_EXHAUSTED' }
+      );
+
+      let read = other.governance.readMission(other.missionContext, {
+        missionId: other.missionId
+      });
+      let limit = read.providerRateLimits.find(item => item.provider === provider);
+      assert.equal(limit.status, 'exhausted');
+      assert.equal(limit.revision, initial.revision);
+      assert.equal(limit.canRequestRecovery, true);
+
+      const member = createTrustedMissionContext({
+        actor: 'read-only-member',
+        projectId: other.projectId,
+        role: 'member'
+      });
+      assert.throws(() => other.governance.createHumanDecision(member, {
+        missionId: other.missionId,
+        runId: other.runId,
+        type: 'clarification',
+        title: 'Unauthorized recovery',
+        question: 'Should this fail?',
+        context: {
+          kind: 'provider_rate_limit_reauthorization',
+          provider,
+          rateLimitRevision: limit.revision
+        },
+        options: [
+          { action: 'retry', label: 'Retry' },
+          { action: 'abort', label: 'Abort' }
+        ],
+        riskLevel: 'low',
+        idempotencyKey: 'r1-member-recovery'
+      }), { code: 'PERMISSION_DENIED' });
+
+      const createRecovery = (revision, key, expiresAt = null) =>
+        other.governance.createHumanDecision(other.missionContext, {
+          missionId: other.missionId,
+          runId: other.runId,
+          type: 'clarification',
+          title: 'Authorize a new Provider limit cycle',
+          question: 'Has the Provider limit been reviewed?',
+          context: {
+            kind: 'provider_rate_limit_reauthorization',
+            provider,
+            rateLimitRevision: revision
+          },
+          options: [
+            { action: 'retry', label: 'Authorize one new cycle' },
+            { action: 'abort', label: 'Keep blocked' }
+          ],
+          riskLevel: 'low',
+          ...(expiresAt ? { expiresAt } : {}),
+          idempotencyKey: key
+        });
+
+      const expiring = createRecovery(
+        limit.revision,
+        'r1-expiring-recovery',
+        new Date(clock.read().getTime() + 1000).toISOString()
+      );
+      assert.throws(() => setup.governance.resolveHumanDecision(
+        setup.missionContext,
+        {
+          missionId: other.missionId,
+          decisionId: expiring.id,
+          outcome: 'approved',
+          resolution: { action: 'retry' },
+          idempotencyKey: 'r1-wrong-scope-resolve'
+        }
+      ), { code: 'MISSION_NOT_FOUND' });
+      clock.advance(1000);
+      other.governance.expireDecisions(other.missionContext, {
+        missionId: other.missionId,
+        idempotencyKey: 'r1-expire-recovery'
+      });
+      assert.equal(setup.repository.getHumanDecision({
+        projectId: other.projectId,
+        missionId: other.missionId,
+        id: expiring.id
+      }).status, 'expired');
+      await assert.rejects(
+        () => claimOther('r1-other-after-expiry'),
+        { code: 'RATE_LIMIT_EXHAUSTED' }
+      );
+
+      const recovery = createRecovery(
+        limit.revision,
+        'r1-valid-recovery'
+      );
+      assert.throws(() => createRecovery(
+        limit.revision,
+        'r1-duplicate-recovery'
+      ), { code: 'PROVIDER_RATE_LIMIT_DECISION_ACTIVE' });
+      assert.throws(() => other.governance.resolveHumanDecision(member, {
+        missionId: other.missionId,
+        decisionId: recovery.id,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: 'r1-member-resolve'
+      }), { code: 'PERMISSION_DENIED' });
+      assert.throws(() => other.governance.resolveHumanDecision(
+        other.missionContext,
+        {
+          missionId: other.missionId,
+          decisionId: recovery.id,
+          outcome: 'approved',
+          resolution: { action: 'abort' },
+          idempotencyKey: 'r1-wrong-recovery-action'
+        }
+      ), { code: 'INVALID_PROVIDER_RATE_LIMIT_RESOLUTION' });
+      other.governance.resolveHumanDecision(other.missionContext, {
+        missionId: other.missionId,
+        decisionId: recovery.id,
+        outcome: 'approved',
+        resolution: { action: 'retry', reason: 'Provider quota reviewed' },
+        idempotencyKey: 'r1-approve-recovery'
+      });
+
+      const reopened = new DatabaseSync(setup.databaseFile);
+      try {
+        const reopenedRepository = createRepository({
+          database: reopened,
+          clock: setup.clock,
+          runtimeMatrix: setup.runtimeMatrix
+        });
+        assert.equal(reopenedRepository.assessRunDispatchEligibility({
+          projectId: other.projectId,
+          missionId: other.missionId,
+          runId: other.runId
+        }).eligible, true);
+      } finally {
+        reopened.close();
+      }
+
+      setup.database.exec(`CREATE TRIGGER r1_clear_commit_failure
+        BEFORE INSERT ON run_events
+        WHEN NEW.type='scheduler.provider_rate_limit'
+        BEGIN SELECT RAISE(ABORT,'r1_clear_failure'); END;`);
+      await assert.rejects(
+        () => claimOther('r1-claim-after-approval'),
+        error => error?.code === 'ERR_SQLITE_ERROR'
+      );
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE type='scheduler.provider_rate_limit'
+          AND json_extract(payload_json,'$.status')='cleared'`
+      ).n, 0);
+      assert.equal(row(setup, `SELECT lease_generation AS generation
+        FROM agent_runs WHERE id=?`, other.runId).generation, 0);
+      setup.database.exec('DROP TRIGGER r1_clear_commit_failure;');
+
+      const claimedB = await claimOther('r1-claim-after-approval');
+      assert.equal(claimedB.generation, 1);
+      let limits = providerRateLimitSnapshot(setup, provider);
+      assert.equal(limits.at(-1).status, 'cleared');
+      assert.equal(limits.filter(item => item.status === 'cleared').length, 1);
+
+      const requeued = setup.repository.deferRateLimitedRun({
+        projectId: other.projectId,
+        missionId: other.missionId,
+        runId: other.runId,
+        actor: 'provider-b-worker',
+        expectedGeneration: claimedB.generation,
+        idempotencyKey: 'r1-second-exhaustion',
+        preflightStartedAt: clock.read().toISOString(),
+        baseDelaySeconds: 1,
+        maxDelaySeconds: 2,
+        maxAttempts: 1,
+        failureCode: 'RATE_LIMITED',
+        failureSummary: 'fixture second Provider exhaustion'
+      });
+      assert.equal(requeued.rateLimited, true);
+      limits = providerRateLimitSnapshot(setup, provider);
+      assert.equal(limits.at(-1).status, 'exhausted');
+      assert.equal(limits.at(-1).failureCount, 1);
+      await assert.rejects(
+        () => claimOther('r1-other-after-second-exhaustion'),
+        { code: 'RATE_LIMIT_EXHAUSTED' }
+      );
+
+      const secondInitial = limits.at(-1);
+      other.governance.resolveHumanDecision(other.missionContext, {
+        missionId: other.missionId,
+        decisionId: secondInitial.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: 'r1-reject-second-initial'
+      });
+      const secondRecovery = createRecovery(
+        secondInitial.revision,
+        'r1-second-recovery'
+      );
+      other.governance.resolveHumanDecision(other.missionContext, {
+        missionId: other.missionId,
+        decisionId: secondRecovery.id,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: 'r1-approve-second-recovery'
+      });
+      const claimedAgain = await claimOther('r1-other-recovered-again');
+      assert.equal(claimedAgain.generation, 2);
+      limits = providerRateLimitSnapshot(setup, provider);
+      assert.equal(limits.filter(item => item.status === 'cleared').length, 2);
+      assert.equal(preflightCalls, 1);
+    } finally {
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      if (setup) await setup.cleanup();
+    }
+  }
+
+  for (const mode of ['second-before-hook', 'both-in-hook']) {
+    const clock = createControllableClock('2026-12-27T12:00:00.000Z');
+    const entered = gate();
+    const release = gate();
+    const calls = [];
+    let aId = null;
+    let bId = null;
+    let setup;
+    try {
+      setup = await createWorktreeFixture({
+        name: `scheduler-r1-dual-${mode}`,
+        clock: clock.clock,
+        workstreams: fixture => [
+          workstream(fixture, 'A'),
+          workstream(fixture, 'B')
+        ],
+        planBuilder: (fixture, streams) => planV2(fixture, streams, {
+          max_parallel: 2
+        }),
+        adapterOptions: {
+          preflight: async ({ runId }) => {
+            calls.push(runId);
+            if (mode === 'both-in-hook') {
+              if (calls.length === 2) entered.open();
+              await release.promise;
+            }
+            throw createRuntimeError('RATE_LIMITED', 'fixture dual limit');
+          }
+        }
+      });
+      const { runA, runB } = await prepareTwoQueued(setup, {
+        aParallelizable: true,
+        bParallelizable: true
+      });
+      aId = runA.runId;
+      bId = runB.runId;
+      const pausedManager = mode === 'second-before-hook'
+        ? new Proxy({ ...setup.manager }, {
+          get(target, property) {
+            if (property !== 'verifyRunWorkspace') return target[property];
+            return async input => {
+              const value = await target.verifyRunWorkspace(input);
+              if (input.purpose === 'pre-adapter' && input.runId === bId) {
+                entered.open();
+                await release.promise;
+              }
+              return value;
+            };
+          }
+        })
+        : setup.manager;
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [setup.adapter],
+        worktreeManager: pausedManager,
+        integrationManager: setup.integration,
+        currentTime: () => setup.clock().toISOString(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        }
+      });
+      const claimA = await setup.claimRun(runA);
+      const claimB = await setup.claimRun(runB);
+      const worker = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      });
+      const launch = (run, generation, key) => launcher.launch(worker, {
+        runId: run.runId,
+        expectedGeneration: generation,
+        idempotencyKey: key
+      });
+
+      let aPending = null;
+      let bPending = null;
+      if (mode === 'second-before-hook') {
+        bPending = launch(runB, claimB.generation, 'r1-dual-b');
+        await withDeadline(entered.promise, 'dual second before hook');
+        aPending = launch(runA, claimA.generation, 'r1-dual-a');
+        await aPending;
+        release.open();
+        await bPending;
+      } else {
+        aPending = launch(runA, claimA.generation, 'r1-dual-a');
+        bPending = launch(runB, claimB.generation, 'r1-dual-b');
+        await withDeadline(entered.promise, 'dual both in adapter preflight');
+        release.open();
+        await Promise.all([aPending, bPending]);
+      }
+
+      const limits = providerRateLimitSnapshot(setup);
+      assert.equal(limits.length, 1);
+      assert.equal(limits[0].status, 'exhausted');
+      assert.equal(limits[0].failureCount, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM human_decisions
+        WHERE project_id=? AND mission_id=? AND status='pending'`,
+      setup.projectId, setup.missionId).n, 1);
+      assert.equal(setup.adapterCounter.calls, 0);
+      if (mode === 'second-before-hook') {
+        assert.deepEqual(calls, [aId]);
+      } else {
+        assert.deepEqual(new Set(calls), new Set([aId, bId]));
+      }
+    } finally {
+      release.open();
+      if (setup) await setup.cleanup();
+    }
+  }
+  console.log('ok: R1-03 current Provider revision has one effective disposition, explicit recovery across projects, and detached replay');
+}
+
+const schedulerCases = new Map([
+  ['d01', d01aConcurrencyRegression],
+  ['d02-state', d02StateOccupancyAndRetirement],
+  ['d02-race', d02IndependentConnectionRace],
+  ['d02-retry', d02RetryKeepsConcurrencyLimits],
+  ['d03', d03DependencyDrivenProgress],
+  ['d04', d04RateLimitBackoffAndManualRecovery],
+  ['d04-lease', d04LeaseOwnershipAndStopBoundary],
+  ['d04-race', d04RateLimitRaceAndCommitRecovery],
+  ['d04-preflight-dedupe', d04ClaimedPreflightDedupeAcrossRenewal],
+  ['d03-controls', d03FailureIsolationAndControlBoundaries],
+  ['d03-startup', d03StartupRecoveryOrderAndDedupe],
+  ['d03-async', d03AsyncGuardsAndStopBoundary],
+  ['d03-predecessor-preflight', d03PredecessorInvalidatedDuringPreflight],
+  ['d03-wake', d03WakeDuringRecoveryAndStopTimers],
+  ['r1-01', r1LaunchFinalGuardsAcrossAsyncWaits],
+  ['r1-02', r1PreflightDeadlineFailureAndDrain],
+  ['r1-03', r1ProviderRateLimitRecoveryAndConcurrency],
+  ['r1-04', r1EntrySelectionRules]
+]);
+
+function developerCaseSelection(argv) {
+  if (argv.length === 0) return null;
+  if (argv.length === 1 && argv[0].startsWith('--case=')) {
+    const name = argv[0].slice('--case='.length);
+    if (!name) throw new Error('developer case selector cannot be empty');
+    if (!schedulerCases.has(name)) {
+      throw new Error(`unknown developer case: ${name}`);
+    }
+    return name;
+  }
+  throw new Error('S46 accepts only --case=<registered-case> for direct developer debugging');
+}
+
+if (Object.hasOwn(process.env, 'MINIMAP_SCHEDULER_TEST_CASE')) {
+  throw new Error(
+    'MINIMAP_SCHEDULER_TEST_CASE is retired; registered runs always execute every S46 case'
+  );
+}
+const selectedCase = developerCaseSelection(process.argv.slice(2));
+for (const [name, run] of schedulerCases) {
+  if (selectedCase === null || selectedCase === name) await run();
+}

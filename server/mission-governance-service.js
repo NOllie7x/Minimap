@@ -2,6 +2,9 @@ import { isJsonObject } from './mission-domain.js';
 import {
   PLAN_SCHEMA_VERSION, validateMissionPlan, validatePlannerProfile
 } from './mission-plan-validator.js';
+import {
+  PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
+} from './provider-rate-limit-state.js';
 
 const TRUSTED_CONTEXTS = new WeakSet();
 const MANAGEMENT_ROLES = new Set(['owner', 'manager']);
@@ -487,6 +490,39 @@ export function createMissionGovernanceService({
         throw serviceError('DECISION_ALREADY_EXPIRED', 400, '高风险 Decision 截止时间必须晚于当前可信时钟');
       }
     }
+    if (isJsonObject(picked.context)
+        && picked.context.kind === PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND) {
+      if (picked.type !== 'clarification' || !picked.missionId
+          || typeof picked.runId !== 'string' || !picked.runId) {
+        throw serviceError('INVALID_PROVIDER_RATE_LIMIT_RECOVERY',
+          400, 'Provider 限流恢复申请必须绑定 clarification、Mission 与 Run');
+      }
+      const contextKeys = Object.keys(picked.context).sort();
+      if (contextKeys.join(',') !== 'kind,provider,rateLimitRevision'
+          || typeof picked.context.provider !== 'string'
+          || !picked.context.provider.trim()
+          || !Number.isSafeInteger(picked.context.rateLimitRevision)
+          || picked.context.rateLimitRevision < 1) {
+        throw serviceError('INVALID_PROVIDER_RATE_LIMIT_RECOVERY',
+          400, 'Provider 限流恢复申请必须声明准确的 Provider 与限流版本');
+      }
+      const result = repository.createProviderRateLimitRecoveryDecision({
+        projectId: trusted.projectId,
+        missionId: picked.missionId,
+        runId: picked.runId,
+        actor: trusted.actor,
+        idempotencyKey: picked.idempotencyKey,
+        ...(picked.requestId ? { requestId: picked.requestId } : {}),
+        title: picked.title,
+        question: picked.question,
+        provider: picked.context.provider,
+        expectedRateLimitRevision: picked.context.rateLimitRevision,
+        options: picked.options,
+        riskLevel: picked.riskLevel,
+        expiresAt: picked.expiresAt ?? null
+      });
+      return result.decision;
+    }
     return repository.createHumanDecision({
       ...picked,
       missionId: picked.missionId ?? null,
@@ -524,7 +560,11 @@ export function createMissionGovernanceService({
       approvedPlan: repository.getApprovedMissionPlan(trusted.projectId, missionId),
       decisions: repository.listHumanDecisions({ projectId: trusted.projectId, missionId }),
       tasks: repository.listMissionTasks(trusted.projectId, missionId),
-      dependencies: repository.listMissionTaskDependencies(trusted.projectId, missionId)
+      dependencies: repository.listMissionTaskDependencies(trusted.projectId, missionId),
+      providerRateLimits: repository.listMissionProviderRateLimits({
+        projectId: trusted.projectId,
+        missionId
+      })
     };
   }
 

@@ -255,11 +255,33 @@ export function createRunSupervisor({
   }
 
   async function drain() {
-    const launches = await scheduler.waitForIdle();
-    if (heartbeatPromise) await heartbeatPromise;
+    const launches = [];
+    for (;;) {
+      const recovery = startupRecoveryPromise;
+      if (recovery) await recovery.catch(() => null);
+      const cycle = cyclePromise;
+      if (cycle) await cycle.catch(() => null);
+      const heartbeat = heartbeatPromise;
+      if (heartbeat) await heartbeat;
+      const idle = await scheduler.waitForIdle();
+      launches.push(...idle);
+      const remaining = scheduler.status();
+      if (!cyclePromise && !heartbeatPromise
+          && remaining.inFlight.length === 0
+          && (remaining.scanInFlight ?? 0) === 0) {
+        break;
+      }
+    }
     return {
       launches,
-      inFlight: scheduler.status().inFlight.length
+      inFlight: scheduler.status().inFlight.length,
+      scanInFlight: scheduler.status().scanInFlight ?? null,
+      recoveryInFlight: startupRecoveryPromise !== null,
+      heartbeatInFlight: heartbeatPromise !== null,
+      running,
+      dispatchAllowed: scheduler.status().dispatchAllowed ?? null,
+      scanScheduled: scanTimer !== null,
+      heartbeatScheduled: heartbeatTimer !== null
     };
   }
 
@@ -271,6 +293,10 @@ export function createRunSupervisor({
       heartbeatScheduled: heartbeatTimer !== null,
       scanIntervalMs,
       heartbeatIntervalMs,
+      cycleInFlight: cyclePromise !== null,
+      recoveryInFlight: startupRecoveryPromise !== null,
+      scanInFlight: scheduler.status().scanInFlight ?? null,
+      heartbeatInFlight: heartbeatPromise !== null,
       inFlight: scheduler.status().inFlight,
       ownedLeases: scheduler.status().ownedLeases,
       dispatchAllowed: scheduler.status().dispatchAllowed ?? null,
