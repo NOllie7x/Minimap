@@ -543,6 +543,7 @@ export function deterministicVerifier() {
 export async function createWorktreeFixture({
   name,
   root = null,
+  clock: suppliedClock = null,
   gitExecutable = resolveGitExecutable(),
   planBuilder = null,
   workstreams = null,
@@ -550,7 +551,8 @@ export async function createWorktreeFixture({
   finalChecks = null,
   integrationBeforeApply = null,
   verifier = null,
-  adapterOptions = {}
+  adapterOptions = {},
+  rateLimitPolicy = {}
 } = {}) {
   const metrics = createFixtureMetrics({ label: `worktree:${name}` });
   const tempRoot = root || mkdtempSync(path.join(tmpdir(), `minimap-${name}-`));
@@ -598,7 +600,13 @@ export async function createWorktreeFixture({
     metrics.measureSync('migrations', 'run_migrations', () =>
       runMigrations(database, { through: 12 }));
   }
-  const clock = () => new Date(FIXTURE_NOW);
+  const clock = suppliedClock || (() => new Date(FIXTURE_NOW));
+  const clockIso = () => {
+    const value = clock();
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) throw new Error('fixture clock is invalid');
+    return date.toISOString();
+  };
   const identity = fixtureIdentity();
   const runtimeMatrix = createFixtureRuntimeMatrix({
     identity, statuses: completeSupportedStatuses()
@@ -783,7 +791,8 @@ export async function createWorktreeFixture({
     adapters: [local.adapter],
     worktreeManager: manager,
     integrationManager: integration,
-    currentTime: () => FIXTURE_NOW
+    currentTime: clockIso,
+    rateLimitPolicy
   });
   const lifecycle = createMissionRunLifecycleService({
     repository,
