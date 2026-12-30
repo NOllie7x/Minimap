@@ -1,6 +1,6 @@
 # ADR-0008：顶层调度、Run Supervisor 与 Provider 限流事实
 
-> 状态：§6.1 已实施，待架构师独立复验
+> 状态：§6.1 已实施；首次独立复验后的 R1 返修已完成实施者自测，待架构师独立复验
 > 日期：2026-12-30
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`；Schema v12，无新增迁移
 > 关联：[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §6.1、[ADR-0002](0002-incremental-persistence.md)、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)、[ADR-0005](0005-mission-planning-command-authority.md)、[ADR-0006](0006-run-lifecycle-and-recovery.md)、[ADR-0007](0007-worktree-manager.md)
@@ -58,8 +58,9 @@ Scheduler 为每个 Mission 分别生成模块私有受信管理上下文与 Wor
 Supervisor 提供单次 `runOnce()`、可停止定时循环、去重 `wake()`、`stop()`、`status()` 和 `drain()`：
 
 - 恢复、扫描或排空期间调用多次 `wake()` 只排队一次后续扫描。
-- `stop()` 立即禁止 Scheduler 在仍未结束的扫描中产生下一步新效果，并清除扫描/心跳定时器。
+- `stop()` 立即失效当前扫描代际和本 Scheduler 已发出的 Launcher 控制身份，清除扫描/心跳定时器；之后即使再次 `resumeDispatch()`，旧等待返回也不能因全局开关重新变为有效。
 - 停止循环不声明进程或远端会话已经停止；`processStopConfirmed=false`，`inFlight` 和 `drain()` 如实保留在途工作。
+- `drain()` 等待当前恢复、扫描、Lease 维护、启动与心跳调用，或返回其仍未结束的明确标记，不把仍在准备或扫描的状态报告为空闲。
 - 只有本 Supervisor 在内存中记录、且数据库仍匹配本实例 Actor 与 generation 的 Lease 才调用 `renewRunLease()`。扫描到其他实例的 claimed/starting/running 只跟踪，不续租、不抢占。
 - 续租失败、所有权变化或过期后立即停止续租；恢复沿既有 uncertain/manual retirement 路径处理，旧代际不能复活。
 
@@ -79,7 +80,9 @@ Provider 是受信 Run 身份中的不可变字段。限流状态以 Provider �
 
 冷却以 `now < blockedUntil` 为准，恰好到期允许下一次领取。达到次数或时间上限后状态变为 `exhausted`。自动调度、手动领取、Launcher 预检与 `beginRunLaunch` 共用同一 Provider 守卫。
 
-耗尽后没有自动无限重试。人工操作复用现有 Mission `resolve-decision` 授权入口，使用该事件绑定的 Decision，以 `outcome=approved` 和 `resolution.action="retry"` 显式授权一个有界新周期。只有 Project、Mission、Plan、Task、Run、generation、Provider 与事件上下文完全匹配的已批准 Decision 才可清限；无权、过期、取消、拒绝或不匹配的决定只读回放原拒绝。一次有效批准只追加一次 `cleared` 状态转换，后续领取按新的周期计数。
+耗尽后没有自动无限重试。人工操作复用现有 Mission `resolve-decision` 授权入口，使用该事件绑定的 Decision，以 `outcome=approved` 和 `resolution.action="retry"` 显式授权一个有界新周期。只有 Project、Mission、Plan、Task、Run、generation、Provider 与事件上下文完全匹配的已批准 Decision 才可清限；无权、过期、取消、拒绝或不匹配的决定只读回放原拒绝。拒绝或取消原决定本身不放行 Provider；有权管理者仍可从当前受限 Provider 下仍有 queued/claimed Run 的 Mission，经同一 `create-decision` 入口创建绑定“当前 Provider + 当前限流 revision”的新 recovery clarification，再经 `resolve-decision` 批准新的有界周期。该 fresh Decision 不继承原 Run 的处置权，旧 revision 的批准在清限或再次耗尽后自动失效。一次有效批准只追加一次 `cleared` 状态转换，后续领取按新的周期计数。
+
+同一 Provider 当前 revision 只允许一个 pending 或未消费的已批准处置事实。并发 late preflight 返回若属于已存在的冷却/耗尽事件，只能把自身 claimed 回队并引用现有处置，不再递增次数或创建第二个决定；新预检在调用 Adapter 前也会被同一守卫挡住。
 
 发许可后的 `RATE_LIMITED` 仍按现有失败、显式 Retry 或 uncertain 契约关闭当前 Attempt，不回收许可，也不由 Scheduler 自动创建新 Attempt。
 
@@ -113,4 +116,13 @@ Scheduler 只在 Run 为 `blocked`、Dispatch 为 `exited` 时继续独立验证
 - 生产 Adapter 仍为空，独立 verifier 仍为 `null`，因此生产自动调度保持关闭；真实 Provider、外部 MCP、Subagent 和阶段 7～8 接线仍未验证。
 - 多个服务端实例共享同一 SQLite 仍不在支持范围内；“本实例”以唯一 Supervisor Actor 和数据库 Lease 事实识别。
 - Git、文件系统与 SQLite 提交之间仍存在宿主机 TOCTOU 窗口；现有 Worktree/Integration 证明和发许可前复核仍是最终边界。
-- 已耗尽且被人工拒绝或随 Mission 取消的 Provider 状态保持保守阻止，不自动恢复；需要明确的人工处置策略，不在本 ADR 扩大为新的 Provider 运维控制面。
+- 已耗尽且被人工拒绝或随 Mission 取消的 Provider 状态保持保守阻止，直到有权管理者从当前仍有排队 Run 的 Mission 提交并批准绑定当前 revision 的新 recovery Decision；不存在自动恢复或跨 Project 继承旧批准。
+
+## R1 首次独立复验后的返修
+
+首次独立复验确认四类阻断：异步等待后的旧调用仍可发许可或起进程、挂起/确定失败的 Adapter preflight 无界续租或换代际重试、Provider 耗尽决定误绑定一次性 Run 且并发返回重复建决定、S46 继承环境筛选变量后可能空跑却报告 PASS。R1 采用以下边界：
+
+- Launcher 区分 `pre-permit`、`post-permit`、`executing`。每次外部等待结束、接触凭证、Adapter preflight、发许可和实际调用前都复核本次受信调用身份、当前 lease/取消/资格、Profile/Plan/Task 与工作区/前驱证明；发许可后失效只进入 uncertain，不新起进程，也不伪造停止。
+- Scheduler 每次 Launcher 调用携带由当前扫描代际生成、可撤销的控制身份；`stop()` 撤销该代际，`resumeDispatch()` 建立新代际。Token preflight、工作区核验和 Provider preflight 都有默认 60 秒可信时钟上限，超限停止续租；Adapter preflight 的确定失败原子关闭当前 Attempt 并记录失败策略/人工决定，人工 `retry` 决定可授权显式新 Attempt，不能靠换代际无限重放。
+- Provider 限流读取运行事件最新 revision；一个 revision 至多一个有效处置事实，拒绝/取消/过期不会自动放行，也不会覆盖当前事实。恢复必须由受信管理角色在仍有同 Provider 排队 Run 的 Mission 中重新申请并批准当前 revision。
+- S46 正式注册入口始终执行全部用例；已退休的 `MINIMAP_SCHEDULER_TEST_CASE` 会使运行失败。开发者单例必须直接调用 `node tools/mission-scheduler-test.mjs --case=<name>`，未知名称直接失败。

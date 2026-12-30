@@ -1,6 +1,6 @@
 # §6.1 顶层调度实施与验证报告
 
-> 状态：CLI 实施者自测完成，待架构师独立复验；不代表产品验收
+> 状态：§6.1 R1 第一轮返修完成，CLI 最终自测通过，待架构师独立复验；不代表产品验收
 > 日期：2026-12-30
 > 仓库：`D:\Minimap`
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`（`main`，阶段 4 受验版 `2cc6da7`）
@@ -247,4 +247,63 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 - 生产 Adapter 仍为空、生产 verifier 仍为 `null`，自动调度保持关闭。
 - §6.2 分层预算、§6.3 Subagent 治理、阶段 6 新 API、阶段 7～8 接线、UI 均未实施。
 - 多服务端实例共享同一 SQLite 不在支持范围内。
-- 限流耗尽后被人工拒绝或随 Mission 取消的 Provider 状态保守保留，不自动恢复；该运维策略如需扩展由后续产品/架构决定。
+- 限流耗尽后被人工拒绝或随 Mission 取消的 Provider 状态保守保留，不自动恢复；有权管理者须从当前仍有同 Provider 排队 Run 的 Mission，通过既有治理入口重新申请并批准当前 revision。本条原“无恢复入口”的限制已由 R1-03 修正。
+
+## 10. 首次独立复验后的 R1 第一轮返修
+
+### 10.1 起点、提交与交付边界
+
+- 返修起点及架构师受验 HEAD：`aeed219772238094e36db3b3c2d08dbd6e1206dd`。
+- 返修代码提交：`1413199500f2c21e825be35a2e011f265fb24ed5`；最终回归前补齐 T−1/T/T+1、超时重启与手动 Launcher 证据的测试提交：`cc8165e76136f99cfaf967ff7cd4c96f83b6eb80`、`c7074b8a681c5bbbf029a48d10e9f1dd1622e5bb`。
+- 最终受测 HEAD：`c7074b8a681c5bbbf029a48d10e9f1dd1622e5bb`；相对 `1413199` 只有 `tools/mission-scheduler-test.mjs` 的测试补强，运行时代码未变化。
+- 范围只含 R1-01～R1-04；不恢复 §6.0/T07，不做性能对照，不进入 §6.2～§6.3，不接真实 Provider、外部 MCP、生产 Adapter 或用户项目。
+- Schema 仍为 v12，无新增迁移；新增 `server/dispatch-control.js` 与 `server/provider-rate-limit-state.js`，均复用既有 Run、Dispatch、Lease、不可变事件与 Human Decision。
+- 最终全量时，受测代码和测试与 `c7074b8` 一致，`untracked_code_file_count=0`；工作区中的清单修改、`AGENTS.md`、开发指令、既有讨论材料和当时未提交的报告/ADR 均为非运行/测试文件，未暂存或改写。
+
+### 10.2 修前复现
+
+在仓外新目录 `%TEMP%\minimap-r1-repro-20261230-140958` 导出 `aeed219` 为 `src`，复制架构师只读探针后重放。首次误用不含 `src` 的留存脚本目录只得到 `ERR_MODULE_NOT_FOUND`，退出码不能作为产品证据，未计入下表；补齐同一提交后得到以下真实复现：
+
+| 编号 | 探针与证据 | 修前结果 |
+| --- | --- | --- |
+| R1-01 | `valid-guard.log`、`valid-child.log` | `guard`、`child` 探针完成但复现停止后许可、预检前取消/到期、许可后取消/到期/撤权仍调用 Adapter 或启动子进程 |
+| R1-02 | `valid-retry.log`、`valid-slot.log`、`valid-stop.log` | `AUTH_FAILED` 6 次换代际领取仍未关闭；A 持续失败饿住 B；挂起预检模拟 1 小时仍持续续租；准备中 `drain()` 提前返回 |
+| R1-03 | `valid-exhaust.log`、`valid-dual.log` | 首次决定拒绝/取消后仍无恢复入口；双并发路径产生 2 条状态/2 个决定或继续调用第二个预检 |
+| R1-04 | `valid-select-d03-startup.log`、`valid-select-arch-unknown.log` | 遗留环境变量使正式 `npm.cmd test -- --suite=S46` 仅执行 1 或 0 个节点却退出 0 并报 PASS |
+
+### 10.3 逐项返修与证据
+
+| 任务 | 状态 | 实现位置 | 主要修复与拒绝后不变式 | 回归与实测 |
+| --- | --- | --- | --- | --- |
+| R1-01 | 完成 | `dispatch-control.js`、`mission-scheduler.js`、`mission-run-launcher.js`、`dispatch-repository.js` 的 `validateRunLaunchCurrent` | Scheduler 按扫描代际发放可撤销控制身份，`stop()` 后旧回调即使遇到 resume 也保持失效。Launcher 区分 pre-permit/post-permit/executing，在每个外部等待后、凭证/预检/许可/执行前重读当前 lease、generation、期限、取消、Mission/Plan/Task/Profile、限流和工作区/前驱证明。未许可只回队或保留 lease；已许可但未执行进入 uncertain，不新起进程，不伪造停止。 | S46 `R1-01` 覆盖 stop 后代际、pre-adapter cancel/expire/profile、post-permit cancel/expire/profile/stop，以及不经过 Scheduler 的手动 Launcher post-permit 撤权；仓外 `final-guard/child.log` 索引 7 项全 PASS，post-permit 三例与 stop 的实际子进程均 0，正常对照为 1。 |
+| R1-02 | 完成 | `dispatch-control.js`、`mission-run-launcher.js`、`mission-scheduler.js`、`run-supervisor.js`、`dispatch-repository.js` 的 `recordPreflightFailure` | 受信时钟默认 60 秒启动前上限；超限撤销本次身份、停止续租并关闭未许可 Attempt。Adapter preflight 确定失败记录 `run.preflight_failed` 与失败策略；非可重试或耗尽决定可经既有 `resolve-decision` 显式 `retry` 授权一个可追溯新 Attempt。`Supervisor.drain()` 等待或报告恢复、扫描、心跳与启动在途项。 | S46 `R1-02`：30 秒上限时 T−1 仍续租且保持在途，T 恰好在到期不放行、关闭并写失败，T+1 独立夹具同样不续租/不放行；迟到返回无许可/进程，停止旧实例并以新 Supervisor 重开后不重领；A 的 AUTH 失败后 B 完成且 A 不换代际；准备中 `drain()` 在放行前保持未完成。仓外 `final-retry/slot/stop.log`：AUTH 仅 1 次领取后 failed/closed，B 仅执行一次；1 小时模拟中续租 3 次而非 240，执行 0。 |
+| R1-03 | 完成 | `provider-rate-limit-state.js`、`dispatch-repository.js`、`repository.js`、`mission-governance-service.js` | Provider 状态按不可变事件最高 revision 读取；同一 revision 只允许一个 pending 或未消费的批准。reject/cancel/expire/重启/普通批准不自动清限；管理者可从仍有同 Provider queued/claimed Run 的 Mission，通过 `create-decision` 的 `provider_rate_limit_reauthorization` context 申请当前 revision，再经 `resolve-decision` 以 `retry` 批准。并发迟到返回复用现有状态，不重复扣次或建决定。 | S46 `R1-03` 跨 Project 验证 reject→新申请→无权/错作用域→过期→审批→COMMIT 失败回滚→重开连接→领取清限→再次耗尽→再次恢复；双并发两路径均为 1 条状态、1 个 pending。仓外 `final-dual.log` 两项均 `pending=1`、`limits.length=1`，批准后另一 Mission 领取 generation 2。 |
+| R1-04 | 完成 | `tools/mission-scheduler-test.mjs` | 正式注册入口无参数时固定执行全部 S46；遗留 `MINIMAP_SCHEDULER_TEST_CASE` 直接失败。保留独立开发单例 `--case=<name>`，未知/空值或额外参数显式失败。 | `%TEMP%\minimap-r1-final-r1-04`：遗留环境经 `npm.cmd test -- --suite=S46` 退出 1；未知 `--case=arch-unknown` 退出 1；合法 `--case=d03-startup` 退出 0 且仅 1 条输出。最终全量 S46 完整输出 18 条。 |
+
+补充兼容调整：`tools/runtime-joint-acceptance-test.mjs` 原将 Adapter preflight `AUTH_FAILED` 后的状态固定为 `claimed`；R1-02 要求确定失败持久关闭，因此改为断言 `failed/closed`、无 lease、无许可，并保留 `run.preflight_failed` 唯一事件。其他 pre-grant 装配/资格拒绝仍保留原 lease，不扩为无限换代际失败。
+
+### 10.4 R1 跨入口自审
+
+| 共同规则 | 入口与最终检查位置 | 正常与拒绝证据；拒绝后保持 |
+| --- | --- | --- |
+| 异步后不得复用旧调用身份 | Scheduler `scanOnce/processTask/startLaunch/pauseDispatch/resumeDispatch`；Launcher 每个 `awaitControlled`；`stop()` 撤销控制对象 | `R1-01` stop→release→resume 不恢复旧扫描；pre/post 取消、到期、撤权与 stop、手动 Launcher 均无额外许可/子进程。已由旧扫描完成的合法外部效果不回滚。 |
+| 许可前与执行前最终资格 | Dispatch `validateRunLaunchCurrent` 复用 `assertLease/checkEligibility/cancellationRequested`；Launcher preflight、pre-permit、post-permit、pre-execute；`beginRunLaunch` 事务仍为许可裁决 | `R1-01` 4 个 post-permit 反例均保持已验证 permit 1、执行 0，转为 uncertain；正常对照 permit 1、执行 1；旧回调无新效果。 |
+| 启动前等待有界且确定失败不换代际重放 | Scheduler `maintainLeases`；Launcher 控制 deadline；Dispatch `recordPreflightFailure`；失败策略与 `retryFailedRun` | `R1-02` 直接覆盖 T−1/T/T+1、停止后迟到、重开和正常对照；30 秒超限、Adapter AUTH、COMMIT 回滚与人工 retry 均验证。拒绝/失败不增许可或进程；失败保持 `failed/closed`，新 Attempt 仅由显式授权创建。 |
+| Provider 处置事实唯一且可恢复 | `provider-rate-limit-state.js` 的统一 revision/决定匹配；`providerRateLimitGuard`、claim、preflight、begin permit、`deferRateLimitedRun`、`requeueProviderBlockedClaim`；Governance 申请/批准 | `R1-03`、`D04`、`final-dual.log` 覆盖两条并发路径、拒绝/过期/取消/错项目、普通决定、重开、两轮耗尽和 COMMIT 失败。过期/迟到/已消费决定不覆盖当前事实；无重复扣次/决定；无关决定不放行。 |
+| 排空与注册可信度 | Supervisor `drain/status` 等待或报告 cycle/recovery/scan/heartbeat/launch；S46 正式入口不继承筛选 | `R1-02` 准备中 drain；`R1-04` 遗留环境失败、未知失败、合法单例成功；最终全量 46 套逐项对账。 |
+
+### 10.5 最终验证与首次失败保留
+
+1. **首次全量失败保留。** 候选代码提交 `1413199` 的首跑 `npm.cmd test` 在 S05 异常退出 1：`ENOTEMPTY` 删除临时目录 `minimap-migration6-4bqbUC`，S01～S04 通过、S06～S46 未运行。仓外原始日志位于 `%TEMP%\minimap-61-r1-full-20261230-144341\npm-test-full.log`，结构化记录为 `...\minimap-test-runner\run-20261230064342213-71368-a962354b\summary.json`。失败后目录已存在且为空；改在隔离进程中重复运行 S05 **4 次全部通过**，确认是 Windows `rm(recursive)` 清理竞态而非业务断言或本批代码失败。未为此扩大范围修改 S05 清理实现。
+2. **最终完整回归。** 在最终 HEAD `c7074b8` 上执行 `npm.cmd test`，退出码 0。日志 `%TEMP%\minimap-61-r1-full-20261230-160953\npm-test-full.log`；结构化结果 `...\minimap-test-runner\run-20261230080954425-55920-087c984f\summary.json`。环境为 Windows 10.0.26300、PowerShell 7.7、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。
+3. **最终计数。** 注册/选择/完成/通过 `46/46/46/46`；失败/跳过/漏跑/超时 `0/0/0/0`；串行并发峰值 1；总墙钟 `4,685,396 ms`（约 78 分 05 秒），各套耗时和 `4,681,800 ms`，运行器额外开销 `3,596 ms`；最慢 S39 `1,054,960 ms`。受测代码/测试无未提交差异，`untracked_code_file_count=0`。
+4. **S46。** 18 条输出全部通过，退出码 0，`422,117 ms`；包含原 14 条与新增 R1-01～R1-04 固化，以及随后补交的 T−1/T/T+1、超时重启和手动 Launcher 反例。
+5. **持久化。** 在最终 HEAD 执行 `npm.cmd run verify:persistence`，退出码 0，耗时约 1.8 秒；日志 `%TEMP%\minimap-r1-verify-persistence-final.log`，v11 恢复、重复迁移、v11→v12 升级与摘要一致均通过。
+6. **仓外定向证据。** `%TEMP%\minimap-r1-working-20261230-141948` 的 `final-*.log` 在代码提交 `1413199` 上重跑；最终 HEAD 相对该提交仅追加测试，运行时源码相同：`guard/child/retry/slot/stop/dual/exhaust` 全部完成（退出码 0）；行为索引 12/12 通过，实际覆盖 stop 前许可、pre/post 失效、排空、有界预检、独立分支和双并发放置唯一。最终 HEAD 的完整 S46 另由上述 46/46 记录覆盖。
+
+### 10.6 剩余限制与交接
+
+- 本节只记录 CLI 实施者自测，不改变首次独立复验“有阻断缺陷，退回 R1”的历史，不代替架构师独立复验或产品验收。
+- 正常真实执行仍要求 Adapter 与独立 verifier；生产装配仍为空并 fail closed。真实远程 Provider、外部 MCP、原生 Subagent、Windows 之外平台和跨主机恢复未验证。
+- S05 的 Windows 临时目录清理竞态保留为环境首败；本批未扩大范围修订该既有套件。后续若再次出现，应作为测试基础设施改进单独评估，不影响本轮以完整 46/46 成功记录和 4 次 S05 重复结果为交付证据。
+- 交付状态：**R1 第一轮返修已完成并集中交付，等待架构师在固定新提交独立复验。**
