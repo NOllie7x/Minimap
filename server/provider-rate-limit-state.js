@@ -106,7 +106,41 @@ export function providerRateLimitRecoveryRunIsWaiting(database, {
       ON m.project_id=r.project_id AND m.id=r.mission_id
     JOIN projects p ON p.id=r.project_id
     WHERE r.project_id=? AND r.mission_id=? AND r.plan_id=? AND r.task_id=?
-      AND r.id=? AND r.run_type='execution' AND r.provider=?`).get(
+      AND r.id=? AND r.run_type='execution' AND r.provider=?
+      AND EXISTS (
+        SELECT 1 FROM agent_profiles ap
+        WHERE ap.project_id=r.project_id AND ap.id=r.agent_profile_id
+          AND ap.version=r.agent_profile_version AND ap.status='active'
+      )
+      AND (
+        SELECT count(*) FROM mission_plans mp
+        WHERE mp.project_id=r.project_id AND mp.mission_id=r.mission_id
+          AND mp.status='approved'
+      )=1
+      AND EXISTS (
+        SELECT 1 FROM mission_plans mp
+        WHERE mp.project_id=r.project_id AND mp.mission_id=r.mission_id
+          AND mp.id=r.plan_id AND mp.status='approved'
+      )
+      AND EXISTS (
+        SELECT 1 FROM tasks t
+        WHERE t.project_id=r.project_id AND t.mission_id=r.mission_id
+          AND t.id=r.task_id AND t.source_plan_id=r.plan_id
+          AND t.archived_at IS NULL AND t.lease_owner IS NULL
+          AND t.state IN ('ready','in_progress')
+          AND NOT EXISTS (
+            SELECT 1 FROM task_dependencies dep
+            WHERE dep.task_id=t.id AND dep.resolved_at IS NULL
+          )
+      )
+      AND (
+        r.workspace_mode='read_only'
+        OR (
+          r.worktree_path IS NOT NULL AND r.worktree_path<>''
+          AND r.base_commit IS NOT NULL AND r.base_commit<>''
+          AND r.branch IS NOT NULL AND r.branch<>''
+        )
+      )`).get(
     projectId, missionId, planId, taskId, runId, provider
   );
   if (!target || target.attempt !== attempt

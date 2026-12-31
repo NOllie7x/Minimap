@@ -37,6 +37,7 @@ const ELIGIBILITY_ERROR_CODES = new Set([
 ]);
 const LAUNCH_COMMAND_FIELDS = 'runId expectedGeneration';
 const RATE_LIMIT_OBSERVATION_EVENT = 'run.provider_rate_limit_observed';
+const executionAdmissions = new WeakMap();
 
 // Trust boundary: actor is the authenticated principal supplied by the service.
 // A command returns only after COMMIT. The launch permit is never persisted.
@@ -46,7 +47,6 @@ export function createDispatchRepository({
 }) {
   const conflict = (code, message, details = {}) => fail(409, code, message, details);
   const invalid = message => fail(400, 'INVALID_DISPATCH', message);
-  const executionAdmissions = new WeakMap();
   function taskRow(ids, taskId) {
     return taskId ? db.prepare(`SELECT * FROM tasks
       WHERE project_id=? AND mission_id=? AND id=?`).get(...ids, taskId) ?? null : null;
@@ -1212,7 +1212,8 @@ export function createDispatchRepository({
       status: row.dispatch?.status ?? null,
       version: row.run.version,
       generation: row.run.lease_generation,
-      expiresAt: row.run.lease_expires_at
+      expiresAt: row.run.lease_expires_at,
+      runState: row.run.state
     };
   }
 
@@ -1254,7 +1255,11 @@ export function createDispatchRepository({
     const receipt = change(
       row, { ...clearLease, worker_id: null }, 'queued'
     );
-    return { receipt, queued: true, dispatchStatus: 'queued' };
+    return {
+      receipt: { ...receipt, runState: row.run.state },
+      queued: true,
+      dispatchStatus: 'queued'
+    };
   }
 
   function emitRateLimitObservation(
@@ -1594,7 +1599,13 @@ export function createDispatchRepository({
         runId: facts.runId,
         generation: facts.expectedGeneration,
         idempotencyKey: facts.idempotencyKey,
-        aliasRequestHash: aliasIdentity.hash
+        provider: facts.provider,
+        planId: facts.planId,
+        taskId: facts.taskId,
+        attempt: facts.attempt,
+        cycleRevision: facts.cycleRevision,
+        startedAt: facts.startedAt,
+        policy: facts.policy
       })).digest('hex')
     };
     return runTransaction(() => {
@@ -1889,25 +1900,21 @@ export function createDispatchRepository({
         '执行准入缺少本次调用取得的真实启动许可'
       );
     }
-    const row = load(input);
-    assertLease(input, row, ['starting']);
-    if (cancellationRequested(row)) {
-      conflict(
-        'RUN_CANCELLATION_REQUESTED',
-        'Run 已收到取消请求，不能建立执行准入证据'
-      );
+    let current = inspectRunLaunchAction(input);
+    assertLease(input, current.row, ['starting']);
+    if (current.eligibility.providerLimitReset) {
+      consumeProviderRateLimitRecoveryForLaunch(input);
+      current = inspectRunLaunchAction(input);
+      assertLease(input, current.row, ['starting']);
     }
-    const eligibility = checkEligibility(
-      row.run, { reserveSlot: true, stage: 'execution-admission' }
-    );
-    assertRunBudgetCurrent(row.run);
-    if (eligibility.providerLimitReset) {
+    if (current.eligibility.providerLimitReset) {
       conflict(
         'PROVIDER_RATE_LIMIT_RECOVERY_NOT_CONSUMED',
-        '执行准入前必须先消费本次已批准恢复，不能直接进入执行器'
+        '执行准入前出现并发恢复授权，消费竞争后仍无法建立唯一执行事实'
       );
     }
-    const currentProviderState = eligibility.providerLimitState
+    const row = current.row;
+    const currentProviderState = current.rateLimit
       ?? providerRateLimitState(row.run.provider);
     const admission = Object.freeze({});
     executionAdmissions.set(admission, Object.freeze({
@@ -3178,19 +3185,35 @@ export function createDispatchRepository({
 
   function listMissionProviderRateLimits(input) {
     const ids = scope(input, '');
+    const now = currentTime();
     const providers = db.prepare(`SELECT DISTINCT provider FROM agent_runs
       WHERE project_id=? AND mission_id=? AND run_type='execution'
       ORDER BY provider`).all(...ids).map(row => row.provider);
     return providers.map(provider => {
       const state = providerRateLimitState(provider);
-      const decisions = state ? providerRateLimitDecisions(db, state, currentTime()) : {
+      const decisions = state ? providerRateLimitDecisions(db, state, now) : {
         pending: [], effective: [], conflict: null
       };
-      const waitingRun = db.prepare(`SELECT 1 AS found
+      const waitingRuns = db.prepare(`SELECT r.id AS runId,
+          r.plan_id AS planId,r.task_id AS taskId,
+          r.attempt,r.lease_generation AS generation
         FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
         WHERE r.project_id=? AND r.mission_id=? AND r.provider=?
           AND r.run_type='execution' AND d.status IN ('queued','claimed')
-        LIMIT 1`).get(...ids, provider);
+        ORDER BY r.created_at,r.id`).all(...ids, provider);
+      const hasWaitingRun = waitingRuns.some(run =>
+        providerRateLimitRecoveryRunIsWaiting(db, {
+          projectId: ids[0],
+          missionId: ids[1],
+          planId: run.planId,
+          taskId: run.taskId,
+          runId: run.runId,
+          provider,
+          attempt: run.attempt,
+          generation: run.generation,
+          now
+        })
+      );
       return {
         provider,
         status: state?.status ?? 'clear',
@@ -3210,7 +3233,7 @@ export function createDispatchRepository({
           && !decisions.conflict
           && decisions.pending.length === 0
           && decisions.effective.length === 0
-          && waitingRun
+          && hasWaitingRun
         )
       };
     });

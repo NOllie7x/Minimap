@@ -234,9 +234,16 @@ export function createMissionRunLauncher({
       attempts,
       maximumAttempts,
       error: rateLimitSettlementError(error, attempts, maximumAttempts),
-      retrySettlement: null
+      retrySettlement: null,
+      settledResult: null
     };
     const retrySettlement = async () => {
+      if (state.settledResult) {
+        return {
+          ...state.settledResult,
+          replayed: true
+        };
+      }
       if (state.attempts >= state.maximumAttempts) {
         throw state.error;
       }
@@ -248,7 +255,10 @@ export function createMissionRunLauncher({
           settlementInput, observation
         );
         forgetDetachedSettlementFailure(settlementInput);
-        return receipt;
+        state.settledResult = rateLimitLaunchResult(
+          settlementInput.runId, receipt, receipt.replayed === true
+        );
+        return state.settledResult;
       } catch (nextError) {
         state.error = rateLimitSettlementError(
           nextError, state.attempts, state.maximumAttempts
@@ -293,6 +303,25 @@ export function createMissionRunLauncher({
         failure
       };
     }
+  }
+
+  async function completeDetachedSettlement(failure) {
+    for (let retry = 0;
+      retry < RATE_LIMIT_SETTLEMENT_MAX_ATTEMPTS - 1
+        && failure.attempts < failure.maximumAttempts;
+      retry += 1) {
+      try {
+        const receipt = await failure.retrySettlement();
+        return { ok: true, receipt };
+      } catch {
+        // The stored failure already records the explicit bounded result.
+      }
+    }
+    return {
+      ok: false,
+      error: failure.error,
+      failure
+    };
   }
 
   function trustedNowMs() {
@@ -726,17 +755,19 @@ export function createMissionRunLauncher({
       assertControlUsable(control, 'pre-adapter-credential');
     }
     assertControlUsable(control, 'adapter-preflight');
-    const preflightCurrent = repository
-      .consumeProviderRateLimitRecoveryForLaunch(
-        launchInput, { requireClaimed: true }
-      );
-    const preflightStartedAt = currentTime();
+    let preflightStartedAt = null;
     if (typeof adapter.preflight === 'function') {
       try {
         const adapterObservation = await awaitControlled(
           control,
           async () => {
             assertControlUsable(control, 'adapter-preflight');
+            const preflightCurrent = repository
+              .consumeProviderRateLimitRecoveryForLaunch(
+                launchInput, { requireClaimed: true }
+              );
+            assertControlUsable(control, 'adapter-preflight');
+            preflightStartedAt = currentTime();
             // Associate the stable actual-call identity immediately before
             // entering Adapter code. It grants no launch authority and cannot
             // be reconstructed by an authority or scope that did not call
@@ -795,12 +826,18 @@ export function createMissionRunLauncher({
               }
               settlementInput.failureSummary =
                 safeErrorMessage(error).message;
+              let settlement = settleAdmittedRateLimit(
+                settlementInput, observation
+              );
+              if (!control.active && !settlement.ok) {
+                settlement = await completeDetachedSettlement(
+                  settlement.failure
+                );
+              }
               return {
                 rateLimited: true,
                 adapterError: error,
-                settlement: settleAdmittedRateLimit(
-                  settlementInput, observation
-                )
+                settlement
               };
             }
           },
@@ -825,6 +862,14 @@ export function createMissionRunLauncher({
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
       }, { requireClaimed: true });
+    }
+    if (typeof adapter.preflight !== 'function') {
+      assertControlUsable(control, 'adapter-preflight');
+      repository.consumeProviderRateLimitRecoveryForLaunch(
+        launchInput, { requireClaimed: true }
+      );
+      assertControlUsable(control, 'adapter-preflight');
+      preflightStartedAt = currentTime();
     }
     if (worktreeManager) {
       const postAdapterWorkspace = await awaitControlled(
@@ -1633,6 +1678,7 @@ export function createMissionRunLauncher({
         // race a new child start through this JavaScript turn.
         assertControlUsable(control, 'pre-execute');
         repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
+        assertControlUsable(control, 'pre-execute');
         if (controller.signal.aborted || activeEntry.cancelRequested) {
           throw createRuntimeError(
             'RUN_CANCELLATION_REQUESTED',
@@ -1640,7 +1686,13 @@ export function createMissionRunLauncher({
           );
         }
         executionAdmission = repository.admitRunExecution(launchInput);
-        control.setPhase('executing');
+        assertControlUsable(control, 'pre-execute');
+        if (!control.setPhase('executing')) {
+          throw controlError(
+            control.reason || 'SCHEDULER_DISPATCH_STOPPED',
+            'pre-execute'
+          );
+        }
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
@@ -2006,7 +2058,7 @@ export function createMissionRunLauncher({
       retryAt: rateLimit?.blockedUntil ?? null,
       decisionId: receipt?.decisionId ?? null,
       rateLimit,
-      runState: 'dispatching',
+      runState: receipt?.runState ?? 'dispatching',
       dispatchStatus: receipt?.dispatchStatus ?? 'queued',
       verification: { status: 'pending', passed: false, independent: false }
     };

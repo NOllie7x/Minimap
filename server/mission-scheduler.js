@@ -205,7 +205,33 @@ export function createMissionScheduler({
         idempotencyKey: launchKey
       }))
       .then(value => ({ ok: true, value }))
-      .catch(error => ({ ok: false, error: issue(error) }))
+      .catch(async error => {
+        let settlementError = error;
+        for (let retry = 0; retry < 2
+          && settlementError?.code
+            === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED'
+          && typeof settlementError.retrySettlement === 'function';
+        retry += 1) {
+          try {
+            // The automatic caller still holds the Adapter's observed result.
+            // Spend the remaining bounded settlement attempts before
+            // converting the failure to the serializable scheduler record.
+            const receipt = await settlementError.retrySettlement();
+            return {
+              ok: true,
+              value: {
+                ...receipt,
+                retryAt: receipt.retryAt
+                  ?? receipt.rateLimit?.blockedUntil
+                  ?? null
+              }
+            };
+          } catch (retryError) {
+            settlementError = retryError;
+          }
+        }
+        return { ok: false, error: issue(settlementError) };
+      })
       .finally(() => {
         if (inflight.get(launchKey)?.promise === trackedPromise) {
           inflight.delete(launchKey);
