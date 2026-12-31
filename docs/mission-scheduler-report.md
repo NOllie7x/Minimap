@@ -489,3 +489,72 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 - 既有可延期项不变：读模型 `canRequestRecovery` 对过期尚未回队的 claimed 提示仍可能与写入端实际结果不同；本轮已把提示检查与写入拒绝分开回归，写入端始终拒绝且不新增清限。S05 Windows 清理问题按原登记继续跟踪；S31 在本轮默认路径与四套组合中通过，不将历史偶发清理问题混入 R4 必修。
 - 未验证真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台、跨主机恢复和生产自动调度；它们仍不是本批范围。
 - 交付状态：**R4-01/R4-02 已实现，R4-03 自主组合已实测，指定与自主回归已固化，最终 `S46`、`S27/S28/S29/S31`、持久化专项和受影响跨模块验证均通过；工作区既有差异保留，未提交、未推送、未合并，不代勾验收，停在 §6.1 等待架构师独立复验。全量回归未执行。**
+
+## 14. 第五次独立复验后的 R5 第五轮返修
+
+### 14.1 起点、实现提交与本批边界
+
+- 起点为架构师第五次复验的固定提交 `42d72903ee2a9c381ccbf95127600ede8cc127df`。本轮实现与长期回归提交为 `3c4f9db24f1dacc872e5ad9086740646fb2e7212`，只修改 `server/dispatch-repository.js`、`server/mission-run-launcher.js` 和 `tools/mission-scheduler-test.mjs`。
+- 相对起点三文件共新增 1,207 行、删除 67 行。Schema 保持 v12，无迁移、无新表、无 HTTP 权限面或真实 Provider 调用。生产自动调度和空 Adapter/`null` verifier 配置未改。
+- 本批只处理 §6.1 的 R5-00～03。保留主工作区原有清单编辑与未跟踪协作文档，未改开发指令、清单、`frontend/a`、CI、README、依赖或超时；未恢复 §6.0/T07，未进入 §6.2/§6.3，未合并、推送或代勾验收。
+- 最终验证环境为 Windows x64 10.0.26300、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1。最终受验目录为干净 detached clone，summary 记录 `commit=3c4f9db...`、`dirty_file_count=0`、未跟踪代码 0。
+
+### 14.2 修前首败与正常对照
+
+架构师原证据目录 `%LOCALAPPDATA%\MinimapReviews\6.1-42d7290-review` 保持只读原样。实施者在新的隔离目录 `%LOCALAPPDATA%\MinimapReviews\6.1-R5-cli-20261231-123732` 复制探针、检出 `42d7290` 并重跑，未修改原目录：
+
+| 任务 | 重复后的首败 | 仅作正常对照的分支 |
+| --- | --- | --- |
+| R5-01 | `node .\race.mjs solo same different same-limit different-limit` 退出 1；同键/异键等待输家仍消费批准并新增 B 预检。`node .\auto-race.mjs other holder` 退出 1；`node .\pending-replay.mjs defer requeue` 退出 1；见 `pre-race.log`、`pre-auto-race.log`、`pre-pending-replay.log` | `solo` 无竞方时清限并执行一次；异 actor 不抢占；两例最终均只有一次许可和一个本地子进程 |
+| R5-02 | `node .\late-key.mjs independent collision`、`node .\late-success.mjs independent collision` 均退出 1；同键组 B 报冲突但保持 claimed、Provider 无事件，A 仍获新许可并启动子进程。见 `pre-late-key.log`、`pre-late-success.log` | 独立键组 B 回队并记 exhausted 1，C 的 release 回执保留，A 不再预检 |
+
+实施者自主组合 `r5-03` 首次运行也保留失败：同键两个调用均已进入 Adapter 预检，赢家先获许可后，输家返回的限流被回放短路而漏记，`r5-03-first-failure.log` 中 Provider 状态为 `null`。这属于本批 R5-01 与 R5-02 的交集，修后纳入长期回归。
+
+### 14.3 修复与共同不变量
+
+| 规则 | 最终实现与检查位置 | 拒绝或竞争后保持的事实 |
+| --- | --- | --- |
+| 许可前只认当前 `claimed` | `dispatch-repository.js` 的 `inspectRunLaunchAction`、`consumeProviderRateLimitRecoveryForLaunch`、`validateRunLaunchCurrent` 支持 `requireClaimed`；Launcher 在凭证读取、Adapter 预检、工作区/基线复核及发许可前统一要求 `claimed` | 已有同义 `launch`/限流回执立即回放；不同请求或不同 Run/代际的键冲突在清限和外部动作前拒绝。输家不消费批准、不查新凭证、不新增预检、许可或子进程 |
+| 本次实际许可与历史回执分开 | Launcher 入口先由 `replayKnownLaunchCommand` 返回匹配历史结果；等待后由 `replayMatchingLaunchCommand` 把同义回执还原为原结果。只有 `beginRunLaunch` 本次返回 `launchGranted=true` 才进入许可后推进 | 历史 `launch` 不会重新发许可；匹配 `rate-limit-defer`/`rate-limit-requeue` 直接回放。赢家许可、lease、revision 和失败证据不被输家改写 |
+| 已发生限流与命令键分离结算 | `deferRateLimitedRun` 优先沿用原键；若原键已被另一操作占用，则按原 launch 命令身份和本次预检事实派生稳定内部键，仍记录 `rate-limit-defer` 回执和同一 Provider 状态 | 另一操作的 `execution_commands` 回执不被覆盖；同一次预检重试、独立连接重开和 COMMIT 失败后重试只结算一次；旧周期只对账，不重复计次或消费新批准 |
+| 已发许可的赢家不被失败输家改写 | `rateLimitSettlementReceipt` 对 `starting`/`running` 当前租约只记录 Provider 限流事实，不清 lease、不改 Dispatch、不伪造停止。赢家在下一次 `execute` 前复核该限制，未起进程则转 `uncertain` | 已发生的外部预检限流不丢失；仍只有一次许可。`R5-01` 的许可、Lease、取消和失败证据保持原样，取消或超时不会关闭已发许可的赢家 |
+
+上述结算只在 Launcher 从真实 Adapter 返回 `RATE_LIMITED` 且已固化 `preflightStartedAt`、Provider 周期 revision 后进入。异步 I/O 不持有 SQLite 写锁，没有把历史回执当作新授权，也没有跨世代或跨 Mission 借键。
+
+### 14.4 指定回归与入口覆盖
+
+长期回归落在既有 `tools/mission-scheduler-test.mjs`，未改注册数 46、断言或 900 秒超时：
+
+- `r5-01` 覆盖 solo 正常路径、同键/异键等待竞方、`same-limit`/`different-limit` 等效分支、同义胜负回放、不同 Run 占键拒绝、等待期间的 `rate-limit-defer`/`rate-limit-requeue` 历史回放，以及直接 `beginRunLaunch` 与等待中 Launcher 的同键/异键组合。直接调用确认受信仓储 API 组合可达；当前搜索到的生产调用点仍只有 Launcher，未新增 HTTP 旁路。
+- `r5-01-auto` 覆盖共用同一 Launcher 的 Supervisor 自动路径和手动路径：自动 actor 是当前持有人时，手动同 Run 调用不能清限或预检；自动 actor 非持有人时不获许可，原 holder 的合法手动启动仍能完成。
+- `r5-02` 覆盖独立键正常结算、同键 release 冲突、同周期另一 Run 耗尽、真实延迟外键 COMMIT 失败、故障解除后重试、独立 SQLite 连接重开、历史原键回放/冲突保留、A 被 Provider 守卫阻止及有效批准后的恢复执行。冲突回退通过 `replay=true` 的第二次结算和前后状态快照验证幂等。
+- `r5-03` 覆盖两个调用均在 Adapter 预检内、同键/异键赢家先获许可的交叉时序：已发生的 exhausted revision 1 被记一次；赢家在 `execute` 前看到该限制并转 `uncertain`，本地子进程为 0；同键输家仍返回赢家历史回执，异键输家返回“已限流但 Dispatch 仍为 `starting`”。该场景证明了回放与补记已发生效果可以同时成立。
+
+所有 R5 用例都使用文件型隔离 SQLite、受管普通目录、受控时钟、本地 Node 子进程和 Adapter/凭证替身；未连接真实 Provider、外部 MCP 或其他模型。`S46` 中每例都核对许可、运行器调用、本地子进程和关键数据库事实。
+
+### 14.5 自主探索与处置
+
+| 自主假设与组合 | 命中分支、实质差异与处置 |
+| --- | --- |
+| 两个同 Run/同代际调用都先开始预检，后到的赢家先发许可，先发起的预检稍后才返回限流 | 这是指令未列出的“已发生外部效果 + 同义回放”组合。修前 `r5-03` 命中漏记；修后先按独立身份写入 exhausted，再返回赢家的历史回执。`r5-03` 是修前失败、修后通过并永久保留的组合用例 |
+| 等待中的 Launcher 与直接 `beginRunLaunch` 同键/异键相遇 | 同键由直接调用先取得许可后，等待输家回放原结果；异键保持 `RUN_LEASE_NOT_HELD`。两例均无额外预检、许可或子进程。直接入口只在受信仓储层可达，没有扩大公共授权 |
+| 同周期内另一 Run 已经耗尽，同时 B 的原键被 release 占用且 B 的已开始预检随后返回限流 | 修后保持 release 回执，B 只回队并按现有活动事件去重，Provider 仍为 revision 1 / failureCount 1，不产生第二个决定或额外清限 |
+| 同键结算 COMMIT 失败后由独立连接重开并重放 | 故障时 `execution_commands`、Provider 状态、Run 与 C 回执均无部分写入；删除故障后一次提交，重开连接以同一预检事实调用得到 `replayed=true`，revision 仍为 1 |
+
+自主探索没有发现第二个需要扩大 §6.1 产品范围的根因。R5 的交付范围仍止于既有不可变 `run_events`、`execution_commands` 和 `human_decisions`。
+
+### 14.6 最终受测提交上的专项证据
+
+以下均在干净提交 `3c4f9db24f1dacc872e5ad9086740646fb2e7212` 的隔离副本执行；它们是专门要求的实施者专项，不是架构师独立复验：
+
+1. **S46。** `npm.cmd test -- --suite=S46` 退出 0；`selected=1`、`passed=1`、`failed=0`、`skipped=0`、`not_run=0`，`complete_registry_run=false`，45 套明确不在范围。S46 `duration_ms=865733.548`，运行器墙钟 `866018.212 ms`，低于未改动的 `timeout_ms=900000`；stdout 有 32 条 `ok:`，stderr 0 行，无超时。summary：`%TEMP%\minimap-test-runner\run-20261231045000312-85380-53dede3f\summary.json`；仓外总日志：`%LOCALAPPDATA%\MinimapReviews\6.1-R5-cli-3c4f9db-final\final-s46.log`。
+2. **受影响跨模块。** `npm.cmd test -- --suite=S27,S28,S29,S31` 退出 0；4/4 通过，S27/S28/S29/S31 各 8/22/8/19 条，失败、跳过、漏跑、超时均 0；墙钟 `60865.136 ms`，`selected=4`、42 套不在范围。summary：`%TEMP%\minimap-test-runner\run-20261231050430880-37228-c3042f37\summary.json`；仓外日志：`...\final-related.log`。
+3. **持久化演练。** `npm.cmd run verify:persistence` 退出 0，墙钟 `1.6006648 s`：v11 备份恢复完整、摘要一致、外键/负向约束通过；v11→v12 升级、重复迁移幂等、27 表恢复及 v12 负向守卫通过。日志：`...\final-persistence.log`。
+4. **指定与自主仓外组合。** `race.mjs solo same different same-limit different-limit`、`auto-race.mjs other holder`、`pending-replay.mjs defer requeue`、`late-key.mjs independent collision`、`late-success.mjs independent collision` 在最终提交上均退出 0；日志为证据根下 `final-race.log`、`final-auto-race.log`、`final-pending-replay.log`、`final-late-key.log`、`final-late-success.log`。它们使用本地 Adapter 替身和真实本地 Node 子进程，不等同真实模型/Provider。
+5. **全量未执行。** 按产品负责人“只跑专项、禁止启动/排队/委托/拆批覆盖全部”的明确要求，本轮未运行完整注册表，未触发远端 CI，也未把历史全量或 `S46` 通过充当阶段最终验收。阶段最终验收和正式发布所需架构师固定版本独立全量门槛保持不变。
+
+### 14.7 未验证项、可延期项与交付状态
+
+- 未验证真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台、跨主机恢复和生产自动调度。远端 CI #12 的 Windows S24 仍由架构师在隔离副本独立跟进；按指令未在本批处理 S24。
+- 原可延期项不变：过期 claimed 的 `canRequestRecovery` 读模型提示与写入拒绝分开，写入端继续稳定拒绝；S05/S31 的 Windows 临时目录偶发清理问题由测试维护方在原登记时点复查，本轮不混入 R5 必修。
+- 交付状态：**R5-01/R5-02 已修复，R5-03 自主探索发现的组合已修复并补长期回归；最终代码、`S46`、`S27/S28/S29/S31`、持久化演练及指定/自主仓外探针均通过。更改已本地提交 `3c4f9db`，未推送、未合并、未代勾验收；停在 §6.1 等待架构师独立复验。全量回归未执行。**
