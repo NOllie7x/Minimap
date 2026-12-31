@@ -187,4 +187,17 @@ R5 保持 Schema v12，没有新增迁移、表或公共权限入口。长期回
 
 被拒绝的做法包括：按 `onStarted` 到达时的最新状态清限；为旧进程反填其执行时未观察到的冷却；只放宽旧结算的租约断言；用持久化在途占位永久阻塞同代际重试；在原结算提交失败后重新调用 Adapter 冒充补记；以及让旧耗尽决定只按“当前仍是 claimed/queued”再次匹配，却不核对创建时的等待转换。
 
-R6 保持 Schema v12，没有新增迁移、表或公共权限入口。长期回归位于 S46 的 `r6-01`、`r6-02`、`r6-03`，并扩展 `r5-02` 的提交后返回丢失分支；测试沿用隔离 SQLite、受控时钟、本地 Node 和 Adapter 替身。全量继续暂停，阶段最终验收仍需架构师在固定版本独立全量通过。
+R6 保持 Schema v12，没有新增迁移、表或公共权限入口。长期回归位于 S46 的 `r6-01`、`r6-02`、`r6-03`、`r6-auto-retry`，并扩展 `r5-02` 的提交后返回丢失分支；测试沿用隔离 SQLite、受控时钟、本地 Node 和 Adapter 替身。全量继续暂停，阶段最终验收仍需架构师在固定版本独立全量通过。
+
+### R6 复验前自审加固
+
+架构师独立复验前，实施者从实际入口继续构造并发和恢复反例，在 `5d676e5` 补强以下边界：
+
+- Adapter 最终恢复消费、Provider 周期读取、受信时间和调用证据创建进入同一同步入口段，不再隔着 `awaitControlled()` 的微任务；消费后和最终执行准入后再次核对控制截止点以及 `setPhase('executing')` 的成功。`r6-01` 的微任务顺序回归要求先进入 Adapter 再发生另一连接的 clear。
+- `admitRunExecution` 在最终执行栅栏发现并发批准时，立即调用既有消费事务并在锁内重读，不再因“消费后才出现的批准”错误转 uncertain。`r6-03` 在最终消费返回后同步耗尽另一个 Run、批准决定并验证只消费一次且无新许可。
+- 进程内执行准入证据改为 Dispatch 模块私有 `WeakMap`，仍不可由 Adapter 构造；同一进程的独立 SQLite Repository 可以在当前 lease、permit、generation 和 Provider revision 全部匹配时完成该次确认。提交后的确认重放仍只由 `started` 回执提供。
+- Scheduler 的自动启动在仍持有 Launcher 错误时消费 `retrySettlement()` 的剩余有界次数并规范化 `retryAt`；成功前最多总计三次原结算尝试，耗尽后进入 `failedLaunches`/扫描错误。等待已停止的迟到结果由观察 Promise 自行完成有界结算，不拖住已结束的 `drain()`。
+- 同一 `retrySettlement()` 首次成功后缓存结果，后续调用只回放 `replayed=true`，不再占用尝试次数。内部结算身份只由受信调用事实和策略组成，不随可变的审计 `failureSummary` 改变；迟到的快照结果携带当前 `runState`，不把已结束 Run 报告为仍 dispatching。
+- `providerRateLimitRecoveryRunIsWaiting` 现同时核对当前有效的 Profile 版本、唯一批准 Plan、Task 归属/状态/未解决依赖与工作区绑定；原/ fresh 决定、`createProviderRateLimitRecoveryDecision`、`resolveHumanDecision`、guard、claim/消费和 `listMissionProviderRateLimits.canRequestRecovery` 读取同一资格。Profile 更新的旧决定不能阻塞另一 Project 的合法等待者，列表也不再对过期 `claimed` 给出相反的恢复提示。
+
+这些改动不改变 R6 的业务边界，不新增持久占位。长期回归新增 `r6-auto-retry`，并扩展 `r6-01`、`r6-02`、`r6-03` 与 `r5-02`；它们覆盖自动/手动恢复、detached 迟到结算、跨连接准入与结算、原键占用、最终消费竞争、旧周期回调、Profile 失效和重复句柄，仍不等同架构师独立复验。

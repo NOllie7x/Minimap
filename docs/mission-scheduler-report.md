@@ -1,6 +1,6 @@
 # §6.1 顶层调度实施与验证报告
 
-> 状态：§6.1 R6 第六轮返修完成，CLI 受影响的 S46 专项、跨模块验证、持久化演练与最终仓外探针通过，待架构师独立复验；全量回归按产品负责人要求未执行，不代表产品验收
+> 状态：§6.1 R6 第六轮返修及架构师复验前的独立自审加固完成，最终提交上的 S46、跨模块验证、持久化演练与仓外探针通过，待架构师独立复验；全量回归按产品负责人要求未执行，不代表产品验收
 > 日期：2026-12-31
 > 仓库：`D:\Minimap`
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`（`main`，阶段 4 受验版 `2cc6da7`）
@@ -619,11 +619,11 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 
 **R6-01　结算与等待分离。** `provider-rate-limit-observation.js` 用私有 `WeakMap` 保存真实调用证据，Repository 只从认证路径接受它。Launcher 在进入 Adapter 前创建证据；Adapter Promise 自身捕获真实 `RATE_LIMITED` 并执行幂等结算，启动调用只等待可观察结果。等待因 `stop`/超时先结束时，原 Promise 仍完成那次结算，但不再续租、不会被 Scheduler `drain()` 等待，也不会产生未处理拒绝。结算先核对当前 Run 是否仍由同一 actor 持有有效 `claimed` 且其余资格仍成立：只有真实回队才写 `run.rate_limited`；其余只写 Provider 事实和非等待的 `run.provider_rate_limit_observed`。原用户键空闲时保存公开结算回执；键已被占用时保留旧回执并写入 UUID 内部回执。
 
-**R6-02　统一成功清限依据。** `admitRunExecution` 在最终同步执行栅栏里核对当前 `starting`、真实持久 launch 许可、资格和已消费恢复，并记录当时 Provider 状态 revision、状态与 `blockedUntil`。不可伪造的执行准入保存在 Repository 私有 `WeakMap`，Adapter 看不到也不能替换。`confirmRunStarted` 只有同时核对当前 lease、执行准入、launch 许可和当前 cooldown revision/到期时间后才清限；无准入或较早进程的准入不会清除新冷却。重复确认由已有 `started` 回执回放，不追加第二次 cleared。服务端同时拒绝 Worker 写入 `run.rate_limited`/`run.provider_rate_limit_observed`，Provider 状态读取限定 `source='server'`。
+**R6-02　统一成功清限依据。** `admitRunExecution` 在最终同步执行栅栏里核对当前 `starting`、真实持久 launch 许可与资格；若发现并发出现的新批准，在同一准入边界消费后再重读状态。它记录当时 Provider 状态 revision、状态与 `blockedUntil`，把不可伪造的执行准入保存在 Dispatch 模块私有 `WeakMap`；Adapter 看不到也不能替换，同一进程内的独立连接可验证同一证据。`confirmRunStarted` 只有同时核对当前 lease、执行准入、launch 许可和当前 cooldown revision/到期时间后才清限；无准入或较早进程的准入不会清除新冷却。重复确认由已有 `started` 回执回放，不追加第二次 cleared。服务端同时拒绝 Worker 写入 `run.rate_limited`/`run.provider_rate_limit_observed`，Provider 状态读取限定 `source='server'`。
 
 **R6-03　事务、恢复与授权组合。** 结算、决定、真实回队和回执在同一事务；回队资格检查排除本次正在记录的 Provider 限制，但仍核对当前租约、权限、名额与硬预算。新耗尽决定只在本次确实把当前领取回队时创建，并在上下文保存这条 `run.rate_limited` 的 sequence、event id 和类型；原决定与 fresh 决定共用同一等待绑定校验。事务提交失败时，错误对象携带原观察证据和最多三次总尝试的 `retrySettlement()`，重试不重调 Adapter；持久故障显式失败。未持久化在途占位，租约到期恢复仍可换代，不永久阻塞。提交后返回丢失的重试和独立连接读取都只回放已有回执。
 
-**R6-04　自审新增处置。** 两个实现期问题在最终受验代码前修复并补入现有 R6 回归：
+**R6-04　首轮实现期自审处置。** 以下两项在首轮提交前修复并补入现有 R6 回归；架构师复验前继续独立自审发现的组合见 §15.8：
 
 1. `admitRunExecution` 初版字段白名单遗漏合法 `requestId`，会让真实带请求标识的启动在最终栅栏被误拒。已在 `r6-01` 的手动停止/超时/权限/换代调用中带 `requestId` 实测，合法启动仍进入预检，权限、租约和其他既有事实不变。
 2. 新观察事件若不封禁，Worker 可写入同名服务端审计；Provider 状态读取若不过滤 source，也会把非服务端同名行纳入。两处都在最终代码前收紧，并在 `r6-02` 验证伪造写入被拒、真实冷却保持不变。
@@ -632,27 +632,55 @@ Supervisor 首次运行强制按 Worktree → Integration → Run 完成恢复�
 
 ### 15.5 固化回归与入口覆盖
 
-`mission-scheduler-test.mjs` 的 S46 注册表新增三项、未改套件超时和已有断言；总输出由 32 条变为 35 条：
+`mission-scheduler-test.mjs` 的 S46 注册表新增四项、未改套件超时和已有断言；总输出由 32 条变为 36 条：
 
-- `r6-01`：覆盖手动与 Supervisor 的 `stop`/`timeout`/Profile 权限变化/换代；核验 Provider 只写一次、无等待事件伪造、无许可/进程、原键保留、正常对照仍可执行，并检查 `drain()` 在迟到返回前已结束且无本实例续租。
-- `r6-02`：覆盖冷却到期后的真实本地执行仍能清限、冷却前进程的 before/after/last 迟到确认不能清限、同一时间戳、直接确认带/不带执行准入、伪造/跨 Repository 准入、重复确认、Worker 伪造事件拒绝及独立连接。实际本地 Node 子进程计数用于证明 A 已发生外部启动，B/C 没有新增进程。
-- `r6-03`：覆盖过期领取的迟到耗尽不创建失效原决定、无合格等待者后由新 queued Run 申请恢复、旧周期回调在批准未消费前保持有效授权并在 clear 后只做真实回队、旧 Run 恢复与新授权消费两种顺序、原/ fresh 决定及等待身份读取、不同入口共享当前事实。
+- `r6-01`：覆盖手动与 Supervisor 的 `stop`/`timeout`/Profile 权限变化/换代，以及周期读取与 Adapter 真正进入之间的微任务边界；核验 Provider 只写一次、无等待事件伪造、无许可/进程、原键保留、正常对照仍可执行，并检查 `drain()` 在迟到返回前已结束且无本实例续租。
+- `r6-02`：覆盖冷却到期后的真实本地执行仍能清限、冷却前进程的 before/after/last 迟到确认不能清限、同一时间戳、直接确认带/不带执行准入、伪造对象与错 Run 准入、同一证据的跨连接确认与重复确认、Worker 伪造事件拒绝、占用键下的独立连接结算回放及请求字段兼容。实际本地 Node 子进程计数用于证明 A 已发生外部启动，B/C 没有新增进程。
+- `r6-03`：覆盖过期领取的迟到耗尽不创建失效原决定、无合格等待者后由新 queued Run 申请恢复、旧周期回调在批准未消费前保持有效授权并在 clear 后只做真实回队、旧 Run 恢复与新授权消费两种顺序、原/ fresh 决定及等待身份读取、Profile 失效后的旧决定淘汰、最终消费与执行准入之间出现新批准、以及不同入口共享当前计划/Task/Profile/工作区事实。
 - `r5-02` 扩展提交后返回丢失分支：实际事务已提交但返回值丢失，调用方持原错误重试得到 `replayed=true`，Adapter 调用数不变；故障时未提交分支继续使用延迟外键 COMMIT 回滚验证。R1～R5 的旧原失败点、状态/决定锁和同键回放断言全部保留。
+- `r6-auto-retry`：覆盖 Supervisor 在仍持有原观察结果时消费同一 `retrySettlement()` 的有界剩余次数；一次恢复、两次后恢复、提交后响应丢失、持久故障耗尽均核对 Adapter 仅调用一次、无新许可/进程，成功结果中的 `retryAt` 与数据库一致，持久失败进入 `failedLaunches` 与扫描错误。
 
-所有新分支先用修前 E/Q 探针保留失败，再用同一命令验证修后；仓内长期回归与仓外探针分开记录。S46 使用真实文件 SQLite、独立连接、受控时钟和本地 Node；Adapter 行为仍是本地替身，不等同真实 Provider、外部 MCP 或模型评测。
+原 E/Q 分支先用修前探针保留失败，再用同一命令验证修后；架构师复验前自审新增的自动恢复、微任务和最终栅栏组合按 §15.8 记录其修前暴露与修后回归。仓内长期回归与仓外探针分开记录。S46 使用真实文件 SQLite、独立连接、受控时钟和本地 Node；Adapter 行为仍是本地替身，不等同真实 Provider、外部 MCP 或模型评测。
 
-### 15.6 最终受测提交与专项证据
+### 15.6 首轮 R6 受验提交与专项证据
 
-1. **固定版本与无效中间记录。** 运行时和测试的本地提交为 `2d38a2fe163651bec30ad29640011690e34a43d9`。提交前后对 7 个受测文件逐一计算 SHA-256，结果一致，记录在 `%LOCALAPPDATA%\MinimapReviews\6.1-R6-cli-20261231-173328\implementation-files.sha256`。开发中 `final-s46.log`、`valid-final-s46.log`、`final-s46-2.log`、`final-s46-3.log` 均在完成前因后续发现明确代码/测试差异而主动中止，保留为无效中间记录，不计通过或失败；只有 `final-s46-4.log` 是最终 S46 结果。
+1. **首轮固定版本与无效中间记录。** 首轮运行时和测试提交为 `2d38a2fe163651bec30ad29640011690e34a43d9`。提交前后对 7 个受测文件逐一计算 SHA-256，结果一致，记录在 `%LOCALAPPDATA%\MinimapReviews\6.1-R6-cli-20261231-173328\implementation-files.sha256`。开发中 `final-s46.log`、`valid-final-s46.log`、`final-s46-2.log`、`final-s46-3.log` 均在完成前因后续发现明确代码/测试差异而主动中止，保留为无效中间记录，不计通过或失败；`final-s46-4.log` 是首轮提交的 S46 结果，不是满足架构师复验前自审后的最终记录。
 2. **S46。** 在最终冻结内容上执行 `npm.cmd test -- --suite=S46`，退出码 0。运行器统计 `registered=46/selected=1/out_of_scope=45`、`passed=1/failed=0/skipped=0/not_run=0/completed=1`、`timeout=0`、`fully_successful=false`（因明确只选 S46，45 套不在范围）；S46 实际输出 35 条 `ok:`、stderr 0。S46 `duration_ms=867867.175`，运行器墙钟 `868223.395 ms`，npm 命令墙钟 `868919.256 ms`，低于未改动的 `timeout_ms=900000`。日志：`%LOCALAPPDATA%\MinimapReviews\6.1-R6-cli-20261231-173328\final-s46-4.log`；summary：`%TEMP%\minimap-test-runner\run-20261231100118198-67372-b2438722\summary.json`。summary 记录受测起点 `f384469...` 加本批未提交差异；随后提交的 7 个文件与受测内容 SHA-256 完全一致，提交动作没有改内容。
 3. **受影响跨模块。** 在运行代码提交 `2d38a2f` 上执行 `npm.cmd test -- --suite=S27,S28,S29,S31`，退出码 0，4/4 通过；失败、跳过、漏跑、超时均 0。S27/S28/S29/S31 分别 8/22/8/19 条，套件耗时合计 62,979.6 ms，运行器墙钟 63,522.657 ms，命令墙钟 64,424.626 ms。summary：`%TEMP%\minimap-test-runner\run-20261231101554636-39200-27930fae\summary.json`；日志：`%LOCALAPPDATA%\MinimapReviews\6.1-R6-cli-20261231-173328\final-related.log`。
 4. **持久化演练。** 在运行代码提交 `2d38a2f` 上执行 `npm.cmd run verify:persistence`，退出码 0，耗时 1,838.278 ms。v11 备份/恢复完整、外键 0 违规、摘要一致、负向约束通过；v11→v12 升级、重复迁移幂等、27 表恢复、18 个 v12 guard 和负向守卫通过。日志：`...\final-persistence.log`。
-5. **最终仓外 E/Q 原表。** 从固定提交建立新隔离副本，仅叠加最终提交中的 6 个运行时文件，在 `after-2` 执行原 E/Q 22 条命令。21 条正常/失败点探针均退出 0；`final2-end-commit.log` 仍按架构师预设退出 1，并实际记录 `Provider 限流结算提交失败（第 1/3 次）：FOREIGN KEY constraint failed`、B 仍 claimed/version 4、Provider 无事件、许可/子进程 0，没有把未提交报告为成功。其余日志包括 `final2-expiry-exact.log`（exhausted 1、A 无新预检）、`final2-release-independent/collision.log`（回执保留、A 无新调用）、`final2-generation-independent/collision.log`（第 2 代仍 claimed、无额外许可）、`final2-gen-starting/exit.log`、`final2-end-stop/timeout.log`、`final2-profile-profile.log`、`final2-ack-before/after/last.log`、`final2-ack2-fresh/after.log`。这些探针使用 A/E/Q 的本地 Adapter/受控时钟夹具，未连接真实 Provider；原 E/Q 目录保持只读。
+5. **首轮仓外 E/Q 原表。** 从固定提交建立新隔离副本，仅叠加首轮提交中的 6 个运行时文件，在 `after-2` 执行原 E/Q 22 条命令。21 条正常/失败点探针均退出 0；`final2-end-commit.log` 仍按架构师预设退出 1，并实际记录 `Provider 限流结算提交失败（第 1/3 次）：FOREIGN KEY constraint failed`、B 仍 claimed/version 4、Provider 无事件、许可/子进程 0，没有把未提交报告为成功。其余日志包括 `final2-expiry-exact.log`（exhausted 1、A 无新预检）、`final2-release-independent/collision.log`（回执保留、A 无新调用）、`final2-generation-independent/collision.log`（第 2 代仍 claimed、无额外许可）、`final2-gen-starting/exit.log`、`final2-end-stop/timeout.log`、`final2-profile-profile.log`、`final2-ack-before/after/last.log`、`final2-ack2-fresh/after.log`。这些探针使用 A/E/Q 的本地 Adapter/受控时钟夹具，未连接真实 Provider；原 E/Q 目录保持只读。
 6. **全量未执行。** 按产品负责人“只跑专项、禁止启动、排队、委托或拆批覆盖全部套件”的要求，本批未运行完整 46 套注册表，未触发远端 CI；`S46`、4 套跨模块和持久化演练通过不能充当阶段最终验收或发布全量通过。阶段最终验收与正式发布的全量门槛保持不变。
 
 ### 15.7 未验证项、遗留项与交付状态
 
 - 未验证真实 Provider、外部 MCP、原生 Subagent、Windows 之外平台、跨主机恢复和生产自动调度；生产 Adapter/verifier 的空 fail-closed 装配未改。R6 测试的 Provider 限制来自受控 Adapter 替身，真实 Provider 的错误分类、限流响应和凭据行为仍需在后续接入时单独验收。
-- 既有可延期项不变：过期 `claimed` 的 `canRequestRecovery` 读模型提示与实际写入拒绝仍可能不同，写入端继续稳定拒绝；S05/S31 的 Windows 临时目录清理偶发问题由测试维护方在阶段全量前复查；两项均未混入 R6 必修，也未以本批改动弱化。
+- 原可延期项“过期 `claimed` 的 `canRequestRecovery` 读模型提示与实际写入拒绝不一致”已由复验前自审统一为同一资格判断（§15.8）；S05/S31 的 Windows 临时目录清理偶发问题继续由测试维护方在阶段全量前复查，未混入 R6 必修。
 - 本批未接入真实 Provider、未开放新的 HTTP 控制面、未修改权限模型、未新增迁移、未合并或推送。工作区中用户既有的清单修改、未跟踪协作文档和新出现的 `docs/v0.3 research/Multica-Raft-Minimap-架构对照与取舍-2026-12-31.md` 均原样保留，不属于实现提交。
-- 交付状态：**R6-00～04 已完成；实际调用证据、历史结算与非等待观察分离，成功清限绑定执行准入和冷却 revision，事务重试/重放及等待绑定回归已落地；最终提交 `2d38a2f` 上的 S46、S27/S28/S29/S31、持久化演练和最终 E/Q 探针均通过。实施者自测与架构师独立复验/产品验收分开记录，停在 §6.1 等待独立复验；全量未执行。**
+- 首轮交付状态：R6-00～04 已完成；实际调用证据、历史结算与非等待观察分离，成功清限绑定执行准入和冷却 revision，事务重试/重放及等待绑定回归已落地。随后按产品负责人要求在架构师复验前追加自审，最终状态见 §15.8。
+
+### 15.8 架构师复验前的独立自审加固
+
+产品负责人要求在复验前主动扮演“挑错架构师”。因此本轮不重跑既有答案，而是从所有实际入口重新构造未在 S46 中出现的顺序、故障与并发组合。下列问题均在最终提交前修复并固化为长期回归；这些记录属于实施者自审，不等同架构师独立复验。
+
+| 自审挑战 | 预期与修前暴露 | 最终实现与回归 |
+| --- | --- | --- |
+| Supervisor 自动启动已经观察到限流，但结算提交暂时失败 | 真实调用方仍是 `launchPromise` 的 catch，应持有原 Adapter 结果；原 `issue(error)` 把它转成普通对象时会丢失 `retrySettlement`，`r6-auto-retry` 首败实际显示结算仅尝试 1 次（期望 2） | Scheduler 在序列化前消费同一原结算句柄，按总上限三次尝试；成功后结果规范化 `retryAt`，耗尽仍进入 `failedLaunches` 和扫描错误。恢复一次、前两次失败、提交后响应丢失与持久失败四种路径均固化 |
+| 自动路径结算晚于 `stop()` 才返回 | 等待已结束，没有 Scheduler catch 可承接重试；单次 COMMIT 失败会丢掉已观察结果 | `control.active=false` 的迟到结果由观察 Promise 自行沿同一证据完成剩余有界尝试，不重调 Adapter、不重新续租、不拖住已结束的 `drain()`；新增 detached 组合 |
+| 原结算在第 2 次尝试已经提交后，调用方继续调用同一重试句柄 | 连续调用会继续消耗次数，最终在已成功提交后误报上限 | 首次成功后缓存结果；后续调用只返回 `replayed=true`，不再访问数据库或消耗预算。`r5-02` 连续重放证明 |
+| 周期读取与真正进入 Adapter 之间存在可运行的微任务 | 旧顺序先读 Provider 周期，再进入 `awaitControlled()` 的微任务；同进程另一完成回调可在这之间 clear，实际进入 Adapter 时却携带旧周期 | 最终 `consumeProviderRateLimitRecoveryForLaunch`、周期读取、时间与调用证据创建全部移入 Adapter 入口的同一同步段；`r6-01` 用可控微任务证实事件次序必须是 `adapter → clear` |
+| 同一进程换用独立 SQLite 连接，但调用方仍持有可信执行准入证据 | 把准入证据绑到 Repository 实例会拒绝合法换连接；同一证据刚被用于不可伪造性保护，实例身份并不是业务事实 | 执行准入改为 Dispatch 模块私有 `WeakMap`；新连接在当前 lease/permit/revision 都匹配时可完成一次确认，错 Run、伪造对象仍拒绝，提交后重放仍由命令回执处理 |
+| 新批准恰好出现在最终消费与执行准入之间 | 先前消费已返回“无批准”，执行准入再看到批准时拒绝并转 `uncertain`，虽未越权，但合法批准未在第一次需要它的动作前消费 | `admitRunExecution` 发现待消费批准时在同一最终边界调用原消费事务并重读资格；`r6-03-final-fence-approval` 让另一并发调用在窗口内耗尽、批准并验证 B 只消费一次后执行，C 只回队且无许可 |
+| 旧决定绑定 Run 的 Profile 已更新，或 Task/Plan/工作区已失效 | 原等待事件和 Dispatch 仍存在，旧 pending/approved 决定继续被当作当前决定，阻塞另一 Project 中合法 Run 申请恢复；列表也只按 queued/claimed 粗略提示 | Profile、当前唯一批准 Plan、Task 归属/状态/依赖与工作区绑定现进入同一 `providerRateLimitRecoveryRunIsWaiting`；申请、批准、消费、guard 与 `canRequestRecovery` 共用它。跨 Project 对照验证旧决定不阻止新申请且旧批准返回 stale |
+| 最终许可后的同步消费/准入可能跨过控制截止点 | 同步数据库工作也可能耗过 trusted clock 截止；未再次检查控制会让后续同步段按旧判断推进 | Adapter 最终恢复消费后、执行准入后以及 `setPhase('executing')` 失败时都重查/拒绝；不新增定时器或异步续租 |
+
+另外做了三项兼容与幂等加固：内部结算身份不再包含可变的 `failureSummary`，占用键下同一调用以不同审计措辞重试仍只回放；成功结算结果补全当前 `runState`，迟到重试不下判为仍 dispatching；Scheduler/自动与手动重试都返回一致的 rate-limit 结果形状。没有发现需要新增表、持久化“在途占位”、扩大 HTTP 权限或调用真实 Provider 的根因。
+
+自审加固运行代码提交为 `5d676e57bf4ee4351b1221ce9dff9cc738369e03`，修改 5 个文件、新增 839 行、删除 53 行；修改前后 SHA-256 记录在 `...\self-review-files.sha256`。最终证据：
+
+1. **S46。** `npm.cmd test -- --suite=S46` 退出 0；`registered=46/selected=1/out_of_scope=45`、`passed=1/failed=0/skipped=0/not_run=0/completed=1`、`timeout=0`、`fully_successful=false`（45 套不在范围）。实际 36 条 `ok:`，stderr 0；S46 `duration_ms=843829.743`，运行器墙钟 `844334.683 ms`，npm 命令墙钟 `845416.3 ms`，低于未改动的 900000 ms。日志：`...\self-review-s46.log`；summary：`%TEMP%\minimap-test-runner\run-20261231141013291-54908-e3c95b7a\summary.json`。summary 记录起点 `05b1265` 加 5 个文件的工作区差异；随后提交内容与自审受测文件 SHA-256 完全一致。
+2. **受影响跨模块。** 在提交 `5d676e5` 上执行 `npm.cmd test -- --suite=S27,S28,S29,S31` 退出 0，4/4、无失败/跳过/漏跑/超时；S27/S28/S29/S31 为 8/22/8/19 条，运行器墙钟 62,612.29 ms，命令墙钟 63,540.22 ms。summary：`%TEMP%\minimap-test-runner\run-20261231142424934-35696-a4ff52e8\summary.json`；日志：`...\self-review-related.log`。
+3. **持久化演练。** 在提交 `5d676e5` 上 `npm.cmd run verify:persistence` 退出 0，1,726.525 ms；v11 恢复/完整性/外键/摘要/负向约束、v11→v12、重复迁移幂等、27 表与 v12 守卫全部通过。日志：`...\self-review-persistence.log`。
+4. **最终仓外探针。** `after-3` 在首轮基线上叠加最终提交的 7 个运行时文件，重跑 E/Q 原表 22 条命令：21 条均退出 0，`final3-end-commit.log` 按架构师预设退出 1，仍正确保留未提交事实且未报告成功。其他关键日志为 `final3-expiry-exact`、`final3-release-independent/collision`、`final3-generation-independent/collision`、`final3-gen-starting/exit`、`final3-end-stop/timeout`、`final3-profile-profile`、`final3-ack-before/after/last`、`final3-ack2-fresh/after`。
+5. **全量仍未执行。** 本轮只运行 S46、S27/S28/S29/S31、持久化与仓外专项，没有启动完整注册表、远端 CI 或拆批全量。阶段最终验收和正式发布所需独立全量门槛保持不变。
+
+最终交付状态：**R6-00～04 及复验前自审加固完成；最终运行代码提交 `5d676e5` 上的 S46（36 条）、S27/S28/S29/S31、持久化演练和仓外探针全部通过。实施者自测、架构师独立复验与产品验收分开记录；停在 §6.1 等待架构师，不代勾验收，不推送、不合并，全量未执行。**
