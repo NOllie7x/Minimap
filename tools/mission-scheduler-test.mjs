@@ -5666,7 +5666,7 @@ function createR4Adapter(setup, {
       budgetEnforcement: true
     },
     async preflight(context) {
-      onPreflight(context);
+      await onPreflight(context);
       if (limitedRunIds.has(context.runId)) {
         throw createRuntimeError(
           'RATE_LIMITED', `${setup.name} Adapter preflight`
@@ -6628,6 +6628,1010 @@ async function r4CombinedIdempotencyAndRecoveryBoundaries() {
   console.log('ok: R4-03 combined conflicts, approvals, cancellation and post-permit credential waits preserve one cycle and one execution');
 }
 
+async function r5WaitingLaunchCannotReuseAnotherCallersStage() {
+  for (const mode of ['solo', 'same', 'different', 'pending-defer', 'pending-requeue']) {
+    const inspectEntered = gate();
+    const resumeInspect = gate();
+    const resolveEntered = gate();
+    const resumeResolve = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r5-01-${mode}`,
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let runA;
+    let runB;
+    let loserPromise = null;
+    let winnerPromise = null;
+    try {
+      runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `r5-01-${mode}-b` }
+      );
+      runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `r5-01-${mode}-a` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      const createLauncher = ({
+        holdInspect = false,
+        holdResolve = false,
+        limitedRunIds = [],
+        providerBlocked = false
+      } = {}) => {
+        let heldInspect = false;
+        let heldResolve = false;
+        const adapter = createR4Adapter(setup, {
+          counter,
+          limitedRunIds: new Set(limitedRunIds),
+          onPreflight: ({ runId }) => {
+            calls.push(runId === runA.runId ? 'A' : 'B');
+            if (providerBlocked && runId === runB.runId) {
+              throw createRuntimeError(
+                'PROVIDER_RATE_LIMITED', 'R5 requeue boundary'
+              );
+            }
+          }
+        });
+        return createMissionRunLauncher({
+          repository: setup.repository,
+          runtimeMatrix: setup.runtimeMatrix,
+          adapters: [adapter],
+          worktreeManager: manager,
+          integrationManager: null,
+          currentTime: () => setup.testClock.readIso(),
+          rateLimitPolicy: {
+            baseDelaySeconds: 1,
+            maxDelaySeconds: 1,
+            maxAttempts: 1
+          },
+          credentialStore: {
+            async inspectBinding() {
+              if (holdInspect && !heldInspect) {
+                heldInspect = true;
+                inspectEntered.open();
+                await resumeInspect.promise;
+              }
+            },
+            async resolve() {
+              if (holdResolve && !heldResolve) {
+                heldResolve = true;
+                resolveEntered.open();
+                await resumeResolve.promise;
+              }
+              return 'fixture-only-secret';
+            }
+          }
+        });
+      };
+      const context = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      });
+      const launch = (launcher, runId, key) => launcher.launch(
+        context,
+        { runId, expectedGeneration: 1, idempotencyKey: key }
+      );
+      const aLauncher = createLauncher({ limitedRunIds: [runA.runId] });
+
+      if (mode === 'solo') {
+        const exhausted = await launch(
+          aLauncher, runA.runId, 'r5-01-solo-exhaust-a'
+        );
+        assert.equal(exhausted.rateLimited, true);
+        const state = readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        );
+        setup.governance.resolveHumanDecision(setup.missionContext, {
+          missionId: setup.missionId,
+          decisionId: state.decisionId,
+          outcome: 'approved',
+          resolution: { action: 'retry' },
+          idempotencyKey: 'r5-01-solo-approve'
+        });
+        const bLauncher = createLauncher();
+        const result = await launch(
+          bLauncher, runB.runId, 'r5-01-solo-launch-b'
+        );
+        assert.notEqual(result.dispatchStatus, 'uncertain');
+        assert.equal(providerRecoveryView(setup).state.revision, 2);
+        assert.equal(counter.calls, 1);
+        assert.equal(counter.observations.length, 1);
+        assert.deepEqual(calls, ['A', 'B']);
+        continue;
+      }
+
+      if (mode.startsWith('pending-')) {
+        const launchKey = `r5-01-${mode}-launch-b`;
+        const loserLauncher = createLauncher({
+          holdInspect: true,
+          limitedRunIds: [runB.runId]
+        });
+        loserPromise = launch(
+          loserLauncher, runB.runId, launchKey
+        );
+        await withDeadline(inspectEntered.promise, `${mode} inspect pause`);
+        if (mode === 'pending-requeue') {
+          const exhausted = await launch(
+            aLauncher, runA.runId, `r5-01-${mode}-exhaust-a`
+          );
+          assert.equal(exhausted.rateLimited, true);
+        }
+        const winnerLauncher = createLauncher({
+          limitedRunIds: mode === 'pending-defer' ? [runB.runId] : [],
+          providerBlocked: mode === 'pending-requeue'
+        });
+        winnerPromise = launch(
+          winnerLauncher, runB.runId, launchKey
+        );
+        const winner = await withDeadline(
+          winnerPromise, `${mode} winning replay boundary`, 10000
+        );
+        const queuedOperation = mode === 'pending-defer'
+          ? 'rate-limit-defer' : 'rate-limit-requeue';
+        assert.equal(winner.rateLimited, true);
+        assert.equal(
+          setup.repository.getExecutionCommandReceipt({
+            projectId: setup.projectId,
+            missionId: setup.missionId,
+            actor: 'worker',
+            idempotencyKey: launchKey
+          }).operation,
+          queuedOperation
+        );
+        const beforeResume = providerRateLimitSnapshot(setup);
+        resumeInspect.open();
+        const loser = await withDeadline(
+          loserPromise, `${mode} losing replay boundary`, 10000
+        );
+        assert.equal(loser.rateLimited, true);
+        assert.equal(loser.replayed, true);
+        assert.deepEqual(providerRateLimitSnapshot(setup), beforeResume);
+        assert.deepEqual(
+          calls, mode === 'pending-requeue' ? ['A'] : ['B']
+        );
+        assert.equal(counter.calls, 0);
+        assert.equal(counter.observations.length, 0);
+        continue;
+      }
+
+      const launchKey = `r5-01-${mode}-launch-b`;
+      const winnerKey = mode === 'same' ? launchKey : `${launchKey}-other`;
+      const loserLauncher = createLauncher({
+        holdInspect: true,
+        limitedRunIds: [runB.runId]
+      });
+      loserPromise = launch(loserLauncher, runB.runId, launchKey);
+      await withDeadline(inspectEntered.promise, `${mode} inspect pause`);
+      const winnerLauncher = createLauncher({ holdResolve: true });
+      winnerPromise = launch(winnerLauncher, runB.runId, winnerKey);
+      await withDeadline(resolveEntered.promise, `${mode} resolve pause`);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'starting');
+
+      const historical = await launch(
+        winnerLauncher, runB.runId, winnerKey
+      );
+      assert.equal(historical.replayed, true);
+      await assert.rejects(
+        () => launch(
+          winnerLauncher, runB.runId, `${winnerKey}-different`
+        ),
+        { code: 'RUN_LEASE_NOT_HELD' }
+      );
+      assert.deepEqual(calls, ['B']);
+
+      const exhausted = await launch(
+        aLauncher, runA.runId, `r5-01-${mode}-exhaust-a`
+      );
+      assert.equal(exhausted.rateLimited, true);
+      const approved = providerRecoveryView(setup);
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: approved.state.decisionId,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: `r5-01-${mode}-approve`
+      });
+      assert.deepEqual(calls, ['B', 'A']);
+
+      resumeInspect.open();
+      const loser = await withDeadline(loserPromise.then(
+        value => ({ value }),
+        error => ({ error })
+      ), `${mode} loser result`, 10000);
+      if (mode === 'same') {
+        assert.equal(loser.value.replayed, true);
+        assert.equal(loser.value.launchGranted, false);
+      } else {
+        assert.equal(loser.error?.code, 'RUN_LEASE_NOT_HELD');
+      }
+      const waiting = providerRecoveryView(setup);
+      assert.equal(waiting.state.revision, 1);
+      assert.equal(waiting.state.status, 'exhausted');
+      assert.equal(waiting.effectiveIds.length, 1);
+      assert.deepEqual(calls, ['B', 'A']);
+      assert.equal(counter.calls, 0);
+      assert.equal(counter.observations.length, 0);
+
+      resumeResolve.open();
+      const settled = await withDeadline(
+        winnerPromise, `${mode} winner completion`, 10000
+      );
+      assert.notEqual(settled.dispatchStatus, 'uncertain');
+      assert.equal(providerRecoveryView(setup).state.revision, 2);
+      assert.equal(providerRecoveryView(setup).state.status, 'cleared');
+      assert.equal(counter.calls, 1);
+      assert.equal(counter.observations.length, 1);
+      assert.deepEqual(calls, ['B', 'A']);
+    } finally {
+      resumeInspect.open();
+      resumeResolve.open();
+      await loserPromise?.catch(() => {});
+      await winnerPromise?.catch(() => {});
+      await setup.cleanup();
+    }
+  }
+
+  for (const mode of ['direct-same', 'direct-different']) {
+    const inspectEntered = gate();
+    const resumeInspect = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r5-01-${mode}`,
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let runA;
+    let runB;
+    let loserPromise = null;
+    try {
+      runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `r5-01-${mode}-b` }
+      );
+      runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `r5-01-${mode}-a` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runA.runId, runB.runId]),
+        onPreflight: ({ runId }) => calls.push(
+          runId === runA.runId ? 'A' : 'B'
+        )
+      });
+      let held = false;
+      let holdInspect = false;
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        },
+        credentialStore: {
+          async inspectBinding() {
+            if (holdInspect && !held) {
+              held = true;
+              inspectEntered.open();
+              await resumeInspect.promise;
+            }
+          },
+          async resolve() {
+            return 'fixture-only-secret';
+          }
+        }
+      });
+      const context = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      });
+      const exhausted = await launcher.launch(context, {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r5-01-${mode}-exhaust-a`
+      });
+      assert.equal(exhausted.rateLimited, true);
+      const state = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: state.decisionId,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: `r5-01-${mode}-approve`
+      });
+      const loserKey = `r5-01-${mode}-loser`;
+      holdInspect = true;
+      loserPromise = launcher.launch(context, {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: loserKey
+      });
+      await withDeadline(inspectEntered.promise, `${mode} inspect pause`);
+      const directKey = mode === 'direct-same'
+        ? loserKey : `${loserKey}-other`;
+      const direct = setup.repository.beginRunLaunch({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runB.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        idempotencyKey: directKey
+      });
+      assert.equal(direct.launchGranted, true);
+      assert.equal(providerRecoveryView(setup).state.revision, 2);
+      resumeInspect.open();
+      if (mode === 'direct-same') {
+        const replay = await withDeadline(
+          loserPromise, 'direct-same replay', 10000
+        );
+        assert.equal(replay.replayed, true);
+      } else {
+        await assert.rejects(
+          withDeadline(loserPromise, 'direct-different rejection'),
+          { code: 'RUN_LEASE_NOT_HELD' }
+        );
+      }
+      assert.deepEqual(calls, ['A']);
+      assert.equal(counter.calls, 0);
+      assert.equal(counter.observations.length, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runB.runId).n, 1);
+    } finally {
+      resumeInspect.open();
+      await loserPromise?.catch(() => {});
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R5-01 waiting launch losers preserve winner permits, approvals, replay and external-call counts');
+}
+
+async function r5AutomaticAndManualLaunchShareOneClaimedBoundary() {
+  for (const mode of ['holder', 'other']) {
+    const ready = gate();
+    const release = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r5-auto-${mode}`,
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let scheduler = null;
+    let supervisor = null;
+    let runA;
+    let runB;
+    try {
+      runB = await createR4ClaimedRun(
+        setup,
+        setup.taskByKey('B'),
+        {
+          actor: mode === 'holder' ? 'shared-worker' : 'lease-holder',
+          suffix: `r5-auto-${mode}-b`
+        }
+      );
+      runA = await createR4ClaimedRun(
+        setup,
+        setup.taskByKey('A'),
+        { actor: 'manual-worker', suffix: `r5-auto-${mode}-a` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      manager.recoverOnStartup = async () => ({
+        recovered: [], startedProcesses: 0
+      });
+      let held = false;
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runA.runId]),
+        onPreflight: ({ runId }) => {
+          calls.push(runId === runA.runId ? 'A' : 'B');
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        },
+        credentialStore: {
+          async inspectBinding() {},
+          async resolve() {
+            if (mode === 'holder' && !held && calls.includes('B')) {
+              held = true;
+              ready.open();
+              await release.promise;
+            }
+            return 'fixture-only-secret';
+          }
+        }
+      });
+      ({ scheduler, supervisor } = createAutomation({
+        ...setup,
+        launcher,
+        manager,
+        integration: null
+      }, {
+        actor: mode === 'holder' ? 'shared-worker' : 'not-the-holder'
+      }));
+      const cycle = supervisor.runOnce({ recover: false });
+      if (mode === 'holder') {
+        await withDeadline(ready.promise, 'R5 automatic post-permit pause');
+        assert.equal(row(setup, `SELECT status FROM run_dispatches
+          WHERE run_id=?`, runB.runId).status, 'starting');
+      } else {
+        await cycle;
+        await scheduler.waitForIdle();
+        assert.deepEqual(calls, []);
+        assert.equal(row(setup, `SELECT status FROM run_dispatches
+          WHERE run_id=?`, runB.runId).status, 'claimed');
+      }
+      const aResult = await launcher.launch(
+        createTrustedMissionRunContext({
+          actor: 'manual-worker',
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          role: 'worker',
+          actions: ['launch']
+        }),
+        {
+          runId: runA.runId,
+          expectedGeneration: 1,
+          idempotencyKey: `r5-auto-${mode}-exhaust-a`
+        }
+      );
+      assert.equal(aResult.rateLimited, true);
+      const state = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: state.decisionId,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: `r5-auto-${mode}-approve`
+      });
+      if (mode === 'holder') {
+        await assert.rejects(
+          () => launcher.launch(
+            createTrustedMissionRunContext({
+              actor: 'shared-worker',
+              projectId: setup.projectId,
+              missionId: setup.missionId,
+              role: 'worker',
+              actions: ['launch']
+            }),
+            {
+              runId: runB.runId,
+              expectedGeneration: 1,
+              idempotencyKey: 'r5-auto-holder-manual-different'
+            }
+          ),
+          { code: 'RUN_LEASE_NOT_HELD' }
+        );
+        assert.equal(providerRecoveryView(setup).state.revision, 1);
+        assert.equal(providerRecoveryView(setup).effectiveIds.length, 1);
+        assert.deepEqual(calls, ['B', 'A']);
+        release.open();
+        await cycle;
+        await scheduler.waitForIdle();
+        assert.equal(providerRecoveryView(setup).state.revision, 2);
+        assert.equal(counter.observations.length, 1);
+      } else {
+        const manual = await launcher.launch(
+          createTrustedMissionRunContext({
+            actor: 'lease-holder',
+            projectId: setup.projectId,
+            missionId: setup.missionId,
+            role: 'worker',
+            actions: ['launch']
+          }),
+          {
+            runId: runB.runId,
+            expectedGeneration: 1,
+            idempotencyKey: 'r5-auto-other-manual'
+          }
+        );
+        assert.notEqual(manual.dispatchStatus, 'uncertain');
+        assert.equal(providerRecoveryView(setup).state.revision, 2);
+        assert.equal(counter.observations.length, 1);
+      }
+    } finally {
+      release.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R5-01 automatic and manual launch callers share the claimed-only boundary and holder check');
+}
+
+async function r5PreflightRateLimitSettlementSurvivesLaterKeyCollision() {
+  for (const mode of ['independent', 'collision', 'commit-retry', 'same-cycle-collision']) {
+    const entered = gate();
+    const resume = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r5-02-${mode}`,
+      withThird: true,
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let runA;
+    let runB;
+    let runC;
+    let bPromise = null;
+    try {
+      runC = await createR4ClaimedRun(
+        setup, setup.taskByKey('C'), { suffix: `r5-02-${mode}-c` }
+      );
+      runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `r5-02-${mode}-b` }
+      );
+      runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `r5-02-${mode}-a` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      let paused = false;
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([
+          runB.runId,
+          ...(mode === 'same-cycle-collision' ? [runA.runId] : [])
+        ]),
+        onPreflight: async ({ runId }) => {
+          calls.push(runId === runA.runId ? 'A' : runId === runB.runId ? 'B' : 'C');
+          if (runId === runB.runId && !paused) {
+            paused = true;
+            entered.open();
+            await resume.promise;
+          }
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        },
+        credentialStore: {
+          async inspectBinding() {},
+          async resolve() {
+            return 'fixture-only-secret';
+          }
+        }
+      });
+      const context = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      });
+      const launch = (runId, key, expectedGeneration = 1) => launcher.launch(context, {
+        runId,
+        expectedGeneration,
+        idempotencyKey: key
+      });
+      const bKey = `r5-02-${mode}-launch-b`;
+      bPromise = launch(runB.runId, bKey);
+      await withDeadline(entered.promise, `${mode} Adapter preflight pause`);
+      const cKey = mode === 'independent'
+        ? `r5-02-${mode}-release-c` : bKey;
+      const reopened = new DatabaseSync(setup.databaseFile);
+      try {
+        const independentRepository = createRepository({
+          database: reopened,
+          clock: setup.clock,
+          runtimeMatrix: setup.runtimeMatrix
+        });
+        const released = independentRepository.releaseRunLease({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: runC.runId,
+          actor: 'worker',
+          expectedGeneration: 1,
+          idempotencyKey: cKey
+        });
+        assert.equal(released.status, 'queued');
+        assert.equal(released.generation, 1);
+      } finally {
+        reopened.close();
+      }
+      const cReceipt = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: cKey
+      });
+      assert.equal(cReceipt.operation, 'release');
+
+      if (mode === 'same-cycle-collision') {
+        const exhausted = await launch(
+          runA.runId, `r5-02-${mode}-launch-a`
+        );
+        assert.equal(exhausted.rateLimited, true);
+        assert.deepEqual(calls, ['B', 'A']);
+        assert.equal(
+          readProviderRateLimitState(
+            setup.database, setup.identity.provider
+          ).status,
+          'exhausted'
+        );
+      }
+
+      if (mode === 'commit-retry') {
+        setup.database.exec(`CREATE TABLE r5_02_commit_failure(
+            bad_id TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER r5_02_commit_failure_trigger
+          AFTER INSERT ON run_events
+          WHEN NEW.type='scheduler.provider_rate_limit'
+            AND json_extract(NEW.payload_json,'$.status')='exhausted'
+          BEGIN
+            INSERT INTO r5_02_commit_failure(bad_id)
+            VALUES('missing-project');
+          END;`);
+      }
+      resume.open();
+      const outcome = await bPromise.then(
+        value => ({ value }),
+        error => ({ error })
+      );
+
+      const deferInput = {
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runB.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        idempotencyKey: bKey,
+        preflightStartedAt: setup.testClock.readIso(),
+        preflightRateLimitCycleRevision: 0,
+        baseDelaySeconds: 1,
+        maxDelaySeconds: 1,
+        maxAttempts: 1,
+        failureCode: 'RATE_LIMITED',
+        failureSummary: `r5-02-${mode} Adapter preflight`
+      };
+      let settledReceipt;
+      if (mode === 'commit-retry') {
+        assert.match(
+          outcome.error?.message ?? '', /FOREIGN KEY constraint failed/
+        );
+        assert.equal(row(setup, `SELECT status FROM run_dispatches
+          WHERE run_id=?`, runB.runId).status, 'claimed');
+        assert.equal(readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        ), null);
+        assert.deepEqual(
+          setup.repository.getExecutionCommandReceipt({
+            projectId: setup.projectId,
+            missionId: setup.missionId,
+            actor: 'worker',
+            idempotencyKey: cKey
+          }),
+          cReceipt
+        );
+        setup.database.exec(
+          'DROP TRIGGER r5_02_commit_failure_trigger;'
+        );
+        settledReceipt = setup.repository.deferRateLimitedRun(deferInput);
+        assert.equal(settledReceipt.replayed, false);
+        assert.equal(settledReceipt.rateLimited, true);
+      } else {
+        assert.equal(outcome.error, undefined);
+        settledReceipt = outcome.value;
+        assert.equal(settledReceipt.rateLimited, true);
+        assert.equal(settledReceipt.queued, true);
+        assert.equal(
+          settledReceipt.staleCycle === true,
+          false
+        );
+      }
+
+      const finalLimit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(finalLimit.status, 'exhausted');
+      assert.equal(finalLimit.revision, 1);
+      assert.equal(finalLimit.failureCount, 1);
+      assert.equal(
+        providerRateLimitSnapshot(setup).length, 1
+      );
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'queued');
+      assert.deepEqual(
+        setup.repository.getExecutionCommandReceipt({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          actor: 'worker',
+          idempotencyKey: cKey
+        }),
+        cReceipt
+      );
+
+      const beforeSettlementReplay = providerRateLimitSnapshot(setup);
+      const settlementReplay = setup.repository.deferRateLimitedRun(
+        deferInput
+      );
+      assert.equal(settlementReplay.replayed, true);
+      assert.deepEqual(
+        providerRateLimitSnapshot(setup), beforeSettlementReplay
+      );
+      const reopenedSettlement = new DatabaseSync(setup.databaseFile);
+      try {
+        const reopenedRepository = createRepository({
+          database: reopenedSettlement,
+          clock: setup.clock,
+          runtimeMatrix: setup.runtimeMatrix
+        });
+        const reopenedReplay = reopenedRepository.deferRateLimitedRun(
+          deferInput
+        );
+        assert.equal(reopenedReplay.replayed, true);
+        assert.equal(
+          readProviderRateLimitState(
+            reopenedSettlement, setup.identity.provider
+          ).revision,
+          1
+        );
+      } finally {
+        reopenedSettlement.close();
+      }
+      assert.deepEqual(
+        providerRateLimitSnapshot(setup), beforeSettlementReplay
+      );
+      assert.equal(counter.calls, 0);
+      assert.equal(counter.observations.length, 0);
+
+      if (mode === 'same-cycle-collision') {
+        assert.deepEqual(calls, ['B', 'A']);
+        assert.equal(
+          row(setup, `SELECT status FROM run_dispatches
+            WHERE run_id=?`, runA.runId).status,
+          'queued'
+        );
+      } else {
+        const blockedA = await launch(
+          runA.runId, `r5-02-${mode}-launch-a`
+        );
+        assert.equal(blockedA.rateLimited, true);
+        assert.deepEqual(calls, ['B']);
+        assert.equal(
+          row(setup, `SELECT status FROM run_dispatches
+            WHERE run_id=?`, runA.runId).status,
+          'queued'
+        );
+      }
+
+      if (mode === 'independent') {
+        const historical = await launch(runB.runId, bKey);
+        assert.equal(historical.rateLimited, true);
+        assert.equal(historical.replayed, true);
+      } else {
+        await assert.rejects(
+          () => launch(runB.runId, bKey),
+          { code: 'IDEMPOTENCY_KEY_CONFLICT' }
+        );
+      }
+
+      if (mode !== 'same-cycle-collision') {
+        setup.governance.resolveHumanDecision(setup.missionContext, {
+          missionId: setup.missionId,
+          decisionId: finalLimit.decisionId,
+          outcome: 'approved',
+          resolution: { action: 'retry' },
+          idempotencyKey: `r5-02-${mode}-approve`
+        });
+        const claimed = await claimR4QueuedRun(
+          setup, runA, { actor: 'worker' }
+        );
+        assert.equal(claimed.generation, 2);
+        const recovered = await launch(
+          runA.runId, `r5-02-${mode}-recovered-a`, claimed.generation
+        );
+        assert.notEqual(recovered.dispatchStatus, 'uncertain');
+        assert.equal(providerRecoveryView(setup).state.revision, 2);
+        assert.equal(providerRecoveryView(setup).state.status, 'cleared');
+        assert.equal(counter.calls, 1);
+        assert.equal(counter.observations.length, 1);
+      }
+    } finally {
+      resume.open();
+      await bPromise?.catch(() => {});
+      setup.database.exec(
+        'DROP TRIGGER IF EXISTS r5_02_commit_failure_trigger;'
+      );
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R5-02 started preflight rate limits settle idempotently without replacing later command receipts');
+}
+
+async function r5StartedPreflightLimitIsReconciledBeforeLaunchReplay() {
+  for (const mode of ['same', 'different']) {
+    const entered = gate();
+    const resume = gate();
+    const resolveEntered = gate();
+    const resumeResolve = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r5-03-${mode}`,
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let runB;
+    let loserPromise = null;
+    let winnerPromise = null;
+    try {
+      runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `r5-03-${mode}-b` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      const createLauncher = ({
+        loser = false,
+        holdResolve = false
+      } = {}) => {
+        let heldResolve = false;
+        const adapter = createR4Adapter(setup, {
+          counter,
+          onPreflight: async () => {
+            if (loser) {
+              calls.push('loser');
+              entered.open();
+              await resume.promise;
+              throw createRuntimeError(
+                'RATE_LIMITED', 'R5-03 already-started Adapter preflight'
+              );
+            }
+            calls.push('winner');
+          }
+        });
+        return createMissionRunLauncher({
+          repository: setup.repository,
+          runtimeMatrix: setup.runtimeMatrix,
+          adapters: [adapter],
+          worktreeManager: manager,
+          integrationManager: null,
+          currentTime: () => setup.testClock.readIso(),
+          rateLimitPolicy: {
+            baseDelaySeconds: 1,
+            maxDelaySeconds: 1,
+            maxAttempts: 1
+          },
+          credentialStore: {
+            async inspectBinding() {},
+            async resolve() {
+              if (holdResolve && !heldResolve) {
+                heldResolve = true;
+                resolveEntered.open();
+                await resumeResolve.promise;
+              }
+              return 'fixture-only-secret';
+            }
+          }
+        });
+      };
+      const context = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      });
+      const loserKey = `r5-03-${mode}-loser`;
+      loserPromise = createLauncher({ loser: true }).launch(context, {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: loserKey
+      });
+      await withDeadline(entered.promise, `${mode} loser Adapter entry`);
+      const winnerKey = mode === 'same' ? loserKey : `${loserKey}-winner`;
+      winnerPromise = createLauncher({ holdResolve: true }).launch(
+        context,
+        {
+          runId: runB.runId,
+          expectedGeneration: 1,
+          idempotencyKey: winnerKey
+        }
+      );
+      await withDeadline(
+        resolveEntered.promise, `${mode} winner post-permit pause`
+      );
+      assert.deepEqual(calls, ['loser', 'winner']);
+      resume.open();
+      const loser = await withDeadline(
+        loserPromise, `${mode} already-started preflight result`, 10000
+      );
+      if (mode === 'same') {
+        assert.equal(
+          loser.replayed, true, `same-key loser result ${JSON.stringify(loser)}`
+        );
+        assert.equal(loser.launchGranted, false);
+      } else {
+        assert.equal(loser.rateLimited, true);
+        assert.equal(loser.queued, false);
+        assert.equal(loser.dispatchStatus, 'starting');
+      }
+      const limit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(limit.status, 'exhausted');
+      assert.equal(limit.revision, 1);
+      assert.equal(limit.failureCount, 1);
+      assert.equal(providerRateLimitSnapshot(setup).length, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runB.runId).n, 1);
+      assert.equal(counter.calls, 0);
+      assert.equal(counter.observations.length, 0);
+
+      resumeResolve.open();
+      const winner = await withDeadline(
+        winnerPromise, `${mode} post-limit winner result`, 10000
+      );
+      assert.equal(winner.dispatchStatus, 'uncertain');
+      assert.equal(counter.calls, 0);
+      assert.equal(counter.observations.length, 0);
+      assert.equal(providerRateLimitSnapshot(setup).length, 1);
+      assert.deepEqual(calls, ['loser', 'winner']);
+    } finally {
+      resume.open();
+      resumeResolve.open();
+      await loserPromise?.catch(() => {});
+      await winnerPromise?.catch(() => {});
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R5-03 an already-started preflight reconciles its limit before a same-key launch replay is returned');
+}
+
 const schedulerCases = new Map([
   ['d01', d01aConcurrencyRegression],
   ['d02-state', d02StateOccupancyAndRetirement],
@@ -6656,7 +7660,11 @@ const schedulerCases = new Map([
   ['r3-04', r3ClaimedLauncherConsumesRecoveryAtProviderBoundary],
   ['r4-01', r4CommandConflictPrecedesEffects],
   ['r4-02', r4MidWaitApprovalIsConsumedBeforeNextAction],
-  ['r4-03', r4CombinedIdempotencyAndRecoveryBoundaries]
+  ['r4-03', r4CombinedIdempotencyAndRecoveryBoundaries],
+  ['r5-01', r5WaitingLaunchCannotReuseAnotherCallersStage],
+  ['r5-01-auto', r5AutomaticAndManualLaunchShareOneClaimedBoundary],
+  ['r5-02', r5PreflightRateLimitSettlementSurvivesLaterKeyCollision],
+  ['r5-03', r5StartedPreflightLimitIsReconciledBeforeLaunchReplay]
 ]);
 
 function developerCaseSelection(argv) {

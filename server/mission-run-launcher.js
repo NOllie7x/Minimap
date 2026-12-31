@@ -319,7 +319,7 @@ export function createMissionRunLauncher({
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    });
+    }, { requireClaimed: true });
 
     // Worktree ownership is part of pre-permit eligibility. Check it before
     // runtime/adapter lookup, credential access and Adapter preflight so an
@@ -345,7 +345,7 @@ export function createMissionRunLauncher({
         runId: run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      });
+      }, { requireClaimed: true });
     }
     await awaitControlled(
       control, () => assertRunBaselineCurrent(trusted, run, 'pre-adapter'),
@@ -357,7 +357,7 @@ export function createMissionRunLauncher({
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    });
+    }, { requireClaimed: true });
 
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
@@ -559,7 +559,7 @@ export function createMissionRunLauncher({
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    });
+    }, { requireClaimed: true });
     if (!workspaceObservation.valid) {
       throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', workspaceObservation.message, {
         details: { reason: workspaceObservation.reason }
@@ -590,7 +590,9 @@ export function createMissionRunLauncher({
       // it before credentials can cross the boundary. Ordinary reads above
       // never consume it.
       assertControlUsable(control, 'pre-adapter-credential');
-      repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
+      repository.consumeProviderRateLimitRecoveryForLaunch(
+        launchInput, { requireClaimed: true }
+      );
       await awaitControlled(
         control,
         () => credentialStore.inspectBinding({
@@ -602,7 +604,9 @@ export function createMissionRunLauncher({
     }
     assertControlUsable(control, 'adapter-preflight');
     const preflightCurrent = repository
-      .consumeProviderRateLimitRecoveryForLaunch(launchInput);
+      .consumeProviderRateLimitRecoveryForLaunch(
+        launchInput, { requireClaimed: true }
+      );
     const preflightStartedAt = currentTime();
     control.preflightStartedAt = preflightStartedAt;
     control.preflightRateLimitCycleRevision =
@@ -635,7 +639,7 @@ export function createMissionRunLauncher({
         runId: run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      });
+      }, { requireClaimed: true });
     }
     if (worktreeManager) {
       const postAdapterWorkspace = await awaitControlled(
@@ -657,7 +661,7 @@ export function createMissionRunLauncher({
         runId: run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      });
+      }, { requireClaimed: true });
       if (!sameRunWorkspaceRoot(workspaceObservation, postAdapterWorkspace)) {
         throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
           'Adapter preflight 期间 Run 工作区被替换，拒绝继续启动', {
@@ -678,7 +682,7 @@ export function createMissionRunLauncher({
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    });
+    }, { requireClaimed: true });
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
@@ -857,6 +861,36 @@ export function createMissionRunLauncher({
     return result;
   }
 
+  function replayKnownLaunchCommand(launchInput) {
+    const previous = repository.assertRunLaunchCommandAvailable(launchInput);
+    if (!previous) return null;
+    if (previous.operation === 'launch') {
+      return replayLaunchResult(launchInput.runId, {
+        ...previous.receipt,
+        replayed: true
+      });
+    }
+    if (['rate-limit-defer', 'rate-limit-requeue']
+      .includes(previous.operation)) {
+      return rateLimitLaunchResult(
+        launchInput.runId, previous.receipt, true
+      );
+    }
+    throw createRuntimeError(
+      'IDEMPOTENCY_KEY_CONFLICT',
+      '相同启动请求键已用于其他操作或内容'
+    );
+  }
+
+  function replayMatchingLaunchCommand(launchInput) {
+    try {
+      return replayKnownLaunchCommand(launchInput);
+    } catch (error) {
+      if (error?.code === 'IDEMPOTENCY_KEY_CONFLICT') return null;
+      throw error;
+    }
+  }
+
   async function launch(trustedInput, rawRequest) {
     const trusted = requireTrusted(trustedInput, 'launch');
     const request = requireRequest(rawRequest, requestFields);
@@ -873,21 +907,8 @@ export function createMissionRunLauncher({
     const initialDispatch = initialRun
       ? repository.getRunDispatch({ ...ids, runId: request.runId })
       : null;
-    repository.assertRunLaunchCommandAvailable(launchInput);
-    const priorRateLimit = repository.getExecutionCommandReceipt({
-      ...ids,
-      actor: trusted.actor,
-      idempotencyKey: request.idempotencyKey
-    });
-    if (['rate-limit-defer', 'rate-limit-requeue'].includes(priorRateLimit?.operation)) {
-      const receipt = priorRateLimit.receipt;
-      if (receipt?.runId !== request.runId
-          || receipt?.generation !== request.expectedGeneration) {
-        throw createRuntimeError('IDEMPOTENCY_KEY_CONFLICT',
-          '相同启动请求键已用于其他限流回队事实');
-      }
-      return rateLimitLaunchResult(request.runId, receipt, true);
-    }
+    const historical = replayKnownLaunchCommand(launchInput);
+    if (historical) return historical;
     // Command replay is checked by the durable repository receipt before any
     // local adapter or credential work. A replay never mints another permit.
     if (initialDispatch && initialDispatch.status !== 'claimed') {
@@ -912,10 +933,23 @@ export function createMissionRunLauncher({
     try {
       plan = await preflight(trusted, request, control, launchInput);
     } catch (error) {
-      if (error?.code === 'RATE_LIMITED' && initialDispatch?.status === 'claimed') {
+      const replay = error?.code === 'IDEMPOTENCY_KEY_CONFLICT'
+        ? null : replayMatchingLaunchCommand(launchInput);
+      const priorCommand = repository.getExecutionCommandReceipt({
+        ...ids,
+        actor: trusted.actor,
+        idempotencyKey: request.idempotencyKey
+      });
+      const alreadyRateLimited = replay
+        && ['rate-limit-defer', 'rate-limit-requeue']
+          .includes(priorCommand?.operation);
+      if (error?.code === 'RATE_LIMITED'
+          && initialDispatch?.status === 'claimed'
+          && control.preflightStartedAt
+          && !alreadyRateLimited) {
         const deferred = repository.deferRateLimitedRun({
           ...launchInput,
-          preflightStartedAt: control.preflightStartedAt ?? currentTime(),
+          preflightStartedAt: control.preflightStartedAt,
           preflightRateLimitCycleRevision:
             control.preflightRateLimitCycleRevision,
           baseDelaySeconds: normalizedRateLimitPolicy.baseDelaySeconds,
@@ -924,8 +958,14 @@ export function createMissionRunLauncher({
           failureCode: error.code,
           failureSummary: safeErrorMessage(error).message
         });
+        // A matching launch receipt created while this Adapter preflight was
+        // running is still the public replay result. The just-observed
+        // Provider effect has already been settled under an internal
+        // idempotency identity and must not be hidden or counted twice.
+        if (replay) return replay;
         return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
       }
+      if (replay) return replay;
       if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
           && initialDispatch?.status === 'claimed') {
         const deferred = repository.requeueProviderBlockedClaim(launchInput);
@@ -971,8 +1011,10 @@ export function createMissionRunLauncher({
         runId: plan.run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      });
+      }, { requireClaimed: true });
     } catch (error) {
+      const replay = replayMatchingLaunchCommand(launchInput);
+      if (replay) return replay;
       if (error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
           || control.preflightFailureSource === 'adapter') {
         await postPreflightFailure({
@@ -1026,6 +1068,10 @@ export function createMissionRunLauncher({
     try {
       permit = repository.beginRunLaunch(launchInput);
     } catch (error) {
+      if (error?.code !== 'IDEMPOTENCY_KEY_CONFLICT') {
+        const replay = replayMatchingLaunchCommand(launchInput);
+        if (replay) return replay;
+      }
       if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
           && initialDispatch?.status === 'claimed') {
         const deferred = repository.requeueProviderBlockedClaim(launchInput);
@@ -1776,7 +1822,7 @@ export function createMissionRunLauncher({
       decisionId: receipt?.decisionId ?? null,
       rateLimit,
       runState: 'dispatching',
-      dispatchStatus: 'queued',
+      dispatchStatus: receipt?.dispatchStatus ?? 'queued',
       verification: { status: 'pending', passed: false, independent: false }
     };
   }

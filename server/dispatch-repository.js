@@ -704,25 +704,28 @@ export function createDispatchRepository({
     );
   }
 
+  function executeDurableCommand(identity, operation, input, apply) {
+    const { ids, actor, key, hash } = identity;
+    const previous = storedExecutionCommand(identity);
+    if (previous) {
+      if (previous.request_hash !== hash) conflict('IDEMPOTENCY_KEY_CONFLICT', '相同请求键已用于其他操作或内容');
+      return { ...JSON.parse(previous.receipt_json), replayed:true, launchGranted:false };
+    }
+    const receipt = apply(input, ['create', 'create-execution'].includes(operation)
+      ? null : load(input));
+    const written = db.prepare(`INSERT INTO execution_commands
+      (project_id, mission_id, actor, command_key, operation, request_hash, run_id, receipt_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(...ids, actor, key, operation, hash, receipt.runId,
+        canonicalJson(receipt), currentTime());
+    if (written.changes !== 1) conflict('COMMAND_NOT_RECORDED', '无法保存操作回执');
+    return { ...receipt, replayed:false, launchGranted:operation === 'launch' };
+  }
+
   function command(operation, fields, apply) {
-    return input => runTransaction(() => {
-      const identity = commandIdentity(operation, fields, input);
-      const { ids, actor, key, hash } = identity;
-      const previous = storedExecutionCommand(identity);
-      if (previous) {
-        if (previous.request_hash !== hash) conflict('IDEMPOTENCY_KEY_CONFLICT', '相同请求键已用于其他操作或内容');
-        return { ...JSON.parse(previous.receipt_json), replayed:true, launchGranted:false };
-      }
-      const receipt = apply(input, ['create', 'create-execution'].includes(operation)
-        ? null : load(input));
-      const written = db.prepare(`INSERT INTO execution_commands
-        (project_id, mission_id, actor, command_key, operation, request_hash, run_id, receipt_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(...ids, actor, key, operation, hash, receipt.runId,
-          canonicalJson(receipt), currentTime());
-      if (written.changes !== 1) conflict('COMMAND_NOT_RECORDED', '无法保存操作回执');
-      return { ...receipt, replayed:false, launchGranted:operation === 'launch' };
-    });
+    return input => runTransaction(() => executeDurableCommand(
+      commandIdentity(operation, fields, input), operation, input, apply
+    ));
   }
 
   const createAgentRunOnce = command('create', 'run', input => {
@@ -1069,13 +1072,23 @@ export function createDispatchRepository({
       };
     });
 
-  function inspectRunLaunchAction(input) {
+  function inspectRunLaunchAction(input, { requireClaimed = false } = {}) {
     // Reject a durable command collision before checking or mutating any
     // Provider-cycle fact. This read-only pass is safe to use on ordinary
     // boundaries that do not need to consume a newly approved recovery.
-    assertRunLaunchCommandAvailable(input);
+    const previous = assertRunLaunchCommandAvailable(input);
+    if (previous && requireClaimed) {
+      // A matching receipt means another invocation has already completed
+      // this command. A collision was rejected above. Either way, this
+      // invocation may not consume an approval or repeat the external action.
+      conflict('RUN_LEASE_NOT_HELD', '启动命令已由另一调用完成');
+    }
     const row = load(input);
-    assertLease(input, row, ['claimed', 'starting']);
+    assertLease(
+      input,
+      row,
+      requireClaimed ? ['claimed'] : ['claimed', 'starting']
+    );
     if (cancellationRequested(row)) {
       conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
     }
@@ -1091,8 +1104,10 @@ export function createDispatchRepository({
     };
   }
 
-  function consumeProviderRateLimitRecoveryForLaunch(input) {
-    const initial = inspectRunLaunchAction(input);
+  function consumeProviderRateLimitRecoveryForLaunch(
+    input, { requireClaimed = false } = {}
+  ) {
+    const initial = inspectRunLaunchAction(input, { requireClaimed });
     if (!initial.eligibility.providerLimitReset) {
       return {
         runId: initial.row.run.id,
@@ -1109,7 +1124,7 @@ export function createDispatchRepository({
       // Only a boundary that may consume an approval takes the write lock.
       // Re-read every mutable fact under BEGIN IMMEDIATE before appending the
       // one cleared event; concurrent consumers re-evaluate current facts.
-      const current = inspectRunLaunchAction(input);
+      const current = inspectRunLaunchAction(input, { requireClaimed });
       if (!current.eligibility.providerLimitReset) {
         return {
           runId: current.row.run.id,
@@ -1168,10 +1183,34 @@ export function createDispatchRepository({
     };
   });
 
-  const deferRateLimitedRun = command('rate-limit-defer',
-    fenced+' preflightStartedAt preflightRateLimitCycleRevision baseDelaySeconds maxDelaySeconds maxAttempts failureCode failureSummary',
-    (input, row) => {
-      assertLease(input, row, ['claimed']);
+  const rateLimitDeferFields = fenced
+    + ' preflightStartedAt preflightRateLimitCycleRevision baseDelaySeconds'
+    + ' maxDelaySeconds maxAttempts failureCode failureSummary';
+  function rateLimitSettlementReceipt(row) {
+    if (row.dispatch.status === 'claimed') {
+      return {
+        receipt: change(row, { ...clearLease, worker_id: null }, 'queued'),
+        queued: true,
+        dispatchStatus: 'queued'
+      };
+    }
+    // A concurrent invocation may already have obtained the one launch
+    // permit while this Adapter preflight was running. Reconcile the observed
+    // Provider limit without rewriting the winner's lease or dispatch.
+    return {
+      receipt: {
+        runId: row.run.id,
+        status: row.dispatch.status,
+        version: row.run.version,
+        generation: row.run.lease_generation,
+        expiresAt: row.run.lease_expires_at
+      },
+      queued: false,
+      dispatchStatus: row.dispatch.status
+    };
+  }
+  const deferRateLimitedRunApply = (input, row) => {
+      assertLease(input, row, ['claimed', 'starting', 'running']);
       checkEligibility(row.run, { stage: 'rate-limit-defer' });
       const preflightStartedAt = text(
         input.preflightStartedAt, 'preflightStartedAt', 64
@@ -1198,7 +1237,8 @@ export function createDispatchRepository({
         const decisions = previous ? providerRateLimitDecisions(db, previous, row.now) : {
           pending: [], effective: [], conflict: null
         };
-        const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+        const settled = rateLimitSettlementReceipt(row);
+        const receipt = settled.receipt;
         const decisionId = decisions.conflict
           ? null
           : decisions.effective[0]?.id
@@ -1216,7 +1256,8 @@ export function createDispatchRepository({
         return {
           ...receipt,
           rateLimited: true,
-          queued: true,
+          queued: settled.queued,
+          dispatchStatus: settled.dispatchStatus,
           incremented: false,
           staleCycle: true,
           decisionId,
@@ -1237,7 +1278,8 @@ export function createDispatchRepository({
           conflict('PROVIDER_RATE_LIMIT_STATE_CONFLICT',
             'Provider 限流耗尽状态对应多个当前人工处置事实');
         }
-        const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+        const settled = rateLimitSettlementReceipt(row);
+        const receipt = settled.receipt;
         const decisionId = decisions.effective[0]?.id
           ?? decisions.pending[0]?.id
           ?? previous.decisionId
@@ -1252,7 +1294,8 @@ export function createDispatchRepository({
         return {
           ...receipt,
           rateLimited: true,
-          queued: true,
+          queued: settled.queued,
+          dispatchStatus: settled.dispatchStatus,
           incremented: false,
           decisionId,
           rateLimit: previous
@@ -1317,7 +1360,8 @@ export function createDispatchRepository({
           requestId: input.requestId
         });
       }
-      const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+      const settled = rateLimitSettlementReceipt(row);
+      const receipt = settled.receipt;
       const state = {
         schemaVersion: 1,
         revision,
@@ -1351,12 +1395,50 @@ export function createDispatchRepository({
       return {
         ...receipt,
         rateLimited: true,
-        queued: true,
+        queued: settled.queued,
+        dispatchStatus: settled.dispatchStatus,
         incremented: true,
         decisionId,
         rateLimit: persisted
       };
-    });
+  };
+  const deferRateLimitedRun = input => runTransaction(() => {
+    const original = commandIdentity(
+      'rate-limit-defer', rateLimitDeferFields, input
+    );
+    const previous = storedExecutionCommand(original);
+    // A preflight that already ran is an observed effect, not a new command
+    // that may be thrown away because another operation later occupied the
+    // caller's request key. Preserve the existing receipt and settle under a
+    // stable internal identity derived from this exact preflight invocation.
+    if (!previous || previous.request_hash === original.hash) {
+      return executeDurableCommand(
+        original, 'rate-limit-defer', input, deferRateLimitedRunApply
+      );
+    }
+    const settlement = createHash('sha256')
+      .update(canonicalJson({
+        operation: 'rate-limit-defer-settlement',
+        projectId: original.ids[0],
+        missionId: original.ids[1],
+        actor: original.actor,
+        requestKey: original.key,
+        requestHash: original.hash
+      }))
+      .digest('hex');
+    return executeDurableCommand({
+      ids: original.ids,
+      actor: original.actor,
+      key: `internal:rate-limit-defer:${settlement}`,
+      hash: createHash('sha256')
+        .update(canonicalJson({
+          operation: 'rate-limit-defer',
+          requestKey: original.key,
+          requestHash: original.hash
+        }))
+        .digest('hex')
+    }, 'rate-limit-defer', input, deferRateLimitedRunApply);
+  });
 
   const requeueProviderBlockedClaim = command('rate-limit-requeue', fenced, (input, row) => {
     assertLease(input, row, ['claimed']);
@@ -2737,10 +2819,14 @@ export function createDispatchRepository({
       .all(...ids, integer(input.limit ?? 50,'limit',1,200));
   }
 
-  function validateRunLaunchCurrent(input) {
+  function validateRunLaunchCurrent(input, { requireClaimed = false } = {}) {
     const ids = scope(input, 'actor runId expectedGeneration');
     const row = load(input);
-    assertLease(input, row, ['claimed', 'starting']);
+    assertLease(
+      input,
+      row,
+      requireClaimed ? ['claimed'] : ['claimed', 'starting']
+    );
     if (cancellationRequested(row)) {
       conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
     }
