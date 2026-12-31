@@ -586,19 +586,34 @@ async function caseK02() {
       projectId: dependency.projectId,
       missionId: dependency.missionId,
       runId
-    }).status, 'claimed');
+    }).status, 'closed');
     assert.equal(one(dependency, `SELECT count(*) n FROM agent_runs
       WHERE id=? AND state='running'`, runId).n, 0);
+    const failedRun = one(dependency, `SELECT state,failure_code,lease_generation
+      FROM agent_runs WHERE id=?`, runId);
+    assert.equal(failedRun.state, 'failed');
+    assert.equal(failedRun.failure_code, 'DEPENDENCY_BASELINE_REQUIRED');
+    assert.equal(failedRun.lease_generation, claimed.generation);
+    assert.equal(one(dependency, `SELECT count(*) n FROM run_events
+      WHERE run_id=? AND type='run.preflight_failed'`, runId).n, 1);
+    assert.equal(one(dependency, `SELECT count(*) n FROM run_events
+      WHERE run_id=? AND type='run.failure_policy_evaluated'`, runId).n, 1);
+    assert.equal(one(dependency, `SELECT count(*) n FROM human_decisions
+      WHERE run_id=? AND type='clarification' AND status='pending'
+        AND json_extract(context_json,'$.kind')='run_failure_policy'
+        AND json_extract(context_json,'$.failureCode')='DEPENDENCY_BASELINE_REQUIRED'`,
+    runId).n, 1);
 
     const rebuilt = executionServices(dependency);
-    const launched = await rebuilt.launcher.launch(rebuilt.worker, {
+    await expectCode(rebuilt.launcher.launch(rebuilt.worker, {
       runId,
       expectedGeneration: claimed.generation,
       idempotencyKey: 'k02-launch-rebuilt'
-    });
-    assert.equal(launched.runState, 'blocked');
-    assert.equal(dependency.adapterCounter.calls, calls + 1);
-    assert.ok(launchEventTypes(dependency, runId).includes('run.started'));
+    }), 'RUN_LEASE_NOT_HELD');
+    assert.equal(dependency.adapterCounter.calls, calls);
+    assert.deepEqual(launchEventTypes(dependency, runId), []);
+    assert.equal(one(dependency, `SELECT lease_generation FROM agent_runs
+      WHERE id=?`, runId).lease_generation, claimed.generation);
   } finally {
     await dependency.cleanup();
   }
