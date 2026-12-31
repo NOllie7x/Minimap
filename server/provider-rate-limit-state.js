@@ -23,7 +23,8 @@ function parseJsonObject(value) {
 export function readProviderRateLimitState(database, provider) {
   const rows = database.prepare(`SELECT id,payload_json,created_at
     FROM run_events
-    WHERE type=? AND json_extract(payload_json,'$.provider')=?
+    WHERE type=? AND source='server'
+      AND json_extract(payload_json,'$.provider')=?
     ORDER BY created_at,id`).all(PROVIDER_RATE_LIMIT_EVENT, provider);
   let latest = null;
   for (const row of rows) {
@@ -49,6 +50,18 @@ function decisionContext(row) {
 
 function decisionResolution(row) {
   return parseJsonObject(row.resolution_json);
+}
+
+function decisionWaitingStateBinding(context) {
+  const present = context.waitingStateSequence !== undefined
+    || context.waitingStateEventId !== undefined
+    || context.waitingStateEventType !== undefined;
+  if (!present) return null;
+  return {
+    waitingStateSequence: context.waitingStateSequence,
+    waitingStateEventId: context.waitingStateEventId,
+    waitingStateEventType: context.waitingStateEventType
+  };
 }
 
 export function providerRateLimitWaitingState(database, {
@@ -147,6 +160,7 @@ export function providerRateLimitDecisionMatchesState(database, row, state, now)
         || context.generation !== state.generation) return false;
     if (context.rateLimitRevision !== undefined
         && context.rateLimitRevision !== state.revision) return false;
+    const waitingStateBinding = decisionWaitingStateBinding(context);
     return Boolean(row.run_id) && row.run_id === state.runId
       && providerRateLimitRecoveryRunIsWaiting(database, {
         projectId: state.projectId,
@@ -157,7 +171,8 @@ export function providerRateLimitDecisionMatchesState(database, row, state, now)
         provider: state.provider,
         attempt: state.attempt,
         generation: state.generation,
-        now
+        now,
+        ...(waitingStateBinding || {})
       });
   }
   if (context.kind === PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND) {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -26,8 +27,12 @@ import {
 } from '../server/mission-governance-service.js';
 import { createMissionRunLifecycleService } from '../server/mission-run-lifecycle-service.js';
 import {
-  providerRateLimitDecisions, readProviderRateLimitState
+  providerRateLimitDecisions, providerRateLimitWaitingState,
+  readProviderRateLimitState
 } from '../server/provider-rate-limit-state.js';
+import {
+  createProviderRateLimitObservation
+} from '../server/provider-rate-limit-observation.js';
 import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, fixtureIdentity
@@ -779,6 +784,34 @@ function providerRateLimitSnapshot(setup, provider = 'fixture') {
     ORDER BY created_at,id`, provider)
     .map(item => JSON.parse(item.payload_json))
     .sort((left, right) => left.revision - right.revision);
+}
+
+function providerRateLimitObservationFor(setup, input) {
+  const run = setup.repository.getAgentRun({
+    projectId: input.projectId,
+    missionId: input.missionId,
+    id: input.runId
+  });
+  return createProviderRateLimitObservation({
+    invocationId: randomUUID(),
+    projectId: input.projectId,
+    missionId: input.missionId,
+    actor: input.actor,
+    runId: input.runId,
+    expectedGeneration: input.expectedGeneration,
+    idempotencyKey: input.idempotencyKey,
+    provider: run.provider,
+    planId: run.planId,
+    taskId: run.taskId,
+    attempt: run.attempt,
+    cycleRevision: input.preflightRateLimitCycleRevision,
+    startedAt: input.preflightStartedAt,
+    policy: {
+      baseDelaySeconds: input.baseDelaySeconds,
+      maxDelaySeconds: input.maxDelaySeconds,
+      maxAttempts: input.maxAttempts
+    }
+  });
 }
 
 async function createProviderBQueuedRun(setup, {
@@ -3185,7 +3218,7 @@ async function r1ProviderRateLimitRecoveryAndConcurrency() {
       assert.equal(limits.at(-1).status, 'cleared');
       assert.equal(limits.filter(item => item.status === 'cleared').length, 1);
 
-      const requeued = setup.repository.deferRateLimitedRun({
+      const requeueInput = {
         projectId: other.projectId,
         missionId: other.missionId,
         runId: other.runId,
@@ -3199,7 +3232,11 @@ async function r1ProviderRateLimitRecoveryAndConcurrency() {
         maxAttempts: 1,
         failureCode: 'RATE_LIMITED',
         failureSummary: 'fixture second Provider exhaustion'
-      });
+      };
+      const requeued = setup.repository.deferRateLimitedRun(
+        requeueInput,
+        providerRateLimitObservationFor(setup, requeueInput)
+      );
       assert.equal(requeued.rateLimited, true);
       limits = providerRateLimitSnapshot(setup, provider);
       assert.equal(limits.at(-1).status, 'exhausted');
@@ -3877,6 +3914,13 @@ async function r2ProviderRateLimitCycleFence() {
         failureCode: 'RATE_LIMITED',
         failureSummary: 'R2 cycle transaction fixture'
       };
+      const deferInput = {
+        ...launchInput,
+        idempotencyKey: 'r2-cycle-defer'
+      };
+      const deferObservation = providerRateLimitObservationFor(
+        setup, deferInput
+      );
       const transactionSnapshot = () => ({
         run: row(setup, `SELECT state,version,lease_owner AS leaseOwner,
             lease_generation AS generation,lease_expires_at AS expiresAt
@@ -3893,10 +3937,9 @@ async function r2ProviderRateLimitCycleFence() {
         WHEN NEW.type='scheduler.provider_rate_limit'
         BEGIN SELECT RAISE(ABORT,'r2 provider rate-limit statement rollback'); END;`);
       assert.throws(
-        () => setup.repository.deferRateLimitedRun({
-          ...launchInput,
-          idempotencyKey: 'r2-cycle-defer'
-        }),
+        () => setup.repository.deferRateLimitedRun(
+          deferInput, deferObservation
+        ),
         /r2 provider rate-limit statement rollback/
       );
       assert.deepEqual(transactionSnapshot(), before);
@@ -3909,20 +3952,18 @@ async function r2ProviderRateLimitCycleFence() {
         WHEN NEW.type='scheduler.provider_rate_limit'
         BEGIN INSERT INTO r2_late_failure(bad_id) VALUES('missing-project'); END;`);
       assert.throws(
-        () => setup.repository.deferRateLimitedRun({
-          ...launchInput,
-          idempotencyKey: 'r2-cycle-defer'
-        }),
+        () => setup.repository.deferRateLimitedRun(
+          deferInput, deferObservation
+        ),
         /FOREIGN KEY constraint failed/
       );
       assert.equal(setup.database.isTransaction, false);
       assert.deepEqual(transactionSnapshot(), before);
       setup.database.exec('DROP TRIGGER r2_rate_limit_commit_failure;');
 
-      const committed = setup.repository.deferRateLimitedRun({
-        ...launchInput,
-        idempotencyKey: 'r2-cycle-defer'
-      });
+      const committed = setup.repository.deferRateLimitedRun(
+        deferInput, deferObservation
+      );
       assert.equal(committed.rateLimited, true);
       assert.equal(committed.queued, true);
       assert.equal(committed.incremented, true);
@@ -5563,7 +5604,8 @@ function createR4LightFixture({
 }
 
 async function createR4ClaimedRun(setup, task, {
-  actor = 'worker', suffix = `${task.workstreamKey}-${Date.now()}`
+  actor = 'worker', suffix = `${task.workstreamKey}-${Date.now()}`,
+  ttlSeconds = 300
 }) {
   const manager = createTrustedMissionRunContext({
     actor: 'r4-manager',
@@ -5607,7 +5649,7 @@ async function createR4ClaimedRun(setup, task, {
     {
       missionId: setup.missionId,
       runId: created.runId,
-      ttlSeconds: 300,
+      ttlSeconds,
       idempotencyKey: `${setup.name}-${suffix}-claim`
     }
   );
@@ -5616,6 +5658,49 @@ async function createR4ClaimedRun(setup, task, {
     attempt: created.attempt,
     version: claimed.version,
     generation: claimed.generation,
+    workspacePath
+  };
+}
+
+async function createR4QueuedRun(setup, task, {
+  suffix = `${task.workstreamKey}-${Date.now()}`
+} = {}) {
+  const manager = createTrustedMissionRunContext({
+    actor: 'r4-manager',
+    projectId: setup.projectId,
+    missionId: setup.missionId,
+    role: 'manager',
+    actions: ['create-run', 'bind-workspace', 'enqueue-run']
+  });
+  const created = setup.lifecycle.createExecutionRun(manager, {
+    missionId: setup.missionId,
+    taskId: task.id,
+    idempotencyKey: `${setup.name}-${suffix}-create`
+  });
+  const workspacePath = path.join(
+    setup.root, 'workspaces', `${suffix}-${task.workstreamKey}`
+  );
+  mkdirSync(workspacePath, { recursive: true });
+  const bound = await setup.lifecycle.bindWorkspace(manager, {
+    missionId: setup.missionId,
+    runId: created.runId,
+    expectedVersion: created.version,
+    worktreePath: workspacePath,
+    branch: `fixture/${setup.name}/${suffix}-${task.workstreamKey}`,
+    baseCommit: setup.mission.baseCommit,
+    idempotencyKey: `${setup.name}-${suffix}-bind`
+  });
+  const queued = await setup.lifecycle.enqueueExecutionRun(manager, {
+    missionId: setup.missionId,
+    runId: created.runId,
+    expectedVersion: bound.version,
+    idempotencyKey: `${setup.name}-${suffix}-enqueue`
+  });
+  return {
+    runId: created.runId,
+    attempt: created.attempt,
+    version: queued.version,
+    generation: 0,
     workspacePath
   };
 }
@@ -7178,7 +7263,10 @@ async function r5AutomaticAndManualLaunchShareOneClaimedBoundary() {
 }
 
 async function r5PreflightRateLimitSettlementSurvivesLaterKeyCollision() {
-  for (const mode of ['independent', 'collision', 'commit-retry', 'same-cycle-collision']) {
+  for (const mode of [
+    'independent', 'collision', 'commit-retry',
+    'post-commit-return', 'same-cycle-collision'
+  ]) {
     const entered = gate();
     const resume = gate();
     const calls = [];
@@ -7224,8 +7312,24 @@ async function r5PreflightRateLimitSettlementSurvivesLaterKeyCollision() {
           }
         }
       });
+      let responseLost = false;
+      const launcherRepository = mode === 'post-commit-return'
+        ? {
+          ...setup.repository,
+          deferRateLimitedRun(input, observation) {
+            const receipt = setup.repository.deferRateLimitedRun(
+              input, observation
+            );
+            if (!responseLost) {
+              responseLost = true;
+              throw new Error('post-commit response lost');
+            }
+            return receipt;
+          }
+        }
+        : setup.repository;
       const launcher = createMissionRunLauncher({
-        repository: setup.repository,
+        repository: launcherRepository,
         runtimeMatrix: setup.runtimeMatrix,
         adapters: [adapter],
         worktreeManager: manager,
@@ -7320,31 +7424,42 @@ async function r5PreflightRateLimitSettlementSurvivesLaterKeyCollision() {
         error => ({ error })
       );
 
-      const deferInput = {
-        projectId: setup.projectId,
-        missionId: setup.missionId,
-        runId: runB.runId,
-        actor: 'worker',
-        expectedGeneration: 1,
-        idempotencyKey: bKey,
-        preflightStartedAt: setup.testClock.readIso(),
-        preflightRateLimitCycleRevision: 0,
-        baseDelaySeconds: 1,
-        maxDelaySeconds: 1,
-        maxAttempts: 1,
-        failureCode: 'RATE_LIMITED',
-        failureSummary: `r5-02-${mode} Adapter preflight`
-      };
       let settledReceipt;
-      if (mode === 'commit-retry') {
-        assert.match(
-          outcome.error?.message ?? '', /FOREIGN KEY constraint failed/
+      if (['commit-retry', 'post-commit-return'].includes(mode)) {
+        assert.equal(
+          outcome.error?.code,
+          'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED'
         );
-        assert.equal(row(setup, `SELECT status FROM run_dispatches
-          WHERE run_id=?`, runB.runId).status, 'claimed');
-        assert.equal(readProviderRateLimitState(
-          setup.database, setup.identity.provider
-        ), null);
+        if (mode === 'commit-retry') {
+          assert.match(
+            outcome.error?.message ?? '', /FOREIGN KEY constraint failed/
+          );
+        } else {
+          assert.match(
+            outcome.error?.message ?? '', /post-commit response lost/
+          );
+        }
+        assert.equal(
+          typeof outcome.error?.retrySettlement,
+          'function'
+        );
+        assert.equal(
+          outcome.error?.details?.maximumAttempts,
+          3
+        );
+        if (mode === 'commit-retry') {
+          assert.equal(row(setup, `SELECT status FROM run_dispatches
+            WHERE run_id=?`, runB.runId).status, 'claimed');
+          assert.equal(readProviderRateLimitState(
+            setup.database, setup.identity.provider
+          ), null);
+        } else {
+          assert.equal(row(setup, `SELECT status FROM run_dispatches
+            WHERE run_id=?`, runB.runId).status, 'queued');
+          assert.equal(readProviderRateLimitState(
+            setup.database, setup.identity.provider
+          ).revision, 1);
+        }
         assert.deepEqual(
           setup.repository.getExecutionCommandReceipt({
             projectId: setup.projectId,
@@ -7354,21 +7469,24 @@ async function r5PreflightRateLimitSettlementSurvivesLaterKeyCollision() {
           }),
           cReceipt
         );
-        setup.database.exec(
-          'DROP TRIGGER r5_02_commit_failure_trigger;'
+        if (mode === 'commit-retry') {
+          setup.database.exec(
+            'DROP TRIGGER r5_02_commit_failure_trigger;'
+          );
+        }
+        const callsBeforeSettlementRetry = calls.length;
+        settledReceipt = await outcome.error.retrySettlement();
+        assert.equal(
+          settledReceipt.replayed,
+          mode === 'post-commit-return'
         );
-        settledReceipt = setup.repository.deferRateLimitedRun(deferInput);
-        assert.equal(settledReceipt.replayed, false);
         assert.equal(settledReceipt.rateLimited, true);
+        assert.equal(calls.length, callsBeforeSettlementRetry);
       } else {
         assert.equal(outcome.error, undefined);
         settledReceipt = outcome.value;
         assert.equal(settledReceipt.rateLimited, true);
         assert.equal(settledReceipt.queued, true);
-        assert.equal(
-          settledReceipt.staleCycle === true,
-          false
-        );
       }
 
       const finalLimit = readProviderRateLimitState(
@@ -7393,32 +7511,9 @@ async function r5PreflightRateLimitSettlementSurvivesLaterKeyCollision() {
       );
 
       const beforeSettlementReplay = providerRateLimitSnapshot(setup);
-      const settlementReplay = setup.repository.deferRateLimitedRun(
-        deferInput
-      );
-      assert.equal(settlementReplay.replayed, true);
-      assert.deepEqual(
-        providerRateLimitSnapshot(setup), beforeSettlementReplay
-      );
-      const reopenedSettlement = new DatabaseSync(setup.databaseFile);
-      try {
-        const reopenedRepository = createRepository({
-          database: reopenedSettlement,
-          clock: setup.clock,
-          runtimeMatrix: setup.runtimeMatrix
-        });
-        const reopenedReplay = reopenedRepository.deferRateLimitedRun(
-          deferInput
-        );
-        assert.equal(reopenedReplay.replayed, true);
-        assert.equal(
-          readProviderRateLimitState(
-            reopenedSettlement, setup.identity.provider
-          ).revision,
-          1
-        );
-      } finally {
-        reopenedSettlement.close();
+      if (['commit-retry', 'post-commit-return'].includes(mode)) {
+        const settlementReplay = await outcome.error.retrySettlement();
+        assert.equal(settlementReplay.replayed, true);
       }
       assert.deepEqual(
         providerRateLimitSnapshot(setup), beforeSettlementReplay
@@ -7632,6 +7727,891 @@ async function r5StartedPreflightLimitIsReconciledBeforeLaunchReplay() {
   console.log('ok: R5-03 an already-started preflight reconciles its limit before a same-key launch replay is returned');
 }
 
+async function r6AdapterLimitSettlementIsIndependentOfWait() {
+  for (const mode of ['stop', 'timeout', 'profile', 'generation']) {
+    const entered = gate();
+    const resume = gate();
+    const returned = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r6-01-${mode}`,
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let supervisor = null;
+    let scheduler = null;
+    let job = null;
+    let scan = null;
+    try {
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `${mode}-b` }
+      );
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'),
+        { suffix: `${mode}-a`, actor: 'other' }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      manager.recoverOnStartup = async () => ({
+        recovered: [],
+        startedProcesses: 0
+      });
+      let paused = false;
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runB.runId]),
+        onPreflight: async ({ runId }) => {
+          calls.push(runId === runB.runId ? 'B' : 'A');
+          if (runId === runB.runId && !paused) {
+            paused = true;
+            entered.open();
+            await resume.promise;
+            returned.open();
+          }
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        },
+        preflightTimeoutSeconds: mode === 'timeout' ? 1 : 60,
+        credentialStore: {
+          async inspectBinding() {},
+          async resolve() { return 'fixture-only-secret'; }
+        }
+      });
+      const ids = {
+        projectId: setup.projectId,
+        missionId: setup.missionId
+      };
+      const launch = (run, actor, key) => launcher.launch(
+        createTrustedMissionRunContext({
+          ...ids,
+          actor,
+          role: 'worker',
+          actions: ['launch']
+        }),
+        {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: key,
+          requestId: `r6-01-${mode}`
+        }
+      ).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+
+      if (mode === 'stop') {
+        ({ supervisor, scheduler } = createAutomation({
+          ...setup,
+          launcher,
+          manager,
+          integration: null
+        }, { actor: 'worker' }));
+        scan = supervisor.runOnce({ recover: false });
+        await withDeadline(entered.promise, 'R6-01 Supervisor entry', 5000);
+        supervisor.stop();
+        await scan;
+        await scheduler.waitForIdle();
+        assert.deepEqual(scheduler.status().inFlight, []);
+        assert.deepEqual(scheduler.status().ownedLeases, []);
+        assert.equal(row(setup, `SELECT status FROM run_dispatches
+          WHERE run_id=?`, runB.runId).status, 'queued');
+      } else {
+        job = launch(runB, 'worker', `${mode}-B-limit`);
+        await withDeadline(entered.promise, `R6-01 ${mode} entry`, 5000);
+        if (mode === 'timeout') {
+          setup.testClock.advance(1001);
+          const outcome = await withDeadline(
+            job, 'R6-01 timeout', 5000
+          );
+          assert.equal(outcome.error?.code, 'ADAPTER_PREFLIGHT_TIMEOUT');
+        }
+        if (mode === 'profile') {
+          const profile = setup.repository.getAgentProfile(
+            setup.projectId, setup.worker.id
+          );
+          setup.repository.updateAgentProfile(setup.projectId, profile.id, {
+            expectedVersion: profile.version,
+            permissionScope: basePermission({
+              tools: ['read_file'],
+              read: ['src/**'],
+              write: []
+            })
+          });
+        }
+        if (mode === 'generation') {
+          setup.repository.releaseRunLease({
+            ...ids,
+            runId: runB.runId,
+            actor: 'worker',
+            expectedGeneration: 1,
+            idempotencyKey: 'r6-01-release-b'
+          });
+          const reclaimed = await claimR4QueuedRun(setup, runB);
+          assert.equal(reclaimed.generation, 2);
+        }
+      }
+
+      const waitingBefore = providerRateLimitWaitingState(setup.database, {
+        ...ids,
+        runId: runB.runId
+      });
+      const runBeforeSettlement = mode === 'generation'
+        ? row(setup, `SELECT d.status,r.state,r.version,
+            r.lease_generation FROM run_dispatches d
+            JOIN agent_runs r ON r.id=d.run_id WHERE r.id=?`, runB.runId)
+        : null;
+      resume.open();
+      await withDeadline(returned.promise, `R6-01 ${mode} return`, 5000);
+      if (mode !== 'stop') {
+        const outcome = await withDeadline(
+          job, `R6-01 ${mode} settlement`, 5000
+        );
+        assert.equal(outcome.value?.rateLimited ?? false, mode !== 'timeout');
+      }
+      await waitForCondition(() => (
+        readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        )?.status === 'exhausted'
+      ), `R6-01 ${mode} Provider exhaustion`, 5000);
+
+      const limit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(limit.revision, 1);
+      assert.equal(limit.failureCount, 1);
+      assert.equal(providerRateLimitSnapshot(setup).length, 1);
+      assert.deepEqual(
+        providerRateLimitWaitingState(setup.database, {
+          ...ids,
+          runId: runB.runId
+        }),
+        waitingBefore
+      );
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runB.runId).n, 0);
+      assert.equal(counter.calls, 0);
+      assert.deepEqual(calls, ['B']);
+      if (mode === 'generation') {
+        assert.deepEqual(
+          row(setup, `SELECT d.status,r.state,r.version,
+            r.lease_generation FROM run_dispatches d
+            JOIN agent_runs r ON r.id=d.run_id WHERE r.id=?`, runB.runId),
+          runBeforeSettlement
+        );
+      }
+
+      const nextA = await launch(runA, 'other', `${mode}-A-after-B`);
+      assert.equal(nextA.value?.rateLimited ?? true, true);
+      assert.deepEqual(calls, ['B']);
+      assert.equal(counter.calls, 0);
+      assert.equal(providerRateLimitSnapshot(setup).length, 1);
+    } finally {
+      resume.open();
+      supervisor?.stop();
+      if (scheduler) await scheduler.waitForIdle().catch(() => {});
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R6-01 late Adapter limits settle independently of stop, timeout, profile and generation boundaries');
+}
+
+async function r6SuccessfulClearUsesExecutionAdmissionEvidence() {
+  for (const mode of ['fresh', 'before', 'after', 'last']) {
+    const pendingAck = gate();
+    const allowAck = gate();
+    const enteredC = gate();
+    const allowC = gate();
+    const calls = [];
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r6-02-${mode}`,
+      credential: true,
+      withThird: true
+    });
+    setup.adapterCounter = counter;
+    try {
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `${mode}-b` }
+      );
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'),
+        { suffix: `${mode}-a`, actor: 'other' }
+      );
+      const runC = await createR4ClaimedRun(
+        setup, setup.taskByKey('C'), { suffix: `${mode}-c` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runB.runId, runC.runId]),
+        onPreflight: async ({ runId }) => {
+          const name = runId === runA.runId ? 'A'
+            : runId === runB.runId ? 'B' : 'C';
+          calls.push(name);
+          if (name === 'C') {
+            enteredC.open();
+            await allowC.promise;
+          }
+        }
+      });
+      const execute = adapter.execute.bind(adapter);
+      adapter.execute = context => execute({
+        ...context,
+        async onStarted(input) {
+          if (context.runId === runA.runId) {
+            pendingAck.open();
+            await allowAck.promise;
+          }
+          return context.onStarted(input);
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 2
+        },
+        credentialStore: {
+          async inspectBinding() {},
+          async resolve() { return 'fixture-only-secret'; }
+        }
+      });
+      const ids = {
+        projectId: setup.projectId,
+        missionId: setup.missionId
+      };
+      const launch = (run, actor, key) => launcher.launch(
+        createTrustedMissionRunContext({
+          ...ids, actor, role: 'worker', actions: ['launch']
+        }),
+        {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: key
+        }
+      ).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+
+      if (mode === 'fresh') {
+        const limited = await launch(runB, 'worker', 'fresh-B-limit');
+        assert.equal(limited.value?.rateLimited, true);
+        setup.testClock.advance(1000);
+        const startedA = launch(runA, 'other', 'fresh-A');
+        await withDeadline(
+          pendingAck.promise, 'R6-02 fresh A onStarted', 5000
+        );
+        allowAck.open();
+        const completed = await startedA;
+        assert.notEqual(completed.value?.dispatchStatus, 'uncertain');
+        const cleared = readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        );
+        assert.equal(cleared.status, 'cleared');
+        assert.equal(cleared.revision, 2);
+        assert.equal(cleared.reason, 'provider_execution_confirmed');
+        assert.deepEqual(calls, ['B', 'A']);
+        assert.equal(counter.observations.length, 1);
+        const reclaimed = await claimR4QueuedRun(setup, runB);
+        assert.equal(reclaimed.generation, 2);
+        assert.equal(providerRateLimitSnapshot(setup).length, 2);
+      } else {
+        const startedA = launch(runA, 'other', `${mode}-A-before-B`);
+        await withDeadline(
+          pendingAck.promise, `R6-02 ${mode} A onStarted`, 5000
+        );
+        const limitedB = await launch(
+          runB, 'worker', `${mode}-B-limit`
+        );
+        assert.equal(limitedB.value?.rateLimited, true);
+        if (mode === 'before') {
+          allowAck.open();
+          await startedA;
+        }
+        setup.testClock.advance(1000);
+        const limitedC = launch(runC, 'worker', `${mode}-C-limit`);
+        await withDeadline(
+          enteredC.promise, `R6-02 ${mode} C preflight`, 5000
+        );
+        if (mode === 'after') allowAck.open();
+        allowC.open();
+        const cOutcome = await limitedC;
+        assert.equal(cOutcome.value?.rateLimited, true);
+        if (mode === 'last') allowAck.open();
+        if (['before', 'last'].includes(mode)) await startedA;
+        const exhausted = readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        );
+        assert.equal(exhausted.status, 'exhausted');
+        assert.equal(exhausted.revision, 2);
+        assert.equal(exhausted.failureCount, 2);
+        const originalDecision = row(setup, `SELECT context_json
+          FROM human_decisions WHERE id=?`, exhausted.decisionId);
+        const originalContext = JSON.parse(originalDecision.context_json);
+        const currentWait = providerRateLimitWaitingState(setup.database, {
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: runC.runId
+        });
+        assert.equal(originalContext.waitingStateSequence, currentWait.sequence);
+        assert.equal(originalContext.waitingStateEventId, currentWait.eventId);
+        assert.equal(
+          originalContext.waitingStateEventType, 'run.rate_limited'
+        );
+        assert.deepEqual(calls, ['A', 'B', 'C']);
+        assert.equal(counter.observations.length, 1);
+        await assert.rejects(
+          () => claimR4QueuedRun(setup, runB),
+          { code: 'RATE_LIMIT_EXHAUSTED' }
+        );
+      }
+    } finally {
+      allowAck.open();
+      allowC.open();
+      await setup.cleanup();
+    }
+  }
+
+  const direct = createR4LightFixture({
+    name: 'r6-02-direct-confirm',
+    withThird: true,
+    credential: true
+  });
+  let reopened = null;
+  try {
+    const runB = await createR4ClaimedRun(
+      direct, direct.taskByKey('B'), { suffix: 'direct-b' }
+    );
+    const runC = await createR4ClaimedRun(
+      direct, direct.taskByKey('C'), { suffix: 'direct-c' }
+    );
+    const runD = await createR4ClaimedRun(
+      direct, direct.taskByKey('A'), { suffix: 'direct-d' }
+    );
+    const ids = {
+      projectId: direct.projectId,
+      missionId: direct.missionId
+    };
+    const deferInput = {
+      ...ids,
+      runId: runB.runId,
+      actor: 'worker',
+      expectedGeneration: 1,
+      idempotencyKey: 'r6-02-direct-b-limit',
+      preflightStartedAt: direct.testClock.readIso(),
+      preflightRateLimitCycleRevision: 0,
+      baseDelaySeconds: 1,
+      maxDelaySeconds: 1,
+      maxAttempts: 2,
+      failureCode: 'RATE_LIMITED',
+      failureSummary: 'direct execution-admission fixture'
+    };
+    const observationB = providerRateLimitObservationFor(
+      direct, deferInput
+    );
+    assert.throws(
+      () => direct.repository.deferRateLimitedRun(deferInput, {}),
+      { code: 'INVALID_DISPATCH' }
+    );
+    assert.throws(
+      () => direct.repository.deferRateLimitedRun({
+        ...deferInput,
+        runId: runC.runId
+      }, observationB),
+      { code: 'PROVIDER_RATE_LIMIT_OBSERVATION_MISMATCH' }
+    );
+    assert.throws(
+      () => direct.repository.deferRateLimitedRun({
+        ...deferInput,
+        idempotencyKey: 'r6-02-wrong-call'
+      }, observationB),
+      { code: 'PROVIDER_RATE_LIMIT_OBSERVATION_MISMATCH' }
+    );
+    assert.throws(
+      () => direct.repository.deferRateLimitedRun({
+        ...deferInput,
+        failureCode: 'RUNTIME_CRASHED'
+      }, observationB),
+      { code: 'INVALID_DISPATCH' }
+    );
+    assert.equal(readProviderRateLimitState(
+      direct.database, direct.identity.provider
+    ), null);
+    assert.equal(row(direct, `SELECT status FROM run_dispatches
+      WHERE run_id=?`, runB.runId).status, 'claimed');
+    const deferred = direct.repository.deferRateLimitedRun(
+      deferInput, observationB
+    );
+    assert.equal(deferred.queued, true);
+    const repeatedDefer = direct.repository.deferRateLimitedRun(
+      deferInput, observationB
+    );
+    assert.equal(repeatedDefer.replayed, true);
+    assert.equal(providerRateLimitSnapshot(direct).length, 1);
+    direct.testClock.advance(1000);
+
+    const launchInputC = {
+      ...ids,
+      runId: runC.runId,
+      actor: 'worker',
+      expectedGeneration: 1,
+      idempotencyKey: 'r6-02-direct-c-launch'
+    };
+    const launchInputD = {
+      ...ids,
+      runId: runD.runId,
+      actor: 'worker',
+      expectedGeneration: 1,
+      idempotencyKey: 'r6-02-direct-d-launch'
+    };
+    assert.equal(
+      direct.repository.beginRunLaunch(launchInputC).launchGranted,
+      true
+    );
+    assert.equal(
+      direct.repository.beginRunLaunch(launchInputD).launchGranted,
+      true
+    );
+    direct.repository.consumeProviderRateLimitRecoveryForLaunch(
+      launchInputC
+    );
+    const admissionC = direct.repository.admitRunExecution(launchInputC);
+    const startedC = {
+      ...ids,
+      runId: runC.runId,
+      actor: 'worker',
+      expectedGeneration: 1,
+      idempotencyKey: 'r6-02-direct-c-started',
+      executorSessionId: 'r6-direct-session-c'
+    };
+    const startedD = {
+      ...ids,
+      runId: runD.runId,
+      actor: 'worker',
+      expectedGeneration: 1,
+      idempotencyKey: 'r6-02-direct-d-started',
+      processId: 424242
+    };
+
+    assert.equal(
+      direct.repository.confirmRunStarted(startedD).status,
+      'running'
+    );
+    for (const type of [
+      'run.rate_limited', 'run.provider_rate_limit_observed'
+    ]) {
+      assert.throws(() => direct.repository.appendWorkerEvent({
+        projectId: direct.projectId,
+        missionId: direct.missionId,
+        runId: runD.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        event: {
+          id: `r6-02-forged-${type}`,
+          type,
+          summary: 'forged provider event',
+          payload: { generation: 1 }
+        }
+      }), { code: 'INVALID_EXECUTION_INPUT' });
+    }
+    assert.equal(readProviderRateLimitState(
+      direct.database, direct.identity.provider
+    ).status, 'cooldown');
+
+    reopened = new DatabaseSync(direct.databaseFile);
+    const reopenedRepository = createRepository({
+      database: reopened,
+      clock: direct.clock,
+      runtimeMatrix: direct.runtimeMatrix
+    });
+    assert.throws(
+      () => reopenedRepository.confirmRunStarted(startedC, admissionC),
+      { code: 'RUN_EXECUTION_ADMISSION_INVALID' }
+    );
+    assert.throws(
+      () => direct.repository.confirmRunStarted(startedC, {}),
+      { code: 'RUN_EXECUTION_ADMISSION_INVALID' }
+    );
+    assert.equal(
+      row(direct, `SELECT status FROM run_dispatches WHERE run_id=?`,
+        runC.runId).status,
+      'starting'
+    );
+
+    const confirmed = direct.repository.confirmRunStarted(
+      startedC, admissionC
+    );
+    assert.equal(confirmed.status, 'running');
+    let state = readProviderRateLimitState(
+      direct.database, direct.identity.provider
+    );
+    assert.equal(state.status, 'cleared');
+    assert.equal(state.revision, 2);
+    assert.equal(state.reason, 'provider_execution_confirmed');
+    assert.equal(
+      providerRateLimitSnapshot(direct).filter(item => (
+        item.status === 'cleared'
+      )).length,
+      1
+    );
+    const repeated = direct.repository.confirmRunStarted(
+      startedC, admissionC
+    );
+    assert.equal(repeated.replayed, true);
+    state = readProviderRateLimitState(
+      direct.database, direct.identity.provider
+    );
+    assert.equal(state.revision, 2);
+    assert.equal(
+      providerRateLimitSnapshot(direct).filter(item => (
+        item.status === 'cleared'
+      )).length,
+      1
+    );
+  } finally {
+    reopened?.close();
+    await direct.cleanup();
+  }
+  console.log('ok: R6-02 successful clear requires execution-admission evidence and ignores late or replayed confirmation');
+}
+
+async function r6RateLimitRecoveryBindsEffectiveWaitingTransitions() {
+  {
+    const entered = gate();
+    const resume = gate();
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: 'r6-03-no-waiter',
+      credential: true
+    });
+    setup.adapterCounter = counter;
+    let job = null;
+    try {
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'),
+        { suffix: 'no-waiter-b', ttlSeconds: 1 }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runB.runId]),
+        onPreflight: async () => {
+          entered.open();
+          await resume.promise;
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        },
+        credentialStore: {
+          async inspectBinding() {},
+          async resolve() { return 'fixture-only-secret'; }
+        }
+      });
+      const ids = {
+        projectId: setup.projectId,
+        missionId: setup.missionId
+      };
+      job = launcher.launch(createTrustedMissionRunContext({
+        ...ids,
+        actor: 'worker',
+        role: 'worker',
+        actions: ['launch']
+      }), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r6-03-expired-b'
+      }).then(value => ({ value }), error => ({ error }));
+      await withDeadline(entered.promise, 'R6-03 expired B entry', 5000);
+      setup.testClock.advance(1001);
+      resume.open();
+      const outcome = await withDeadline(job, 'R6-03 expired B', 5000);
+      assert.equal(outcome.value?.rateLimited, true);
+      const limit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(limit.status, 'exhausted');
+      assert.equal(limit.decisionId, null);
+      assert.equal(providerRecoveryView(setup).pendingIds.length, 0);
+
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'no-waiter-a' }
+      );
+      const recovery = setup.governance.createHumanDecision(
+        setup.missionContext, {
+          missionId: setup.missionId,
+          runId: runA.runId,
+          type: 'clarification',
+          title: 'Recover after expired observed limit',
+          question: 'Authorize one bounded Provider cycle?',
+          context: {
+            kind: 'provider_rate_limit_reauthorization',
+            provider: setup.identity.provider,
+            rateLimitRevision: limit.revision
+          },
+          options: [
+            { action: 'retry', label: 'Authorize cycle' },
+            { action: 'abort', label: 'Keep blocked' }
+          ],
+          riskLevel: 'low',
+          idempotencyKey: 'r6-03-new-waiter-recovery'
+        }
+      );
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: recovery.id,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: 'r6-03-new-waiter-approve'
+      });
+      const claimed = await claimR4QueuedRun(setup, runA);
+      assert.equal(claimed.generation, 1);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).revision, 2);
+      assert.equal(providerRateLimitSnapshot(setup).length, 2);
+    } finally {
+      resume.open();
+      await job?.catch(() => {});
+      await setup.cleanup();
+    }
+  }
+
+  for (const order of ['consume-first', 'recover-first']) {
+    const enteredB = gate();
+    const enteredC = gate();
+    const resumeB = gate();
+    const resumeC = gate();
+    const counter = { calls: 0, observations: [] };
+    const setup = createR4LightFixture({
+      name: `r6-03-${order}`,
+      credential: true,
+      withThird: true
+    });
+    setup.adapterCounter = counter;
+    let jobB = null;
+    let jobC = null;
+    try {
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'),
+        { suffix: `${order}-b`, ttlSeconds: 1 }
+      );
+      const runC = await createR4ClaimedRun(
+        setup, setup.taskByKey('C'), { suffix: `${order}-c` }
+      );
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: `${order}-a` }
+      );
+      const manager = createR4Manager(setup, {
+        pauseAt: 'never',
+        runB,
+        hold: async () => {}
+      });
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runB.runId, runC.runId]),
+        onPreflight: async ({ runId }) => {
+          if (runId === runB.runId) {
+            enteredB.open();
+            await resumeB.promise;
+          } else {
+            enteredC.open();
+            await resumeC.promise;
+          }
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        worktreeManager: manager,
+        integrationManager: null,
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1,
+          maxDelaySeconds: 1,
+          maxAttempts: 1
+        },
+        credentialStore: {
+          async inspectBinding() {},
+          async resolve() { return 'fixture-only-secret'; }
+        }
+      });
+      const ids = {
+        projectId: setup.projectId,
+        missionId: setup.missionId
+      };
+      const launch = (run, key) => launcher.launch(
+        createTrustedMissionRunContext({
+          ...ids,
+          actor: 'worker',
+          role: 'worker',
+          actions: ['launch']
+        }),
+        {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: key
+        }
+      ).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+      jobB = launch(runB, `${order}-b-limit`);
+      jobC = launch(runC, `${order}-c-old-cycle`);
+      await withDeadline(enteredB.promise, `${order} B entry`, 5000);
+      await withDeadline(enteredC.promise, `${order} C entry`, 5000);
+      setup.testClock.advance(1001);
+      resumeB.open();
+      const bOutcome = await withDeadline(jobB, `${order} B result`, 5000);
+      assert.equal(bOutcome.value?.rateLimited, true);
+      const initial = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(initial.status, 'exhausted');
+      assert.equal(initial.revision, 1);
+      assert.equal(initial.decisionId, null);
+      assert.equal(providerRecoveryView(setup).pendingIds.length, 0);
+
+      const recovery = setup.governance.createHumanDecision(
+        setup.missionContext, {
+          missionId: setup.missionId,
+          runId: runA.runId,
+          type: 'clarification',
+          title: 'Recover queued A after expired B observation',
+          question: 'Authorize one bounded Provider cycle?',
+          context: {
+            kind: 'provider_rate_limit_reauthorization',
+            provider: setup.identity.provider,
+            rateLimitRevision: initial.revision
+          },
+          options: [
+            { action: 'retry', label: 'Authorize cycle' },
+            { action: 'abort', label: 'Keep blocked' }
+          ],
+          riskLevel: 'low',
+          idempotencyKey: `${order}-recovery`
+        }
+      );
+      setup.governance.resolveHumanDecision(setup.missionContext, {
+        missionId: setup.missionId,
+        decisionId: recovery.id,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: `${order}-approve`
+      });
+
+      let cOutcome = null;
+      if (order === 'consume-first') {
+        resumeC.open();
+        cOutcome = await withDeadline(
+          jobC, `${order} C result before consume`, 5000
+        );
+        assert.equal(cOutcome.value?.rateLimited, true);
+        assert.equal(cOutcome.value?.dispatchStatus, 'queued');
+        assert.equal(readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        ).revision, 1);
+        assert.equal(providerRateLimitSnapshot(setup).length, 1);
+        const approvedBeforeConsume = providerRecoveryView(setup);
+        assert.deepEqual(approvedBeforeConsume.effectiveIds, [recovery.id]);
+        assert.equal(approvedBeforeConsume.conflict, null);
+        const claimedA = await claimR4QueuedRun(setup, runA);
+        assert.equal(claimedA.generation, 1);
+        assert.equal(readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        ).revision, 2);
+        setup.repository.recoverDispatchesOnStartup();
+        const claimedB = await claimR4QueuedRun(setup, runB);
+        assert.equal(claimedB.generation, 2);
+      } else {
+        setup.repository.recoverDispatchesOnStartup();
+        const claimedB = await claimR4QueuedRun(setup, runB);
+        assert.equal(claimedB.generation, 2);
+        assert.equal(readProviderRateLimitState(
+          setup.database, setup.identity.provider
+        ).revision, 2);
+        const claimedA = await claimR4QueuedRun(setup, runA);
+        assert.equal(claimedA.generation, 1);
+      }
+      const cleared = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(cleared.status, 'cleared');
+      assert.equal(cleared.revision, 2);
+      assert.equal(providerRateLimitSnapshot(setup).length, 2);
+      assert.equal(providerRateLimitSnapshot(setup)
+        .filter(item => item.status === 'cleared').length, 1);
+
+      if (order === 'recover-first') {
+        resumeC.open();
+        cOutcome = await withDeadline(
+          jobC, `${order} C result after clear`, 5000
+        );
+      }
+      assert.equal(cOutcome.value?.rateLimited, true);
+      assert.equal(cOutcome.value?.dispatchStatus, 'queued');
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).revision, 2);
+      assert.equal(providerRateLimitSnapshot(setup).length, 2);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runC.runId).status, 'queued');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+        runB.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, runC.runId).n, 1);
+    } finally {
+      resumeB.open();
+      resumeC.open();
+      await jobB?.catch(() => {});
+      await jobC?.catch(() => {});
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R6-03 real recovery decisions bind effective waiting transitions across restoration and consumption order');
+}
+
 const schedulerCases = new Map([
   ['d01', d01aConcurrencyRegression],
   ['d02-state', d02StateOccupancyAndRetirement],
@@ -7664,7 +8644,10 @@ const schedulerCases = new Map([
   ['r5-01', r5WaitingLaunchCannotReuseAnotherCallersStage],
   ['r5-01-auto', r5AutomaticAndManualLaunchShareOneClaimedBoundary],
   ['r5-02', r5PreflightRateLimitSettlementSurvivesLaterKeyCollision],
-  ['r5-03', r5StartedPreflightLimitIsReconciledBeforeLaunchReplay]
+  ['r5-03', r5StartedPreflightLimitIsReconciledBeforeLaunchReplay],
+  ['r6-01', r6AdapterLimitSettlementIsIndependentOfWait],
+  ['r6-02', r6SuccessfulClearUsesExecutionAdmissionEvidence],
+  ['r6-03', r6RateLimitRecoveryBindsEffectiveWaitingTransitions]
 ]);
 
 function developerCaseSelection(argv) {

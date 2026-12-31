@@ -14,6 +14,7 @@ const RESERVED_WORKER_EVENT_TYPES = new Set([
   'run.verified', 'run.verification_failed',
   'executor.exited', 'run.recovery_required', 'run.retired', 'run.launch_failed',
   'run.preflight_failed',
+  'run.provider_rate_limit_observed', 'run.rate_limited',
   'run.cancel.requested', 'run.cancel.confirmed', 'run.cancelled', 'artifact.created',
   'artifact.verification_recorded', 'human_decision.requested', 'human_decision.resolved',
   'run.worktree_ready', 'run.read_only_access_bound', 'run.workspace_snapshot_recorded',

@@ -2,6 +2,9 @@ const TAXONOMY = Object.freeze({
   MODEL_UNAVAILABLE: { category: 'model_unavailable', retryable: true },
   AUTH_FAILED: { category: 'authentication', retryable: false },
   RATE_LIMITED: { category: 'rate_limit', retryable: true },
+  PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED: {
+    category: 'provider_rate_limit', retryable: true, status: 503
+  },
   RUN_TIMEOUT: { category: 'timeout', retryable: false },
   ADAPTER_PREFLIGHT_TIMEOUT: { category: 'timeout', retryable: false, status: 504 },
   ADAPTER_LAUNCH_TIMEOUT: { category: 'timeout', retryable: false, status: 504 },
@@ -69,6 +72,12 @@ const TAXONOMY = Object.freeze({
   RUNTIME_BINDING_REQUIRED: { category: 'binding_invalid', retryable: false, status: 409 },
   INVALID_RUNTIME_CAPABILITY: { category: 'binding_invalid', retryable: false, status: 400 },
   RUN_LEASE_NOT_HELD: { category: 'lease', retryable: false, status: 409 },
+  RUN_LAUNCH_PERMIT_MISSING: { category: 'lease', retryable: false, status: 409 },
+  RUN_EXECUTION_ADMISSION_INVALID: { category: 'lease', retryable: false, status: 409 },
+  PROVIDER_RATE_LIMIT_OBSERVATION_MISMATCH:
+    { category: 'invalid_request', retryable: false, status: 409 },
+  PROVIDER_RATE_LIMIT_RECOVERY_NOT_CONSUMED:
+    { category: 'provider_rate_limit', retryable: false, status: 409 },
   RUN_NOT_FOUND: { category: 'not_found', retryable: false, status: 404 },
   // Run lifecycle, retry, input and verification domain codes.
   INVALID_RUN_LIFECYCLE_COMMAND: { category: 'invalid_request', retryable: false, status: 400 },

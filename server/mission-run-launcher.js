@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   canonicalJson, isJsonObject, normalizeStrictPermissionScope, PROFILE_CONFIG_VERSION,
   validateRuntimePolicy, validateStrictBudget
@@ -28,6 +28,9 @@ import { normalizeRateLimitPolicy } from './scheduler-policy.js';
 import {
   createDispatchControl, DEFAULT_LAUNCH_TIMEOUT_SECONDS
 } from './dispatch-control.js';
+import {
+  createProviderRateLimitObservation
+} from './provider-rate-limit-observation.js';
 
 const TRUSTED_CONTEXTS = new WeakSet();
 const TRUSTED_CONTROLS = new WeakMap();
@@ -37,6 +40,7 @@ const cancelRequestFields = ['runId', 'expectedGeneration', 'idempotencyKey', 'r
 const inputDeliveryFields = [
   'runId','expectedGeneration','idempotencyKey','requestId','decisionId','deliveryId'
 ];
+const RATE_LIMIT_SETTLEMENT_MAX_ATTEMPTS = 3;
 
 export function createTrustedMissionRunContext({ actor, projectId, missionId, role = 'worker',
   grants = [], actions = ['launch', 'cancel', 'status'], control = null }) {
@@ -171,6 +175,125 @@ export function createMissionRunLauncher({
     adapterMap.set(key, adapter);
   }
   const active = new Map();
+  const detachedRateLimitSettlementFailures = new Map();
+
+  function settlementFailureKey(input) {
+    return `${input.runId}\0${input.expectedGeneration}`;
+  }
+
+  function rememberDetachedSettlementFailure(input, failure) {
+    const key = settlementFailureKey(input);
+    if (detachedRateLimitSettlementFailures.size >= 256
+        && !detachedRateLimitSettlementFailures.has(key)) {
+      detachedRateLimitSettlementFailures.delete(
+        detachedRateLimitSettlementFailures.keys().next().value
+      );
+    }
+    detachedRateLimitSettlementFailures.set(key, {
+      attempts: failure.attempts,
+      maximumAttempts: failure.maximumAttempts,
+      code: failure.error.code,
+      message: failure.error.message,
+      retrySettlement: failure.retrySettlement
+    });
+  }
+
+  function forgetDetachedSettlementFailure(input) {
+    detachedRateLimitSettlementFailures.delete(
+      settlementFailureKey(input)
+    );
+  }
+
+  function rateLimitSettlementError(
+    error, attempts, maximumAttempts
+  ) {
+    const detail = error?.message || String(error || '未知提交错误');
+    const exhausted = attempts >= maximumAttempts;
+    return createRuntimeError(
+      'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED',
+      exhausted
+        ? `Provider 限流结算提交失败并达到 ${maximumAttempts} 次上限：${detail}`
+        : `Provider 限流结算提交失败（第 ${attempts}/${maximumAttempts} 次）：${detail}`,
+      {
+        status: 503,
+        retryable: !exhausted,
+        details: {
+          attempts,
+          maximumAttempts,
+          exhausted,
+          originalCode: error?.code ?? null
+        }
+      }
+    );
+  }
+
+  function createRateLimitSettlementFailure(
+    settlementInput, observation, error, attempts, maximumAttempts
+  ) {
+    const state = {
+      attempts,
+      maximumAttempts,
+      error: rateLimitSettlementError(error, attempts, maximumAttempts),
+      retrySettlement: null
+    };
+    const retrySettlement = async () => {
+      if (state.attempts >= state.maximumAttempts) {
+        throw state.error;
+      }
+      state.attempts += 1;
+      try {
+        // Reuse the exact observed Adapter result and invocation identity.
+        // This retry never invokes Credential, Adapter preflight or execute.
+        const receipt = repository.deferRateLimitedRun(
+          settlementInput, observation
+        );
+        forgetDetachedSettlementFailure(settlementInput);
+        return receipt;
+      } catch (nextError) {
+        state.error = rateLimitSettlementError(
+          nextError, state.attempts, state.maximumAttempts
+        );
+        Object.defineProperty(state.error, 'retrySettlement', {
+          value: retrySettlement,
+          enumerable: false,
+          configurable: true
+        });
+        rememberDetachedSettlementFailure(settlementInput, state);
+        throw state.error;
+      }
+    };
+    state.retrySettlement = retrySettlement;
+    Object.defineProperty(state.error, 'retrySettlement', {
+      value: retrySettlement,
+      enumerable: false,
+      configurable: true
+    });
+    return state;
+  }
+
+  function settleAdmittedRateLimit(settlementInput, observation) {
+    try {
+      const receipt = repository.deferRateLimitedRun(
+        settlementInput, observation
+      );
+      forgetDetachedSettlementFailure(settlementInput);
+      return {
+        ok: true,
+        receipt
+      };
+    } catch (error) {
+      const failure = createRateLimitSettlementFailure(
+        settlementInput, observation, error, 1,
+        RATE_LIMIT_SETTLEMENT_MAX_ATTEMPTS
+      );
+      rememberDetachedSettlementFailure(settlementInput, failure);
+      return {
+        ok: false,
+        error: failure.error,
+        failure
+      };
+    }
+  }
 
   function trustedNowMs() {
     const value = currentTime();
@@ -608,29 +731,91 @@ export function createMissionRunLauncher({
         launchInput, { requireClaimed: true }
       );
     const preflightStartedAt = currentTime();
-    control.preflightStartedAt = preflightStartedAt;
-    control.preflightRateLimitCycleRevision =
-      preflightCurrent.rateLimitCycleRevision;
     if (typeof adapter.preflight === 'function') {
       try {
-        await awaitControlled(
+        const adapterObservation = await awaitControlled(
           control,
-          () => adapter.preflight({
-            runId: run.id,
-            projectId: trusted.projectId,
-            missionId: trusted.missionId,
-            provider: run.provider,
-            model: run.model,
-            workspaceMode: run.workspaceMode,
-            workspacePath,
-            budget: structuredClone(budget),
-            permissionScope: structuredClone(permissionScope),
-            timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
-          }),
+          async () => {
+            assertControlUsable(control, 'adapter-preflight');
+            // Associate the stable actual-call identity immediately before
+            // entering Adapter code. It grants no launch authority and cannot
+            // be reconstructed by an authority or scope that did not call
+            // this Adapter boundary.
+            const observation = createProviderRateLimitObservation({
+              invocationId: randomUUID(),
+              projectId: trusted.projectId,
+              missionId: trusted.missionId,
+              actor: trusted.actor,
+              runId: run.id,
+              expectedGeneration: request.expectedGeneration,
+              idempotencyKey: launchInput.idempotencyKey,
+              provider: run.provider,
+              planId: run.planId,
+              taskId: run.taskId,
+              attempt: run.attempt,
+              cycleRevision: preflightCurrent.rateLimitCycleRevision,
+              startedAt: preflightStartedAt,
+              policy: normalizedRateLimitPolicy
+            });
+            const settlementInput = {
+              ...launchInput,
+              preflightStartedAt,
+              preflightRateLimitCycleRevision:
+                preflightCurrent.rateLimitCycleRevision,
+              baseDelaySeconds:
+                normalizedRateLimitPolicy.baseDelaySeconds,
+              maxDelaySeconds:
+                normalizedRateLimitPolicy.maxDelaySeconds,
+              maxAttempts: normalizedRateLimitPolicy.maxAttempts,
+              failureCode: 'RATE_LIMITED',
+              failureSummary: null
+            };
+            try {
+              await adapter.preflight({
+                runId: run.id,
+                projectId: trusted.projectId,
+                missionId: trusted.missionId,
+                provider: run.provider,
+                model: run.model,
+                workspaceMode: run.workspaceMode,
+                workspacePath,
+                budget: structuredClone(budget),
+                permissionScope: structuredClone(permissionScope),
+                timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
+              });
+              return { rateLimited: false };
+            } catch (error) {
+              if (error?.code !== 'RATE_LIMITED') {
+                if (!['SCHEDULER_DISPATCH_STOPPED',
+                  'ADAPTER_PREFLIGHT_TIMEOUT',
+                  'ADAPTER_LAUNCH_TIMEOUT'].includes(error?.code)) {
+                  control.preflightFailureSource = 'adapter';
+                }
+                throw error;
+              }
+              settlementInput.failureSummary =
+                safeErrorMessage(error).message;
+              return {
+                rateLimited: true,
+                adapterError: error,
+                settlement: settleAdmittedRateLimit(
+                  settlementInput, observation
+                )
+              };
+            }
+          },
           'adapter-preflight'
         );
+        if (adapterObservation.rateLimited) {
+          if (!adapterObservation.settlement.ok) {
+            throw adapterObservation.settlement.error;
+          }
+          const limitError = adapterObservation.adapterError;
+          limitError.providerRateLimitSettlement =
+            adapterObservation.settlement.receipt;
+          throw limitError;
+        }
       } catch (error) {
-        control.preflightFailureSource = 'adapter';
         throw error;
       }
       assertControlUsable(control, 'adapter-preflight');
@@ -940,30 +1125,26 @@ export function createMissionRunLauncher({
         actor: trusted.actor,
         idempotencyKey: request.idempotencyKey
       });
-      const alreadyRateLimited = replay
-        && ['rate-limit-defer', 'rate-limit-requeue']
-          .includes(priorCommand?.operation);
+      if (error?.code === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED') {
+        // The real Adapter result is held by the retry closure on this error.
+        // A later launch request must not be used to disguise the missing
+        // settlement as a fresh Adapter call.
+        throw error;
+      }
       if (error?.code === 'RATE_LIMITED'
-          && initialDispatch?.status === 'claimed'
-          && control.preflightStartedAt
-          && !alreadyRateLimited) {
-        const deferred = repository.deferRateLimitedRun({
-          ...launchInput,
-          preflightStartedAt: control.preflightStartedAt,
-          preflightRateLimitCycleRevision:
-            control.preflightRateLimitCycleRevision,
-          baseDelaySeconds: normalizedRateLimitPolicy.baseDelaySeconds,
-          maxDelaySeconds: normalizedRateLimitPolicy.maxDelaySeconds,
-          maxAttempts: normalizedRateLimitPolicy.maxAttempts,
-          failureCode: error.code,
-          failureSummary: safeErrorMessage(error).message
-        });
+          && error.providerRateLimitSettlement) {
+        const deferred = error.providerRateLimitSettlement;
         // A matching launch receipt created while this Adapter preflight was
         // running is still the public replay result. The just-observed
         // Provider effect has already been settled under an internal
         // idempotency identity and must not be hidden or counted twice.
-        if (replay) return replay;
-        return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
+        const ownRateLimitReceipt = priorCommand?.operation === 'rate-limit-defer'
+          && priorCommand.receipt?.preflightInvocationId
+            === deferred.preflightInvocationId;
+        if (replay && !ownRateLimitReceipt) return replay;
+        return rateLimitLaunchResult(
+          request.runId, deferred, deferred.replayed === true
+        );
       }
       if (replay) return replay;
       if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
@@ -1296,6 +1477,8 @@ export function createMissionRunLauncher({
         credential,
         signal: controller.signal,
         subagents: subagentController,
+        // Assigned only by the final synchronous execution fence below.
+        // Adapter callbacks cannot construct or replace this opaque evidence.
         async onStarted({ runtimeSessionId = null, processId = null }) {
           const receipt = repository.confirmRunStarted({
             ...ids,
@@ -1305,7 +1488,7 @@ export function createMissionRunLauncher({
             idempotencyKey: commandKey('started', plan.run.id, request.expectedGeneration),
             executorSessionId: runtimeSessionId,
             processId
-          });
+          }, executionAdmission);
           activeEntry.started = true;
           activeEntry.processId = processId;
           activeEntry.sessionId = runtimeSessionId;
@@ -1442,6 +1625,7 @@ export function createMissionRunLauncher({
         }
       });
 
+      let executionAdmission = null;
       try {
         // This is the final synchronous fence before entering Adapter code.
         // No await is allowed between these checks and execute(), so a stop,
@@ -1455,6 +1639,7 @@ export function createMissionRunLauncher({
             'Run 已收到取消信号，禁止调用执行器'
           );
         }
+        executionAdmission = repository.admitRunExecution(launchInput);
         control.setPhase('executing');
       } catch (error) {
         return await markUncertain({
@@ -1990,6 +2175,9 @@ export function createMissionRunLauncher({
     if (!run) throw createRuntimeError('RUN_NOT_FOUND', '当前 Mission 下不存在该 Run');
     const dispatch = repository.getRunDispatch({ ...ids, runId });
     const activeEntry = active.get(`${runId}\0${run.leaseGeneration}`);
+    const settlementFailure = detachedRateLimitSettlementFailures.get(
+      `${runId}\0${run.leaseGeneration}`
+    );
     let exitCode = run.exitCode ?? null;
     if (exitCode === null && ['exited', 'closed'].includes(dispatch?.status)) {
       const exitEvents = repository.listRunEventsAfterCursor({
@@ -2058,6 +2246,14 @@ export function createMissionRunLauncher({
         confirmed: cancelConfirmed,
         status: cancelConfirmed ? 'confirmed' : cancelRequested ? 'requested' : 'none'
       },
+      rateLimitSettlementFailure: settlementFailure ? {
+        attempts: settlementFailure.attempts,
+        maximumAttempts: settlementFailure.maximumAttempts,
+        code: settlementFailure.code,
+        message: settlementFailure.message,
+        retryAvailable: Boolean(settlementFailure.retrySettlement)
+          && settlementFailure.attempts < settlementFailure.maximumAttempts
+      } : null,
       failureCode: run.failureCode ?? null,
       verification
     };
