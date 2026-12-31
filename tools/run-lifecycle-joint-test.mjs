@@ -2171,11 +2171,22 @@ async function staleAuthorityAndProfileCase() {
     );
     assert.equal(production.repository.getRunDispatch({
       projectId:production.projectId,missionId:production.mission.id,runId:prepared.runId
-    }).status,'claimed');
+    }).status,'closed');
+    assert.equal(production.repository.getAgentRun({
+      projectId:production.projectId,missionId:production.mission.id,id:prepared.runId
+    }).state,'failed');
     assert.equal(production.repository.listRunEventsAfterCursor({
       projectId:production.projectId,missionId:production.mission.id,runId:prepared.runId,
       type:'run.launch_requested',limit:20
     }).length,0);
+    assert.equal(production.repository.listRunEventsAfterCursor({
+      projectId:production.projectId,missionId:production.mission.id,runId:prepared.runId,
+      type:'run.preflight_failed',limit:20
+    }).length,1);
+    assert.equal(production.repository.listHumanDecisions({
+      projectId:production.projectId,missionId:production.mission.id,
+      runId:prepared.runId,status:'pending'
+    }).filter(item => item.context?.kind === 'run_failure_policy').length,1);
   } finally {
     production.cleanup();
   }
@@ -3854,14 +3865,14 @@ async function httpLifecycleAndLegacyIsolationCase() {
       `${base}/runs/${runId}/lifecycle-status`,'GET',undefined,'worker'
     );
     assert.equal(status.status,200);
-    assert.equal(status.body.result.runState,'dispatching');
-    assert.equal(status.body.result.processStatus,'claimed');
+    assert.equal(status.body.result.runState,'failed');
+    assert.equal(status.body.result.processStatus,'closed');
     const cancelled = await httpJson(`${base}/runs/${runId}/commands/cancel`,'POST',{
       expectedVersion:version,expectedGeneration:generation,
       idempotencyKey:'http-owner-cancel'
     },'owner');
-    assert.equal(cancelled.status,200);
-    assert.equal(cancelled.body.result.status,'closed');
+    assert.equal(cancelled.status,409);
+    assert.equal(cancelled.body.error.code,'RUN_ALREADY_TERMINAL');
     const legacyHeartbeat = await httpJson(
       `http://127.0.0.1:${local.port}/api/v1/tasks/${taskA.ticket}/lease/heartbeat`,
       'POST',{ expected_version:taskA.version,expected_lease_generation:0 },'worker'

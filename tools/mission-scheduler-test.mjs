@@ -821,7 +821,8 @@ async function createProviderBQueuedRun(setup, {
   }),
   suffix = 'provider_b',
   prefix = 'FBPROV',
-  workstreamKeys = ['A']
+  workstreamKeys = ['A'],
+  missionBudget = null
 } = {}) {
   const runtimeMatrix = createFixtureRuntimeMatrix({
     identity,
@@ -893,7 +894,7 @@ async function createProviderBQueuedRun(setup, {
     baseCommit: 'b'.repeat(40),
     leadAgentId: planner.id,
     concurrencyLimit: Math.max(1, Math.min(3, workstreamKeys.length)),
-    budget: {
+    budget: missionBudget || {
       tokens: 100000,
       cost_micros: 100000,
       wall_time_seconds: 1800,
@@ -4625,6 +4626,26 @@ async function r3BudgetIsRecheckedAtEveryLaunchBoundary() {
       }
       const prepared = await setup.prepareRun(second);
       await setup.enqueueRun(second, prepared.version);
+      if (phase === 'early') {
+        const rejected = await capturedRejection(() => setup.claimRun(second));
+        assert.equal(rejected?.code, 'BUDGET_EXHAUSTED');
+        assert.equal(rejected.details?.scope, 'mission');
+        assert.equal(rejected.details?.budget, 'tokens');
+        assert.equal(rejected.details?.used, 100000);
+        const replay = await capturedRejection(() => setup.claimRun(second));
+        assert.equal(replay?.code, 'BUDGET_EXHAUSTED');
+        assert.equal(row(setup, `SELECT status FROM run_dispatches
+          WHERE run_id=?`, second.runId).status, 'queued');
+        assert.equal(row(setup, `SELECT lease_generation FROM agent_runs
+          WHERE id=?`, second.runId).lease_generation, 0);
+        const after = providerRateLimitLaunchSnapshot(setup, second.runId);
+        assert.equal(after.permits, 0);
+        assert.equal(after.executions, 0);
+        assert.equal(after.children, 0);
+        assert.equal(after.usage, 100000);
+        assert.equal(touched, 0);
+        continue;
+      }
       const claimed = await setup.claimRun(second);
       const before = providerRateLimitLaunchSnapshot(setup, second.runId);
       if (phase === 'normal') {
@@ -4646,7 +4667,7 @@ async function r3BudgetIsRecheckedAtEveryLaunchBoundary() {
         assert.equal(after.children, before.children);
         assert.equal(after.permits, 0);
         assert.equal(after.status, 'claimed');
-        assert.equal(touched, phase === 'early' ? 0 : 1);
+        assert.equal(touched, 1);
         assert.equal(after.usage, 100000);
         const direct = capturedError(() => setup.repository.beginRunLaunch({
           projectId: setup.projectId,
@@ -4662,6 +4683,106 @@ async function r3BudgetIsRecheckedAtEveryLaunchBoundary() {
         assert.equal(row(setup, `SELECT status FROM run_dispatches
           WHERE run_id=?`, second.runId).status, 'claimed');
       }
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'scheduler-r3-02-tokens-after-claim',
+      workstreamKeys: ['A', 'B'],
+      memory: true
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'tokens-after-claim-a' }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'tokens-after-claim-b' }
+      );
+      await claimR4QueuedRun(setup, runB);
+      const worker = {
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runB.runId,
+        actor: 'worker',
+        expectedGeneration: 1
+      };
+      setup.repository.beginRunLaunch({
+        ...worker, idempotencyKey: 'r3-02-tokens-after-claim-begin'
+      });
+      setup.repository.confirmRunStarted({
+        ...worker,
+        executorSessionId: 'r3-02-tokens-after-claim-session',
+        processId: null,
+        idempotencyKey: 'r3-02-tokens-after-claim-start'
+      });
+      setup.repository.appendWorkerEvent({
+        ...worker,
+        event: {
+          id: 'r3-02-tokens-after-claim-b-meter-4999',
+          type: 'run.usage',
+          summary: 'R3 tokens before lawful claim',
+          payload: {
+            usage: {
+              tokens: 4999, cost_micros: 0,
+              wall_time_seconds: 1, turns: 1
+            }
+          }
+        }
+      });
+      const claimed = await claimR4QueuedRun(setup, runA);
+      setup.repository.appendWorkerEvent({
+        ...worker,
+        event: {
+          id: 'r3-02-tokens-after-claim-b-meter-5000',
+          type: 'run.usage',
+          summary: 'R3 tokens after lawful claim',
+          payload: {
+            usage: {
+              tokens: 5000, cost_micros: 0,
+              wall_time_seconds: 1, turns: 1
+            }
+          }
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        currentTime: () => setup.testClock.readIso()
+      });
+      const rejected = await capturedRejection(() => launcher.launch(
+        createTrustedMissionRunContext({
+          actor: 'worker',
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          role: 'worker',
+          actions: ['launch']
+        }),
+        {
+          runId: runA.runId,
+          expectedGeneration: claimed.generation,
+          idempotencyKey: 'r3-02-tokens-after-claim-launch'
+        }
+      ));
+      assert.equal(rejected?.code, 'BUDGET_EXHAUSTED');
+      assert.equal(rejected.details?.scope, 'mission');
+      assert.equal(rejected.details?.budget, 'tokens');
+      assert.equal(rejected.details?.used, 5000);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 0);
+      const direct = capturedError(() => setup.repository.beginRunLaunch({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runA.runId,
+        actor: 'worker',
+        expectedGeneration: claimed.generation,
+        idempotencyKey: 'r3-02-tokens-after-claim-direct'
+      }));
+      assert.equal(direct?.code, 'BUDGET_EXHAUSTED');
     } finally {
       await setup.cleanup();
     }
@@ -4858,16 +4979,135 @@ async function r3BudgetIsRecheckedAtEveryLaunchBoundary() {
       });
       const prepared = await setup.prepareRun(second);
       await setup.enqueueRun(second, prepared.version);
-      const claimed = await setup.claimRun(second);
-      const rejected = await capturedRejection(
-        () => setup.launchRun(second, claimed.generation)
-      );
+      const rejected = await capturedRejection(() => setup.claimRun(second));
       assert.equal(rejected?.code, 'BUDGET_EXHAUSTED');
       assert.equal(rejected.details?.scope, 'mission');
       assert.equal(rejected.details?.budget, 'turns');
       assert.equal(rejected.details?.used, 3);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, second.runId).status, 'queued');
+      assert.equal(row(setup, `SELECT lease_generation FROM agent_runs
+        WHERE id=?`, second.runId).lease_generation, 0);
       assert.equal(touched, 0);
       assert.equal(setup.adapterCounter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  // The same Mission-budget boundary after a lawful claim is exercised in a
+  // lightweight file-SQLite fixture so the real Git boundary above remains
+  // unchanged without adding another expensive worktree setup to S46.
+  {
+    const setup = createR4LightFixture({
+      name: 'scheduler-r3-02-turns-after-claim',
+      memory: true,
+      workstreamKeys: ['A', 'B'],
+      missionBudget: {
+        tokens: 100000,
+        cost_micros: 100000,
+        wall_time_seconds: 1800,
+        turns: 3
+      },
+      workstreamOverrides: {
+        A: {
+          budget: {
+            tokens: 1000,
+            cost_micros: 1000,
+            wall_time_seconds: 60,
+            turns: 2
+          }
+        },
+        B: {
+          budget: {
+            tokens: 1000,
+            cost_micros: 1000,
+            wall_time_seconds: 60,
+            turns: 1
+          }
+        }
+      }
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'turns-after-claim-a' }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'turns-after-claim-b' }
+      );
+      await claimR4QueuedRun(setup, runB);
+      const worker = {
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runB.runId,
+        actor: 'worker',
+        expectedGeneration: 1
+      };
+      setup.repository.beginRunLaunch({
+        ...worker, idempotencyKey: 'r3-02-turns-after-claim-begin'
+      });
+      setup.repository.confirmRunStarted({
+        ...worker,
+        executorSessionId: 'r3-02-turns-after-claim-session',
+        processId: null,
+        idempotencyKey: 'r3-02-turns-after-claim-start'
+      });
+      setup.repository.appendWorkerEvent({
+        ...worker,
+        event: {
+          id: 'r3-02-turns-after-claim-b-meter-2',
+          type: 'run.usage',
+          summary: 'R3 turns before candidate claim',
+          payload: {
+            usage: {
+              tokens: 1, cost_micros: 0,
+              wall_time_seconds: 1, turns: 2
+            }
+          }
+        }
+      });
+      const claimed = await claimR4QueuedRun(setup, runA);
+      setup.repository.appendWorkerEvent({
+        ...worker,
+        event: {
+          id: 'r3-02-turns-after-claim-b-meter-3',
+          type: 'run.usage',
+          summary: 'R3 turns after lawful claim',
+          payload: {
+            usage: {
+              tokens: 1, cost_micros: 0,
+              wall_time_seconds: 1, turns: 3
+            }
+          }
+        }
+      });
+      const launcher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        currentTime: () => setup.testClock.readIso()
+      });
+      const rejected = await capturedRejection(() => launcher.launch(
+        createTrustedMissionRunContext({
+          actor: 'worker',
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          role: 'worker',
+          actions: ['launch']
+        }),
+        {
+          runId: runA.runId,
+          expectedGeneration: claimed.generation,
+          idempotencyKey: 'r3-02-turns-after-claim-launch'
+        }
+      ));
+      assert.equal(rejected?.code, 'BUDGET_EXHAUSTED');
+      assert.equal(rejected.details?.scope, 'mission');
+      assert.equal(rejected.details?.budget, 'turns');
+      assert.equal(rejected.details?.used, 3);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 0);
     } finally {
       await setup.cleanup();
     }
@@ -5571,7 +5811,10 @@ async function r3ClaimedLauncherConsumesRecoveryAtProviderBoundary() {
 }
 
 function createR4LightFixture({
-  name, withThird = false, credential = false, workstreamKeys = null
+  name, withThird = false, credential = false, workstreamKeys = null,
+  workstreamOverrides = {}, concurrencyLimit = null, maxParallel = null,
+  workerBudget = null, missionBudget = null, workerExecutionPolicy = null,
+  memory = null
 }) {
   const keys = workstreamKeys || [
     'A',
@@ -5579,15 +5822,22 @@ function createR4LightFixture({
     ...(withThird ? ['C'] : [])
   ];
   const root = mkdtempSync(path.join(tmpdir(), `minimap-${name}-`));
-  const databaseFile = path.join(root, 'minimap.db');
+  const useMemory = memory === null ? name.startsWith('r7-') : memory === true;
+  const databaseFile = useMemory ? ':memory:' : path.join(root, 'minimap.db');
   const setup = createRunFixture({
     name,
     directory: root,
     databaseFile,
-    workstreams: fixture => keys.map(key =>
-      lifecycleWorkstream(fixture, key)),
-    concurrencyLimit: Math.min(3, Math.max(1, keys.length)),
-    maxParallel: Math.min(3, Math.max(1, keys.length)),
+    workstreams: fixture => keys.map(key => lifecycleWorkstream(
+      fixture, key,
+      typeof workstreamOverrides === 'function'
+        ? workstreamOverrides(key) : workstreamOverrides[key] || {}
+    )),
+    concurrencyLimit: concurrencyLimit ?? Math.min(3, Math.max(1, keys.length)),
+    maxParallel: maxParallel ?? Math.min(3, Math.max(1, keys.length)),
+    ...(workerBudget ? { workerBudget } : {}),
+    ...(missionBudget ? { missionBudget } : {}),
+    ...(workerExecutionPolicy ? { workerExecutionPolicy } : {}),
     ...(credential ? {
       workerCredentialRef: 'env:FIXTURE_ONLY'
     } : {})
@@ -9019,7 +9269,9 @@ async function r6RateLimitRecoveryBindsEffectiveWaitingTransitions() {
         }
       );
       assert.equal(injected, true);
-      assert.notEqual(outcome.dispatchStatus, 'uncertain');
+      assert.notEqual(
+        outcome.dispatchStatus, 'uncertain', JSON.stringify(outcome)
+      );
       assert.equal(counter.observations.length, 1);
       assert.equal(providerRateLimitSnapshot(setup).length, 2);
       const cleared = providerRateLimitSnapshot(setup).at(-1);
@@ -9262,6 +9514,2767 @@ async function r6SupervisorRetriesObservedSettlementWithoutAdapterReplay() {
   console.log('ok: R6 automatic scheduling retries an observed settlement up to its bound and fails explicitly when persistent');
 }
 
+function r7WorkerContext(setup, actions = ['claim-run', 'launch', 'status']) {
+  return createTrustedMissionRunContext({
+    actor: 'worker',
+    projectId: setup.projectId,
+    missionId: setup.missionId,
+    role: 'worker',
+    actions
+  });
+}
+
+function r7Launcher(setup, {
+  repository = setup.repository,
+  adapters = [],
+  credentialStore = null,
+  integrationManager = null,
+  rateLimitPolicy = {
+    baseDelaySeconds: 1,
+    maxDelaySeconds: 1,
+    maxAttempts: 1
+  },
+  currentTime = () => setup.testClock.readIso()
+} = {}) {
+  return createMissionRunLauncher({
+    repository,
+    runtimeMatrix: setup.runtimeMatrix,
+    adapters,
+    credentialStore,
+    integrationManager,
+    currentTime,
+    rateLimitPolicy
+  });
+}
+
+function r7LightWorktreeManager(setup) {
+  return {
+    getManagedByRun() { return null; },
+    async assertMissionRepositoryAuthorized() { return true; },
+    assertMissionRepositoryAuthorizationSync() {},
+    async prepareRunWorkspace(input) {
+      const directory = path.join(setup.root, 'r7-managed', input.runId);
+      mkdirSync(directory, { recursive: true });
+      const branch = `r7/${input.runId}`;
+      const bound = setup.repository.bindRunWorkspaceCommand({
+        projectId: input.projectId,
+        missionId: input.missionId,
+        actor: input.actor,
+        runId: input.runId,
+        expectedVersion: input.expectedVersion,
+        worktreePath: directory,
+        branch,
+        baseCommit: setup.mission.baseCommit,
+        idempotencyKey: input.idempotencyKey
+      });
+      return {
+        runId: input.runId,
+        workspaceId: `r7-workspace-${input.runId}`,
+        operationId: `r7-operation-${input.runId}`,
+        worktreePath: directory,
+        branch,
+        baseCommit: setup.mission.baseCommit,
+        version: bound.version,
+        directoryIdentity: {
+          dev: 'r7-fixture', ino: 1, mode: '16822', birthtimeNs: '1'
+        },
+        gitAdminIdentity: {
+          dev: 'r7-fixture', ino: 2, mode: '16822', birthtimeNs: '1'
+        },
+        evidenceDigest: '0'.repeat(64)
+      };
+    },
+    async verifyRunWorkspace(input) {
+      const run = setup.repository.getAgentRun({
+        projectId: input.projectId,
+        missionId: input.missionId,
+        id: input.runId
+      });
+      if (!run?.worktreePath) {
+        throw createRuntimeError(
+          'WORKTREE_BINDING_MISSING', 'R7 lightweight workspace is not bound'
+        );
+      }
+      return {
+        valid: true,
+        managed: true,
+        path: run.worktreePath,
+        identity: {
+          dev: 'r7-fixture', ino: 1, mode: '16822', birthtimeNs: '1'
+        }
+      };
+    },
+    async recordRunSnapshot() { return null; }
+  };
+}
+
+async function r7BudgetPrecedesSlotsAndProvider() {
+  const configurations = [
+    {
+      label: 'mission-slot',
+      concurrencyLimit: 1,
+      maxParallel: 1,
+      parallelizable: true
+    },
+    {
+      label: 'plan-slot',
+      concurrencyLimit: 2,
+      maxParallel: 1,
+      parallelizable: true
+    },
+    {
+      label: 'serial-slot',
+      concurrencyLimit: 2,
+      maxParallel: 2,
+      parallelizable: false
+    }
+  ];
+  for (const configuration of configurations) {
+    const setup = createR4LightFixture({
+      name: `r7-01-${configuration.label}`,
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: configuration.concurrencyLimit,
+      maxParallel: configuration.maxParallel,
+      workstreamOverrides: {
+        A: {
+          parallelizable: configuration.parallelizable,
+          budget: {
+            tokens: 300,
+            cost_micros: 0,
+            wall_time_seconds: 30,
+            turns: 6
+          }
+        }
+      }
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: `${configuration.label}-a` }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: `${configuration.label}-b` }
+      );
+      const rejected = await capturedRejection(() => claimR4QueuedRun(
+        setup, runA, {
+          actor: 'worker',
+          idempotencyKey: `r7-01-${configuration.label}-claim-a`
+        }
+      ));
+      assert.equal(rejected?.code, 'BUDGET_EXHAUSTED');
+      assert.equal(rejected.details?.scope, 'run');
+      assert.equal(rejected.details?.budget, 'cost_micros');
+      assert.equal(rejected.details?.limit, 0);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'queued');
+      assert.equal(row(setup, `SELECT lease_generation FROM agent_runs
+        WHERE id=?`, runA.runId).lease_generation, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE run_id=? AND operation='claim'`, runA.runId).n, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.lease_claimed'`, runA.runId).n, 0);
+      const claimedB = await claimR4QueuedRun(setup, runB, {
+        actor: 'worker',
+        idempotencyKey: `r7-01-${configuration.label}-claim-b`
+      });
+      assert.equal(claimedB.generation, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runB.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-01-managed-zero-budget',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 1,
+      maxParallel: 1,
+      workstreamOverrides: {
+        A: {
+          budget: {
+            tokens: 300,
+            cost_micros: 0,
+            wall_time_seconds: 30,
+            turns: 6
+          }
+        }
+      }
+    });
+    try {
+      const counter = { calls: 0, observations: [] };
+      const preflights = [];
+      const adapter = createR4Adapter(setup, {
+        counter,
+        onPreflight: ({ runId }) => preflights.push(runId)
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const lightweightManager = r7LightWorktreeManager(setup);
+      const lifecycle = createMissionRunLifecycleService({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        launcher,
+        verifier: setup.verifier,
+        clock: setup.clock,
+        worktreeManager: lightweightManager,
+        integrationManager: null
+      });
+      const scheduler = createMissionScheduler({
+        repository: setup.repository,
+        lifecycle,
+        launcher,
+        clock: setup.clock,
+        actor: 'r7-01-managed-zero-budget'
+      });
+      const scan = await scheduler.scanOnce();
+      await scheduler.waitForIdle();
+      const runs = rows(setup, `SELECT r.id AS runId,r.lease_generation AS generation,
+          d.status AS status,t.workstream_key AS workstream
+        FROM agent_runs r
+        LEFT JOIN run_dispatches d ON d.run_id=r.id
+        JOIN tasks t ON t.id=r.task_id
+        WHERE r.project_id=? AND r.mission_id=?
+        ORDER BY t.workstream_key`, setup.projectId, setup.missionId);
+      const runA = runs.find(item => item.workstream === 'A');
+      const runB = runs.find(item => item.workstream === 'B');
+      assert.ok(runA && runB, JSON.stringify({ runs, scan }));
+      assert.equal(runA.status, 'queued', JSON.stringify({ runs, scan }));
+      assert.equal(runA.generation, 0);
+      assert.equal(runB.status, 'exited');
+      assert.equal(counter.calls, 1);
+      assert.deepEqual(preflights, [runB.runId]);
+      assert.equal(scan.errors.length, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.lease_claimed'`, runA.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-01-combined-guards',
+      workstreamKeys: ['A', 'B', 'C'],
+      concurrencyLimit: 3,
+      maxParallel: 3
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'combined-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'combined-b' }
+      );
+      const runC = await createR4ClaimedRun(
+        setup, setup.taskByKey('C'), { suffix: 'combined-c' }
+      );
+      const worker = {
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runB.runId,
+        actor: 'worker',
+        expectedGeneration: 1
+      };
+      setup.repository.beginRunLaunch({
+        ...worker, idempotencyKey: 'r7-01-combined-begin-b'
+      });
+      setup.repository.confirmRunStarted({
+        ...worker,
+        executorSessionId: 'r7-01-combined-session-b',
+        processId: null,
+        idempotencyKey: 'r7-01-combined-start-b'
+      });
+      const counter = { calls: 0, observations: [] };
+      const preflights = [];
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runC.runId]),
+        onPreflight: ({ runId }) => preflights.push(runId)
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const limited = await launcher.launch(r7WorkerContext(setup), {
+        runId: runC.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-01-combined-limit-c'
+      });
+      assert.equal(limited.rateLimited, true);
+      assert.equal(limited.dispatchStatus, 'queued');
+      const exhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(exhausted.status, 'exhausted');
+      assert.equal(exhausted.revision, 1);
+      setup.repository.appendWorkerEvent({
+        ...worker,
+        event: {
+          id: 'r7-01-combined-mission-meter',
+          type: 'run.usage',
+          summary: 'R7 combined mission budget meter',
+          payload: {
+            usage: {
+              tokens: 5000,
+              cost_micros: 0,
+              wall_time_seconds: 1,
+              turns: 1
+            }
+          }
+        }
+      });
+      const beforeA = row(setup, `SELECT version FROM agent_runs WHERE id=?`,
+        runA.runId).version;
+      const noApproval = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: runA.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-01-combined-a-no-approval'
+        }
+      ));
+      assert.equal(noApproval?.code, 'BUDGET_EXHAUSTED');
+      assert.equal(noApproval.details?.scope, 'mission');
+      assert.equal(noApproval.details?.budget, 'tokens');
+      assert.equal(noApproval.details?.used, 5000);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+      assert.equal(row(setup, `SELECT version FROM agent_runs WHERE id=?`,
+        runA.runId).version, beforeA);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, runA.runId).n, 0);
+      const requeueNoApproval = capturedError(() =>
+        setup.repository.requeueProviderBlockedClaim({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: runA.runId,
+          actor: 'worker',
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-01-requeue-no-approval'
+        })
+      );
+      assert.equal(requeueNoApproval?.code, 'BUDGET_EXHAUSTED');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: exhausted.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: 'r7-01-reject-initial'
+      });
+      const fresh = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runA.runId,
+        key: 'r7-01-fresh-a'
+      });
+      approveProviderRecovery(setup, fresh.id, 'r7-01-approve-a');
+      assert.deepEqual(
+        providerRateLimitDecisions(
+          setup.database, exhausted, setup.testClock.readIso()
+        ).effective.map(item => item.id),
+        [fresh.id]
+      );
+
+      const approvedRejected = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: runA.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-01-combined-a-approved'
+        }
+      ));
+      assert.equal(approvedRejected?.code, 'BUDGET_EXHAUSTED');
+      const requeueApproved = capturedError(() =>
+        setup.repository.requeueProviderBlockedClaim({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: runA.runId,
+          actor: 'worker',
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-01-requeue-approved'
+        })
+      );
+      assert.equal(requeueApproved?.code, 'BUDGET_EXHAUSTED');
+      const current = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(current.status, 'exhausted');
+      assert.equal(current.revision, 1);
+      assert.deepEqual(
+        providerRateLimitDecisions(
+          setup.database, current, setup.testClock.readIso()
+        ).effective.map(item => item.id),
+        [fresh.id]
+      );
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 0);
+      assert.equal(counter.calls, 0);
+      assert.deepEqual(preflights, [runC.runId]);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R7-01 hard budgets reject before taking slots, preserve legal peers, and outrank Provider-only requeues');
+}
+
+async function r7ProviderDispositionChainAndRecovery() {
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-02-chain',
+      memory: false,
+      workstreamKeys: ['A', 'B', 'C'],
+      concurrencyLimit: 3,
+      maxParallel: 3
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'chain-a' }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'chain-b' }
+      );
+      const runC = await createR4QueuedRun(
+        setup, setup.taskByKey('C'), { suffix: 'chain-c' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([runA.runId])
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const limited = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-02-chain-limit-a'
+      });
+      assert.equal(limited.rateLimited, true);
+      const exhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(exhausted.status, 'exhausted');
+      assert.equal(exhausted.revision, 1);
+      const initialId = exhausted.decisionId;
+      const initialDecision = setup.repository.getHumanDecision({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        id: initialId
+      });
+      assert.equal(initialDecision.context.predecessorDecisionId, null);
+
+      const duplicate = capturedError(() => createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runB.runId,
+        key: 'r7-02-chain-duplicate'
+      }));
+      assert.equal(duplicate?.code, 'PROVIDER_RATE_LIMIT_DECISION_ACTIVE');
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: initialId,
+        outcome: 'cancelled',
+        idempotencyKey: 'r7-02-cancel-initial'
+      });
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).status, 'exhausted');
+      assert.deepEqual(providerRecoveryView(setup).pendingIds, []);
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, []);
+
+      const fresh1 = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runB.runId,
+        key: 'r7-02-chain-fresh-1'
+      });
+      assert.equal(fresh1.context.predecessorDecisionId, initialId);
+      approveProviderRecovery(setup, fresh1.id, 'r7-02-chain-approve-1');
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, [fresh1.id]);
+      const already = capturedError(() => createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runC.runId,
+        key: 'r7-02-chain-already'
+      }));
+      assert.equal(
+        already?.code, 'PROVIDER_RATE_LIMIT_RECOVERY_ALREADY_AUTHORIZED'
+      );
+
+      await cancelProviderQueuedRun(
+        setup, setup, runB.runId, 'r7-02-chain-lost-b'
+      );
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, []);
+      const fresh2 = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runC.runId,
+        key: 'r7-02-chain-fresh-2'
+      });
+      assert.equal(fresh2.context.predecessorDecisionId, fresh1.id);
+      assert.deepEqual(providerRecoveryView(setup).pendingIds, [fresh2.id]);
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, []);
+      approveProviderRecovery(setup, fresh2.id, 'r7-02-chain-approve-2');
+
+      const reopened = new DatabaseSync(setup.databaseFile);
+      try {
+        const reopenedRepository = createRepository({
+          database: reopened,
+          clock: setup.clock,
+          runtimeMatrix: setup.runtimeMatrix
+        });
+        const view = reopenedRepository.listMissionProviderRateLimits({
+          projectId: setup.projectId,
+          missionId: setup.missionId
+        })[0];
+        assert.equal(view.decisionId, fresh2.id);
+        assert.equal(view.currentDispositionDecisionId, fresh2.id);
+        assert.equal(view.temporarilyBlockedDecisionId, null);
+        assert.deepEqual(view.pendingDecisionIds, []);
+        assert.deepEqual(view.effectiveDecisionIds, [fresh2.id]);
+      } finally {
+        reopened.close();
+      }
+
+      const consumer = await createProviderBQueuedRun(setup, {
+        identity: setup.identity,
+        suffix: 'r7_02_consumer',
+        prefix: 'R7CON'
+      });
+      const consumed = await claimProviderQueuedRun(
+        consumer, consumer.runId, 'r7-02-cross-project'
+      );
+      assert.equal(consumed.generation, 1);
+      const cleared = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(cleared.status, 'cleared');
+      assert.equal(cleared.revision, 2);
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, []);
+      const replay = await claimProviderQueuedRun(
+        consumer, consumer.runId, 'r7-02-cross-project'
+      );
+      assert.equal(replay.replayed, true);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).revision, 2);
+      const local = setup.repository.listMissionProviderRateLimits({
+        projectId: setup.projectId,
+        missionId: setup.missionId
+      })[0];
+      assert.equal(local.decisionId, null);
+      assert.equal(local.currentDispositionDecisionId, null);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-02-rollback', workstreamKeys: ['A']
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'rollback-a' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([runA.runId])
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-02-rollback-limit'
+      });
+      const exhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: exhausted.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: 'r7-02-rollback-reject-initial'
+      });
+      const peer = await createProviderBQueuedRun(setup, {
+        identity: setup.identity,
+        suffix: 'r7_02_rollback_peer',
+        prefix: 'R7ROL'
+      });
+      const second = createProviderRecoveryRequest(peer, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: peer.runId,
+        key: 'r7-02-rollback-second'
+      });
+      assert.equal(
+        second.context.predecessorDecisionId, exhausted.decisionId
+      );
+      approveProviderRecovery(peer, second.id, 'r7-02-rollback-approve-second');
+      await cancelProviderQueuedRun(
+        setup, peer, peer.runId, 'r7-02-rollback-lost-second'
+      );
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, []);
+
+      setup.database.exec(`
+        CREATE TABLE r7_02_fail(id TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER r7_02_fail_decision AFTER INSERT ON human_decisions
+        WHEN NEW.type='clarification'
+        BEGIN INSERT INTO r7_02_fail VALUES ('missing'); END;
+      `);
+      assert.throws(() => createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runA.runId,
+        key: 'r7-02-rollback-third'
+      }), /FOREIGN KEY|constraint/);
+      const afterFailure = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(afterFailure.status, 'exhausted');
+      assert.equal(afterFailure.revision, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM human_decisions
+        WHERE type='clarification' AND project_id IN (?,?)
+          AND json_extract(context_json,'$.kind') IN
+            ('provider_rate_limit_exhausted','provider_rate_limit_reauthorization')`,
+      setup.projectId, peer.projectId).n, 2);
+      const afterFailureView = setup.repository.listMissionProviderRateLimits({
+        projectId: setup.projectId, missionId: setup.missionId
+      })[0];
+      assert.equal(afterFailureView.currentDispositionDecisionId, second.id);
+      assert.equal(afterFailureView.decisionId, null);
+      assert.equal(afterFailureView.canRequestRecovery, true);
+
+      setup.database.exec(`
+        DROP TRIGGER r7_02_fail_decision;
+        DROP TABLE r7_02_fail;
+      `);
+      const third = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runA.runId,
+        key: 'r7-02-rollback-third'
+      });
+      assert.equal(third.context.predecessorDecisionId, second.id);
+      const replay = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: runA.runId,
+        key: 'r7-02-rollback-third'
+      });
+      assert.equal(replay.id, third.id);
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: third.id,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: 'r7-02-rollback-reject-third'
+      });
+      assert.deepEqual(providerRecoveryView(setup).pendingIds, []);
+      assert.deepEqual(providerRecoveryView(setup).effectiveIds, []);
+      assert.equal(setup.repository.listMissionProviderRateLimits({
+        projectId: setup.projectId, missionId: setup.missionId
+      })[0].currentDispositionDecisionId, third.id);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-02-resume', workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2, maxParallel: 2
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'resume-a' }
+      );
+      await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'resume-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([runA.runId])
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-02-resume-limit'
+      });
+      const initialId = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).decisionId;
+      setup.governance.blockMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'linked provider decision',
+        blockerType: 'human_decision',
+        decisionId: initialId,
+        idempotencyKey: 'r7-02-resume-block-linked'
+      });
+      const blocked = capturedError(() => setup.governance.resumeMission(
+        setup.context, {
+          missionId: setup.missionId,
+          reason: 'try resume',
+          idempotencyKey: 'r7-02-resume-blocked'
+        }
+      ));
+      assert.equal(blocked?.code, 'MISSION_BLOCKER_PENDING');
+      for (const outcome of ['approved', 'rejected']) {
+        const stale = capturedError(() => setup.governance.resolveHumanDecision(
+          setup.context, {
+            missionId: setup.missionId,
+            decisionId: initialId,
+            outcome,
+            resolution: { action: outcome === 'approved' ? 'retry' : 'abort' },
+            idempotencyKey: `r7-02-stale-${outcome}`
+          }
+        ));
+        assert.equal(stale?.code, 'RATE_LIMIT_DECISION_STALE');
+      }
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: initialId,
+        outcome: 'cancelled',
+        idempotencyKey: 'r7-02-resume-cancel-linked'
+      });
+      const resumed = setup.governance.resumeMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'linked decision closed',
+        idempotencyKey: 'r7-02-resume-after-cancel'
+      });
+      assert.equal(resumed.mission.state, 'running');
+
+      const expiring = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: 1,
+        runId: runA.runId,
+        key: 'r7-02-expiring',
+        expiresAt: new Date(
+          Date.parse(setup.testClock.readIso()) + 1000
+        ).toISOString()
+      });
+      setup.testClock.advance(1000);
+      const current = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: 1,
+        runId: runA.runId,
+        key: 'r7-02-after-expiry'
+      });
+      assert.equal(current.context.predecessorDecisionId, expiring.id);
+      approveProviderRecovery(setup, current.id, 'r7-02-approve-after-expiry');
+      const reclaimed = await claimR4QueuedRun(setup, runA, {
+        actor: 'worker', idempotencyKey: 'r7-02-claim-after-expiry'
+      });
+      assert.equal(reclaimed.generation, 2);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).status, 'cleared');
+
+      setup.governance.blockMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'external recovery',
+        blockerType: 'external_dependency',
+        idempotencyKey: 'r7-02-block-external-stale'
+      });
+      const externalResume = setup.governance.resumeMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'dependency restored',
+        evidence: { ticket: 'restored' },
+        idempotencyKey: 'r7-02-resume-external-stale'
+      });
+      assert.equal(externalResume.mission.state, 'running');
+      assert.equal(row(setup, `SELECT status FROM human_decisions WHERE id=?`,
+        expiring.id).status, 'pending');
+
+      const ordinary = setup.governance.createHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        type: 'clarification',
+        title: 'Ordinary pending decision',
+        question: 'Continue?',
+        options: ['yes', 'no'],
+        riskLevel: 'low',
+        idempotencyKey: 'r7-02-ordinary'
+      });
+      setup.governance.blockMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'ordinary decision',
+        blockerType: 'human_decision',
+        decisionId: ordinary.id,
+        idempotencyKey: 'r7-02-block-ordinary'
+      });
+      const stillBlocked = capturedError(() => setup.governance.resumeMission(
+        setup.context, {
+          missionId: setup.missionId,
+          reason: 'ordinary still pending',
+          idempotencyKey: 'r7-02-resume-ordinary-blocked'
+        }
+      ));
+      assert.equal(stillBlocked?.code, 'MISSION_BLOCKER_PENDING');
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: ordinary.id,
+        outcome: 'rejected',
+        resolution: { reason: 'stop' },
+        idempotencyKey: 'r7-02-reject-ordinary'
+      });
+      const finalResume = setup.governance.resumeMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'ordinary decision handled',
+        idempotencyKey: 'r7-02-resume-final'
+      });
+      assert.equal(finalResume.mission.state, 'running');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-02-legacy-order', workstreamKeys: ['A']
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'legacy-order-a' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([runA.runId])
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-02-legacy-limit'
+      });
+      const state = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      const legacyId = 'decision_r7_02_legacy_unordered';
+      const legacyTask = row(setup, `SELECT id,source_plan_id AS planId
+        FROM tasks WHERE project_id=? AND mission_id=? AND workstream_key='A'`,
+      setup.projectId, setup.missionId);
+      setup.database.prepare(`INSERT INTO human_decisions
+        (id,project_id,mission_id,plan_id,task_id,run_id,type,status,title,question,
+         context_json,options_json,risk_level,requested_by,requested_at,expires_at,
+         resolution_json,resolved_by,resolved_at)
+        VALUES (?,?,?,?,?,?,'clarification','pending',?,?,?,?,'low',?,?,NULL,NULL,NULL,NULL)`)
+        .run(
+          legacyId, setup.projectId, setup.missionId,
+          legacyTask.planId, legacyTask.id, runA.runId,
+          'Legacy unordered recovery', 'No predecessor',
+          JSON.stringify({
+            kind: 'provider_rate_limit_reauthorization',
+            provider: setup.identity.provider,
+            rateLimitRevision: state.revision,
+            runId: runA.runId,
+            attempt: 1,
+            generation: 1,
+            waitingStateSequence: 0,
+            waitingStateEventId: null,
+            waitingStateEventType: null
+          }),
+          JSON.stringify([
+            { action: 'retry', label: 'Retry' },
+            { action: 'abort', label: 'Abort' }
+          ]),
+          'owner', setup.testClock.readIso()
+        );
+      const decisions = providerRateLimitDecisions(
+        setup.database, state, setup.testClock.readIso()
+      );
+      assert.equal(
+        decisions.conflict, 'provider_rate_limit_disposition_order_missing'
+      );
+      const rejected = await capturedRejection(() => claimR4QueuedRun(
+        setup, runA, {
+          actor: 'worker', idempotencyKey: 'r7-02-legacy-claim'
+        }
+      ));
+      assert.equal(rejected?.code, 'PROVIDER_RATE_LIMIT_STATE_CONFLICT');
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).status, 'exhausted');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  for (const binding of ['self', 'other']) {
+    const setup = createR4LightFixture({
+      name: `r7-02-requeue-view-${binding}`,
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `requeue-${binding}-a` }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `requeue-${binding}-b` }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([runB.runId])
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const seeded = await launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r7-02-requeue-seed-${binding}`
+      });
+      assert.equal(seeded.rateLimited, true);
+      const exhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: exhausted.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: `r7-02-requeue-reject-seed-${binding}`
+      });
+      const target = binding === 'self' ? runA : runB;
+      const fresh = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: target.runId,
+        key: `r7-02-requeue-fresh-${binding}`
+      });
+      const result = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r7-02-requeue-a-${binding}`
+      });
+      assert.equal(result.rateLimited, true);
+      assert.equal(result.dispatchStatus, 'queued');
+      assert.equal(
+        result.decisionId,
+        binding === 'self' ? null : fresh.id
+      );
+      const view = setup.repository.listMissionProviderRateLimits({
+        projectId: setup.projectId,
+        missionId: setup.missionId
+      })[0];
+      assert.equal(view.currentDispositionDecisionId, fresh.id);
+      assert.equal(view.decisionId, binding === 'self' ? null : fresh.id);
+      assert.deepEqual(
+        providerRateLimitDecisions(
+          setup.database, exhausted, setup.testClock.readIso()
+        ).pending.map(item => item.id),
+        binding === 'self' ? [] : [fresh.id]
+      );
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R7-02 immutable Provider disposition order remains unique across replacement, rollback, cross-project consumption, and Mission resume');
+}
+
+async function r7AuditIdentityAndFailureBoundaries() {
+  const summaries = [
+    {
+      label: 'normal',
+      error: () => createRuntimeError('RATE_LIMITED', 'ordinary rate limit')
+    },
+    {
+      label: 'zero-length',
+      error: () => Object.assign(new Error(''), { code: 'RATE_LIMITED' })
+    },
+    {
+      label: 'spaces',
+      error: () => Object.assign(new Error('   '), { code: 'RATE_LIMITED' })
+    },
+    {
+      label: '1025',
+      error: () => createRuntimeError('RATE_LIMITED', 'm'.repeat(1025))
+    },
+    {
+      label: '4096',
+      error: () => createRuntimeError('RATE_LIMITED', 'm'.repeat(4096))
+    },
+    {
+      label: 'frozen',
+      error: () => Object.freeze(Object.assign(
+        new Error(' frozen adapter error '), { code: 'RATE_LIMITED' }
+      ))
+    },
+    {
+      label: 'redacted-long',
+      omit: 'abcdefghijklmnopqrstuvwxyz012345',
+      error: () => Object.assign(new Error(
+        'Bearer abcdefghijklmnopqrstuvwxyz0123456789 ' + 'm'.repeat(1100)
+      ), { code: 'RATE_LIMITED' })
+    },
+    {
+      label: 'unicode-boundary',
+      error: () => Object.assign(
+        new Error('x'.repeat(1023) + '\u{1F600}'),
+        { code: 'RATE_LIMITED' }
+      )
+    }
+  ];
+  for (const summary of summaries) {
+    const setup = createR4LightFixture({
+      name: `r7-03-summary-${summary.label}`,
+      workstreamKeys: ['A']
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `summary-${summary.label}` }
+      );
+      const counter = { calls: 0, observations: [] };
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        throw summary.error();
+      };
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const result = await launcher.launch(r7WorkerContext(setup), {
+        runId: run.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r7-03-summary-${summary.label}`
+      });
+      assert.equal(result.rateLimited, true);
+      assert.equal(result.queued, true);
+      assert.equal(preflightCalls, 1);
+      assert.equal(counter.calls, 0);
+      const limit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(limit.status, 'exhausted');
+      assert.equal(limit.revision, 1);
+      assert.equal(limit.failureCount, 1);
+      assert.equal(typeof limit.failureSummary, 'string');
+      assert.ok(limit.failureSummary.trim().length > 0);
+      assert.ok(limit.failureSummary.length <= 1024);
+      assert.equal(limit.failureSummary.isWellFormed(), true);
+      if (summary.omit) {
+        assert.equal(limit.failureSummary.includes(summary.omit), false);
+      }
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE type='scheduler.provider_rate_limit'`).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, run.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const shared = Object.freeze(Object.assign(
+      new Error('shared frozen adapter result'), { code: 'RATE_LIMITED' }
+    ));
+    const invocationIds = [];
+    for (const suffix of ['first', 'second']) {
+      const setup = createR4LightFixture({
+        name: `r7-03-shared-error-${suffix}`, workstreamKeys: ['A']
+      });
+      try {
+        const run = await createR4ClaimedRun(
+          setup, setup.taskByKey('A'), { suffix: `shared-${suffix}` }
+        );
+        const counter = { calls: 0, observations: [] };
+        const adapter = createR4Adapter(setup, { counter });
+        adapter.preflight = () => { throw shared; };
+        const launcher = r7Launcher(setup, { adapters: [adapter] });
+        const key = `r7-03-shared-${suffix}`;
+        const result = await launcher.launch(r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: key
+        });
+        assert.equal(result.rateLimited, true);
+        const stored = setup.repository.getExecutionCommandReceipt({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          actor: 'worker',
+          idempotencyKey: key
+        });
+        invocationIds.push(stored.receipt.preflightInvocationId);
+        assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+          WHERE type='scheduler.provider_rate_limit'`).n, 1);
+      } finally {
+        await setup.cleanup();
+      }
+    }
+    assert.equal(new Set(invocationIds).size, 2);
+    assert.equal(shared.code, 'RATE_LIMITED');
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-03-non-adapter-limit',
+      workstreamKeys: ['A'],
+      credential: true
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'non-adapter-limit' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      const launcher = r7Launcher(setup, {
+        adapters: [adapter],
+        credentialStore: {
+          inspectBinding() {
+            throw createRuntimeError('RATE_LIMITED', 'credential-side limit');
+          },
+          async resolve() { return 'fixture-only-secret'; }
+        }
+      });
+      const failed = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-03-non-adapter-limit'
+        }
+      ));
+      assert.equal(failed?.code, 'RATE_LIMITED');
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ), null);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE type IN ('run.rate_limited','scheduler.provider_rate_limit',
+          'run.provider_rate_limit_observed')`).n, 0);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'claimed');
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  for (const mode of ['direct', 'commit']) {
+    const setup = createR4LightFixture({
+      name: `r7-03-generation-${mode}`,
+      workstreamKeys: ['A']
+    });
+    const admitted = gate();
+    const releaseAdapter = gate();
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `generation-${mode}` }
+      );
+      const counter = { calls: 0, observations: [] };
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        admitted.open();
+        return releaseAdapter.promise.then(() => {
+          throw createRuntimeError('RATE_LIMITED', `generation ${mode}`);
+        });
+      };
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      if (mode === 'commit') {
+        let n = 0;
+        setup.database.function('r7_fail_once', () => Number(++n === 1));
+        setup.database.exec(`
+          CREATE TABLE r7_03_missing(y TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER r7_03_commit AFTER INSERT ON run_events
+          WHEN NEW.type='scheduler.provider_rate_limit' AND r7_fail_once()=1
+          BEGIN INSERT INTO r7_03_missing VALUES ('absent'); END;
+        `);
+      }
+      const launchKey = `r7-03-generation-${mode}`;
+      const first = launcher.launch(r7WorkerContext(setup), {
+        runId: run.runId,
+        expectedGeneration: 1,
+        idempotencyKey: launchKey
+      }).catch(error => error);
+      await withDeadline(admitted.promise, `R7-03 ${mode} adapter entry`, 5000);
+      const released = await releaseClaimed(
+        setup, run.runId, 1, `r7-03-release-${mode}`
+      );
+      assert.equal(released.status, 'queued');
+      const reclaimed = await claimR4QueuedRun(setup, run, {
+        actor: 'worker',
+        idempotencyKey: `r7-03-reclaim-${mode}`
+      });
+      assert.equal(reclaimed.generation, 2);
+      const before = row(setup, `SELECT version,lease_generation
+        FROM agent_runs WHERE id=?`, run.runId);
+      releaseAdapter.open();
+      let outcome = await first;
+      if (outcome?.retrySettlement) outcome = await outcome.retrySettlement();
+      assert.equal(outcome.rateLimited, true);
+      assert.equal(outcome.dispatchStatus, 'claimed');
+      assert.equal(outcome.replayed, false);
+      assert.equal(preflightCalls, 1);
+      const after = row(setup, `SELECT version,lease_generation
+        FROM agent_runs WHERE id=?`, run.runId);
+      assert.deepEqual(after, before);
+      const stored = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: launchKey
+      });
+      assert.equal(stored.operation, 'rate-limit-defer');
+      assert.equal(stored.receipt.requestGeneration, 1);
+      assert.equal(stored.receipt.generation, 2);
+      assert.equal(stored.receipt.observedGeneration, 2);
+      const replay = await launcher.launch(r7WorkerContext(setup), {
+        runId: run.runId,
+        expectedGeneration: 1,
+        idempotencyKey: launchKey
+      });
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.dispatchStatus, 'claimed');
+      const conflict = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 2,
+          idempotencyKey: launchKey
+        }
+      ));
+      assert.equal(conflict?.code, 'IDEMPOTENCY_KEY_CONFLICT');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, run.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-03-frozen-collision',
+      workstreamKeys: ['A', 'B']
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'frozen-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'frozen-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const ready = gate();
+      const resultGate = gate();
+      const frozen = Object.freeze(Object.assign(
+        new Error(' frozen collision '), { code: 'RATE_LIMITED' }
+      ));
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        ready.open();
+        return resultGate.promise.then(() => { throw frozen; });
+      };
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const key = 'r7-03-shared-key';
+      const pending = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: key
+      });
+      await withDeadline(ready.promise, 'R7-03 frozen collision entry', 5000);
+      const release = setup.repository.releaseRunLease({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runB.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        idempotencyKey: key
+      });
+      assert.equal(release.status, 'queued');
+      resultGate.open();
+      const outcome = await pending;
+      assert.equal(outcome.rateLimited, true);
+      assert.equal(outcome.dispatchStatus, 'queued');
+      assert.equal(outcome.replayed, false);
+      assert.equal(preflightCalls, 1);
+      assert.equal(row(setup, `SELECT operation FROM execution_commands
+        WHERE command_key=?`, key).operation, 'release');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE type='scheduler.provider_rate_limit'`).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE type='run.rate_limited' AND run_id=?`, runA.runId).n, 1);
+      const replay = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: key
+      }).catch(error => error);
+      assert.equal(replay?.code, 'IDEMPOTENCY_KEY_CONFLICT');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'queued');
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-03-ordinary-auto',
+      workstreamKeys: ['A', 'B']
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'ordinary-auto-a' }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'ordinary-auto-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const preflights = [];
+      const frozen = Object.freeze(Object.assign(
+        new Error('   '), { code: 'AUTH_FAILED' }
+      ));
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = async ({ runId }) => {
+        preflights.push(runId);
+        if (runId === runA.runId) throw frozen;
+      };
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const scheduler = createMissionScheduler({
+        repository: setup.repository,
+        lifecycle: setup.lifecycle,
+        launcher,
+        clock: setup.clock,
+        actor: 'r7-03-ordinary-auto'
+      });
+      await scheduler.scanOnce();
+      await scheduler.waitForIdle();
+      assert.deepEqual(
+        [...preflights].sort(), [runA.runId, runB.runId].sort()
+      );
+      assert.equal(counter.calls, 1);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT state FROM agent_runs
+        WHERE id=?`, runA.runId).state, 'failed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runA.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.failure_policy_evaluated'`, runA.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM human_decisions
+        WHERE run_id=? AND json_extract(context_json,'$.kind')='run_failure_policy'`,
+      runA.runId).n, 1);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ), null);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'exited');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-03-binding-recovery',
+      workstreamKeys: ['A'],
+      credential: true,
+      workerExecutionPolicy: { max_retries: 1 }
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'binding-recovery' }
+      );
+      let backendAvailable = false;
+      const counter = { calls: 0, observations: [] };
+      const preflights = [];
+      const adapter = createR4Adapter(setup, {
+        counter, onPreflight: ({ runId }) => preflights.push(runId)
+      });
+      const launcher = r7Launcher(setup, {
+        adapters: [adapter],
+        credentialStore: {
+          inspectBinding() {
+            if (!backendAvailable) {
+              throw createRuntimeError(
+                'CREDENTIAL_BACKEND_UNAVAILABLE', 'fixture backend unavailable'
+              );
+            }
+          },
+          async resolve() { return 'fixture-only-secret'; }
+        }
+      });
+      const failed = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-03-binding-initial'
+        }
+      ));
+      assert.equal(failed?.code, 'CREDENTIAL_BACKEND_UNAVAILABLE');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT state FROM agent_runs
+        WHERE id=?`, run.runId).state, 'failed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.failure_policy_evaluated'`, run.runId).n, 1);
+      assert.deepEqual(preflights, []);
+      assert.equal(counter.calls, 0);
+      const decision = setup.repository.listHumanDecisions({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: run.runId,
+        status: 'pending'
+      }).find(item => item.context?.kind === 'run_failure_policy');
+      assert.ok(decision);
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: decision.id,
+        outcome: 'approved',
+        resolution: { action: 'retry' },
+        idempotencyKey: 'r7-03-binding-approve'
+      });
+      const retry = setup.lifecycle.retryRun(retryContextFor(setup), {
+        missionId: setup.missionId,
+        runId: run.runId,
+        expectedGeneration: 1,
+        expectedAttempt: 1,
+        idempotencyKey: 'r7-03-binding-retry'
+      });
+      const manager = createTrustedMissionRunContext({
+        actor: 'r7-03-manager',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'manager',
+        actions: ['bind-workspace', 'enqueue-run']
+      });
+      const workspacePath = path.join(setup.root, 'r7-03-binding-retry');
+      mkdirSync(workspacePath, { recursive: true });
+      const bound = await setup.lifecycle.bindWorkspace(manager, {
+        missionId: setup.missionId,
+        runId: retry.runId,
+        expectedVersion: retry.version,
+        worktreePath: workspacePath,
+        branch: 'r7-03-binding-retry-branch',
+        baseCommit: setup.mission.baseCommit,
+        idempotencyKey: 'r7-03-binding-bind'
+      });
+      await setup.lifecycle.enqueueExecutionRun(manager, {
+        missionId: setup.missionId,
+        runId: retry.runId,
+        expectedVersion: bound.version,
+        idempotencyKey: 'r7-03-binding-enqueue'
+      });
+      const claimed = await claimR4QueuedRun(setup, retry.runId, {
+        actor: 'worker', idempotencyKey: 'r7-03-binding-claim'
+      });
+      backendAvailable = true;
+      const resumed = await launcher.launch(r7WorkerContext(setup), {
+        runId: retry.runId,
+        expectedGeneration: claimed.generation,
+        idempotencyKey: 'r7-03-binding-resumed'
+      });
+      assert.equal(resumed.dispatchStatus, 'exited');
+      assert.deepEqual(preflights, [retry.runId]);
+      assert.equal(counter.calls, 1);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, retry.runId).status, 'exited');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R7-03 audit summaries, per-invocation identity, original-request replay and guarded failure paths remain stable');
+}
+
+async function r7SettlementOwnershipAndBoundedRetry() {
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-04-manual-owner', workstreamKeys: ['A']
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'manual-owner' }
+      );
+      const counter = { calls: 0, observations: [] };
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        throw createRuntimeError('RATE_LIMITED', 'manual owner');
+      };
+      let settlementAttempts = 0;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          settlementAttempts += 1;
+          if (settlementAttempts === 1) {
+            throw new Error('r7-04 manual transient failure');
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const failed = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-04-manual-owner'
+        }
+      ));
+      assert.equal(failed?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED');
+      assert.equal(typeof failed.retrySettlement, 'function');
+      assert.equal(settlementAttempts, 1);
+      const beforeRetry = launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      );
+      assert.equal(beforeRetry.rateLimitSettlementFailures.length, 1);
+      assert.equal(beforeRetry.rateLimitSettlementFailures[0].attempts, 1);
+      assert.equal(beforeRetry.rateLimitSettlementFailures[0].retryAvailable, true);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ), null);
+      const [receipt, competingRetry] = await Promise.all([
+        failed.retrySettlement(),
+        failed.retrySettlement()
+      ]);
+      assert.equal(settlementAttempts, 2);
+      assert.deepEqual(competingRetry, receipt);
+      assert.equal(receipt.queued, true);
+      assert.equal(receipt.dispatchStatus, 'queued');
+      assert.equal(preflightCalls, 1);
+      assert.equal(counter.calls, 0);
+      const exhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(exhausted.status, 'exhausted');
+      assert.equal(exhausted.revision, 1);
+      const afterRetry = launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      );
+      assert.deepEqual(afterRetry.rateLimitSettlementFailures, []);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'queued');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, run.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-04-stop-race', workstreamKeys: ['A']
+    });
+    let supervisor = null;
+    try {
+      const queued = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'stop-race' }
+      );
+      const counter = { calls: 0, observations: [] };
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        throw createRuntimeError('RATE_LIMITED', 'stop race limit');
+      };
+      let settlementAttempts = 0;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          settlementAttempts += 1;
+          if (settlementAttempts === 1) {
+            queueMicrotask(() => supervisor.stop());
+            throw new Error('r7-04 stop transient failure');
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const scheduler = createMissionScheduler({
+        repository,
+        lifecycle: setup.lifecycle,
+        launcher,
+        clock: setup.clock,
+        actor: 'r7-04-stop-owner'
+      });
+      supervisor = createRunSupervisor({
+        scheduler,
+        runRecoveryService: setup.recovery
+      });
+      await supervisor.runOnce({ recover: false });
+      await scheduler.waitForIdle();
+      await waitForCondition(
+        () => settlementAttempts >= 2
+          && readProviderRateLimitState(
+            setup.database, setup.identity.provider
+          )?.status === 'exhausted',
+        'R7-04 detached settlement after stop',
+        5000
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      const run = row(setup, `SELECT r.id AS runId,d.status
+        FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
+        WHERE r.id=?`, queued.runId);
+      assert.equal(settlementAttempts, 2);
+      assert.equal(preflightCalls, 1);
+      assert.equal(counter.calls, 0);
+      assert.equal(run.status, 'queued');
+      const limit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(limit.status, 'exhausted');
+      assert.equal(limit.revision, 1);
+      assert.deepEqual(scheduler.status().inFlight, []);
+      assert.deepEqual(scheduler.status().ownedLeases, []);
+      assert.equal(scheduler.status().failedLaunches, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, run.runId).n, 0);
+    } finally {
+      supervisor?.stop();
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-04-persistent', workstreamKeys: ['A']
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'persistent' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        throw createRuntimeError('RATE_LIMITED', 'persistent owner');
+      };
+      let attempts = 0;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun() {
+          attempts += 1;
+          throw new Error(`r7-04 persistent failure ${attempts}`);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const first = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-04-persistent'
+        }
+      ));
+      assert.equal(first?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED');
+      const second = await capturedRejection(() => first.retrySettlement());
+      assert.equal(second?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED');
+      const third = await capturedRejection(() => first.retrySettlement());
+      assert.equal(third?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED');
+      assert.equal(attempts, 3);
+      assert.equal(third.details?.attempts, 3);
+      assert.equal(third.details?.maximumAttempts, 3);
+      assert.equal(third.details?.exhausted, true);
+      const status = launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      );
+      assert.equal(status.rateLimitSettlementFailures.length, 1);
+      assert.equal(status.rateLimitSettlementFailures[0].attempts, 3);
+      assert.equal(status.rateLimitSettlementFailures[0].terminal, true);
+      assert.equal(status.rateLimitSettlementFailures[0].retryAvailable, false);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ), null);
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-04-overlap', workstreamKeys: ['A']
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'overlap' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const ready = [gate(), gate()];
+      const release = [gate(), gate()];
+      let preflightIndex = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        const index = preflightIndex++;
+        ready[index].open();
+        return release[index].promise.then(() => {
+          throw createRuntimeError('RATE_LIMITED', `overlap-${index}`);
+        });
+      };
+      let firstKeyAttempts = 0;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          if (input.idempotencyKey === 'r7-04-overlap-one') {
+            firstKeyAttempts += 1;
+            if (firstKeyAttempts === 1) {
+              throw new Error('r7-04 overlap transient failure');
+            }
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const first = launcher.launch(r7WorkerContext(setup), {
+        runId: run.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-04-overlap-one'
+      }).catch(error => error);
+      await withDeadline(ready[0].promise, 'R7-04 overlap first entry', 5000);
+      const second = launcher.launch(r7WorkerContext(setup), {
+        runId: run.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-04-overlap-two'
+      });
+      await withDeadline(ready[1].promise, 'R7-04 overlap second entry', 5000);
+      release[1].open();
+      const secondResult = await second;
+      assert.equal(secondResult.queued, true);
+      assert.equal(secondResult.dispatchStatus, 'queued');
+      const versionAfterSecond = row(setup, `SELECT version FROM agent_runs
+        WHERE id=?`, run.runId).version;
+      const secondReceipt = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: 'r7-04-overlap-two'
+      });
+      release[0].open();
+      const firstError = await first;
+      assert.equal(
+        firstError?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED'
+      );
+      assert.equal(firstKeyAttempts, 1);
+      const beforeRetry = launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      );
+      assert.equal(beforeRetry.rateLimitSettlementFailures.length, 1);
+      assert.equal(beforeRetry.rateLimitSettlementFailures[0].generation, 1);
+      assert.equal(beforeRetry.rateLimitSettlementFailures[0].attempts, 1);
+      const recovered = await firstError.retrySettlement();
+      assert.equal(firstKeyAttempts, 2);
+      assert.equal(recovered.queued, false);
+      assert.equal(row(setup, `SELECT version FROM agent_runs
+        WHERE id=?`, run.runId).version, versionAfterSecond);
+      assert.deepEqual(setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: 'r7-04-overlap-two'
+      }), secondReceipt);
+      const afterRetry = launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      );
+      assert.deepEqual(afterRetry.rateLimitSettlementFailures, []);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+      run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE type='scheduler.provider_rate_limit'`).n, 1);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'queued');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-04-detached-visible', workstreamKeys: ['A']
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'detached-visible' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        throw createRuntimeError('RATE_LIMITED', 'detached visible');
+      };
+      let allowSettlement = false;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          if (!allowSettlement) {
+            throw new Error('r7-04 persistent until retry');
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const failed = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-04-detached-visible'
+        }
+      ));
+      assert.equal(failed?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED');
+      assert.equal(typeof failed.retrySettlement, 'function');
+      await releaseClaimed(setup, run.runId, 1, 'r7-04-detached-release');
+      const reclaimed = await claimR4QueuedRun(setup, run, {
+        actor: 'worker', idempotencyKey: 'r7-04-detached-reclaim'
+      });
+      assert.equal(reclaimed.generation, 2);
+      const beforeRetry = row(setup, `SELECT version,lease_generation
+        FROM agent_runs WHERE id=?`, run.runId);
+      const visible = launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      );
+      assert.equal(visible.rateLimitSettlementFailure, null);
+      assert.equal(visible.rateLimitSettlementFailures.length, 1);
+      assert.equal(visible.rateLimitSettlementFailures[0].generation, 1);
+      assert.equal(visible.rateLimitSettlementFailures[0].attempts, 1);
+      assert.equal(visible.rateLimitSettlementFailures[0].terminal, false);
+      allowSettlement = true;
+      const receipt = await failed.retrySettlement();
+      assert.equal(receipt.queued, false);
+      assert.deepEqual(row(setup, `SELECT version,lease_generation
+        FROM agent_runs WHERE id=?`, run.runId), beforeRetry);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'claimed');
+      const limit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(limit.status, 'exhausted');
+      assert.equal(limit.revision, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+      run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, run.runId).n, 0);
+      assert.deepEqual(launcher.status(
+        r7WorkerContext(setup, ['status']), { runId: run.runId }
+      ).rateLimitSettlementFailures, []);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R7-04 each actual observation has one bounded settlement owner and remains visible through stop, overlap and generation changes');
+}
+
+async function r7SynchronousActionGuardsAndRequeueRecheck() {
+  for (const microtasks of [0, 2, 4, 5, 6, 8]) {
+    const setup = createR4LightFixture({
+      name: `r7-05-interleave-${microtasks}`,
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2,
+      credential: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `interleave-a-${microtasks}` }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `interleave-b-${microtasks}` }
+      );
+      const counter = { calls: 0, observations: [] };
+      const trace = [];
+      const phase = () => readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      )?.status ?? 'none';
+      const note = label => trace.push(`${label}@${phase()}`);
+      const bReady = gate();
+      const bBarrier = Promise.withResolvers();
+      const bKey = `r7-05-interleave-b-${microtasks}`;
+      const adapter = createR4Adapter(setup, {
+        counter, onExecute: () => note('execA')
+      });
+      adapter.preflight = ({ runId }) => {
+        if (runId === runB.runId) {
+          bReady.open();
+          return bBarrier.promise;
+        }
+        note('checkA');
+        return undefined;
+      };
+      const integrationManager = {
+        async assertRunBaselineCurrent({ runId, stage }) {
+          if (runId !== runA.runId || stage !== 'post-permit') return;
+          const later = remaining => {
+            if (remaining > 0) {
+              queueMicrotask(() => later(remaining - 1));
+              return;
+            }
+            note('B-return');
+            bBarrier.reject(createRuntimeError(
+              'RATE_LIMITED', `interleave ${microtasks}`
+            ));
+          };
+          later(microtasks);
+        }
+      };
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          const result = setup.repository.deferRateLimitedRun(input, observation);
+          if (input.idempotencyKey === bKey) note('B-committed');
+          return result;
+        }
+      };
+      const credentialStore = {
+        inspectBinding() { note('inspect'); },
+        async resolve() { note('resolve'); return 'fixture-only-secret'; }
+      };
+      const launcher = r7Launcher(setup, {
+        repository,
+        adapters: [adapter],
+        integrationManager,
+        credentialStore
+      });
+      const bLaunch = launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: bKey
+      }).catch(error => error);
+      await withDeadline(bReady.promise, 'R7-05 B preflight entry', 5000);
+      const aOutcome = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r7-05-interleave-a-${microtasks}`
+      }).catch(error => error);
+      const bOutcome = await bLaunch;
+      assert.equal(bOutcome.rateLimited, true);
+      const committed = trace.indexOf('B-committed@exhausted');
+      assert.ok(committed >= 0, `missing committed limit trace: ${trace}`);
+      for (const [index, entry] of trace.entries()) {
+        if (/^(?:checkA|inspect|resolve|execA)@/.test(entry)
+            && index > committed) {
+          assert.fail(`service entered after committed limit: ${trace}`);
+        }
+      }
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).status, 'exhausted');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 1);
+      if (counter.calls > 0) {
+        const executed = trace.findIndex(entry => entry === 'execA@none');
+        assert.ok(executed >= 0 && executed < committed,
+          `execution must be entered before the committed limit: ${trace}`);
+      }
+      if (typeof aOutcome === 'object' && aOutcome?.code === undefined
+          && counter.calls === 0) {
+        assert.equal(aOutcome.dispatchStatus, 'uncertain');
+      }
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-05-interleave-control',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2,
+      credential: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'interleave-control-a' }
+      );
+      await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'interleave-control-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const trace = [];
+      const phase = () => readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      )?.status ?? 'none';
+      const note = label => trace.push(`${label}@${phase()}`);
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => { note('checkA'); };
+      adapter.execute = async context => {
+        note('execA');
+        counter.calls += 1;
+        await context.onStarted({
+          runtimeSessionId: 'r7-05-control-session', processId: null
+        });
+        return {
+          runId: context.runId,
+          runtimeSessionId: 'r7-05-control-session',
+          processId: null,
+          processStatus: 'exited',
+          exitCode: 0,
+          exitSignal: null,
+          logRef: null,
+          events: [],
+          usage: null,
+          error: null,
+          verification: { status: 'pending', passed: false, independent: false }
+        };
+      };
+      const launcher = r7Launcher(setup, {
+        adapters: [adapter],
+        credentialStore: {
+          inspectBinding() { note('inspect'); },
+          async resolve() { note('resolve'); return 'fixture-only-secret'; }
+        }
+      });
+      const outcome = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-05-interleave-control-a'
+      });
+      assert.equal(outcome.dispatchStatus, 'exited');
+      assert.equal(counter.calls, 1);
+      assert.equal(trace.filter(item => item === 'execA@none').length, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 1);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-05-guard-approval',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'guard-a' }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'guard-b' }
+      );
+      await claimR4QueuedRun(setup, runA, {
+        actor: 'worker', idempotencyKey: 'r7-05-guard-claim-a'
+      });
+      await claimR4QueuedRun(setup, runB, {
+        actor: 'worker', idempotencyKey: 'r7-05-guard-claim-b'
+      });
+      const counter = { calls: 0, observations: [] };
+      let preflightA = 0;
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([runB.runId])
+      });
+      const originalPreflight = adapter.preflight;
+      adapter.preflight = context => {
+        if (context.runId === runA.runId) preflightA += 1;
+        return originalPreflight(context);
+      };
+      let approved = false;
+      let approvedDecisionId = null;
+      const repository = {
+        ...setup.repository,
+        requeueProviderBlockedClaim(input) {
+          if (!approved
+              && input.idempotencyKey === 'r7-05-guard-launch-a') {
+            const state = readProviderRateLimitState(
+              setup.database, setup.identity.provider
+            );
+            approvedDecisionId = state.decisionId;
+            setup.governance.resolveHumanDecision(setup.context, {
+              missionId: setup.missionId,
+              decisionId: approvedDecisionId,
+              outcome: 'approved',
+              resolution: { action: 'retry' },
+              idempotencyKey: 'r7-05-guard-approve'
+            });
+            approved = true;
+          }
+          return setup.repository.requeueProviderBlockedClaim(input);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const limitedBackground = await launcher.launch(
+        r7WorkerContext(setup), {
+          runId: runB.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r7-05-guard-limit-b'
+        }
+      );
+      assert.equal(limitedBackground.rateLimited, true);
+      const outcome = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-05-guard-launch-a'
+      });
+      assert.equal(approved, true);
+      assert.ok(approvedDecisionId);
+      assert.equal(outcome.dispatchStatus, 'exited');
+      assert.equal(preflightA, 1);
+      assert.equal(counter.calls, 1);
+      const cleared = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(cleared.status, 'cleared');
+      assert.equal(cleared.revision, 2);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, runA.runId).n, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE run_id=? AND operation='rate-limit-requeue'`, runA.runId).n, 0);
+      assert.equal(row(setup, `SELECT status FROM human_decisions WHERE id=?`,
+        approvedDecisionId).status, 'approved');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'queued');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-05-credential-progress',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2,
+      credential: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'credential-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'credential-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const preflights = [];
+      const adapter = createR4Adapter(setup, {
+        counter,
+        limitedRunIds: new Set([runB.runId]),
+        onPreflight: ({ runId }) => preflights.push(runId)
+      });
+      const inspectReady = gate();
+      const inspectRelease = Promise.withResolvers();
+      let inspectCalls = 0;
+      const credentialStore = {
+        inspectBinding() {
+          inspectCalls += 1;
+          if (inspectCalls === 1) {
+            inspectReady.open();
+            return inspectRelease.promise;
+          }
+          return undefined;
+        },
+        async resolve() { return 'fixture-only-secret'; }
+      };
+      let approved = false;
+      const repository = {
+        ...setup.repository,
+        requeueProviderBlockedClaim(input) {
+          if (!approved && input.idempotencyKey === 'r7-05-credential-guard') {
+            const state = readProviderRateLimitState(
+              setup.database, setup.identity.provider
+            );
+            setup.governance.resolveHumanDecision(setup.context, {
+              missionId: setup.missionId,
+              decisionId: state.decisionId,
+              outcome: 'approved',
+              resolution: { action: 'retry' },
+              idempotencyKey: 'r7-05-credential-approve'
+            });
+            approved = true;
+          }
+          return setup.repository.requeueProviderBlockedClaim(input);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository,
+        adapters: [adapter],
+        credentialStore
+      });
+      const aLaunch = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-05-credential-guard'
+      }).catch(error => error);
+      await withDeadline(inspectReady.promise, 'R7-05 credential inspect entry', 5000);
+      const bOutcome = await launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-05-credential-limit-b'
+      });
+      assert.equal(bOutcome.rateLimited, true);
+      inspectRelease.resolve();
+      const aOutcome = await aLaunch;
+      assert.equal(aOutcome.dispatchStatus, 'exited');
+      assert.equal(approved, true);
+      assert.equal(inspectCalls, 2);
+      assert.equal(preflights.length, 2);
+      assert.ok(preflights.includes(runA.runId));
+      assert.ok(preflights.includes(runB.runId));
+      assert.equal(counter.calls, 1);
+      const cleared = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(cleared.status, 'cleared');
+      assert.equal(cleared.revision, 2);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, runA.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  for (const binding of ['self', 'other']) {
+    const setup = createR4LightFixture({
+      name: `r7-05-actual-vs-guard-${binding}`,
+      workstreamKeys: ['A', 'B', 'C'],
+      concurrencyLimit: 3,
+      maxParallel: 3
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `actual-${binding}-a` }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `actual-${binding}-b` }
+      );
+      const runC = await createR4ClaimedRun(
+        setup, setup.taskByKey('C'), { suffix: `actual-${binding}-c` }
+      );
+      const counter = { calls: 0, observations: [] };
+      const aReady = gate();
+      const aGate = Promise.withResolvers();
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = ({ runId }) => {
+        preflightCalls += 1;
+        if (runId === runA.runId) {
+          aReady.open();
+          return aGate.promise.then(() => {
+            throw createRuntimeError('RATE_LIMITED', `actual ${binding} A`);
+          });
+        }
+        if (runId === runB.runId) {
+          throw createRuntimeError('RATE_LIMITED', `actual ${binding} B`);
+        }
+      };
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const aLaunch = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r7-05-actual-${binding}-a`
+      }).catch(error => error);
+      await withDeadline(aReady.promise, 'R7-05 actual A entry', 5000);
+      const bOutcome = await launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: `r7-05-actual-${binding}-b`
+      });
+      assert.equal(bOutcome.rateLimited, true);
+      const state = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: state.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: `r7-05-actual-reject-initial-${binding}`
+      });
+      const target = binding === 'self' ? runA : runC;
+      const fresh = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: state.revision,
+        runId: target.runId,
+        key: `r7-05-actual-fresh-${binding}`
+      });
+      approveProviderRecovery(
+        setup, fresh.id, `r7-05-actual-approve-${binding}`
+      );
+      aGate.resolve();
+      const aOutcome = await aLaunch;
+      assert.equal(aOutcome.rateLimited, true);
+      assert.equal(aOutcome.dispatchStatus, 'queued');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'queued');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runC.runId).status, 'claimed');
+      assert.equal(preflightCalls, 2);
+      assert.equal(counter.calls, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 0);
+      const remaining = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(remaining.status, 'exhausted');
+      assert.equal(remaining.revision, 1);
+      assert.equal(remaining.failureCount, 1);
+      const decisions = providerRateLimitDecisions(
+        setup.database, remaining, setup.testClock.readIso()
+      );
+      assert.deepEqual(
+        decisions.effective.map(item => item.id),
+        binding === 'other' ? [fresh.id] : []
+      );
+      assert.deepEqual(decisions.pending, []);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R7-05 synchronous action entries recheck control, holder, budget and Provider disposition without duplicating calls');
+}
+
+async function r7CrossEntryCompositionAndSelfReview() {
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-06-cross-budget', workstreamKeys: ['A'], memory: false
+    });
+    try {
+      const exhaustedRun = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'cross-budget-a' }
+      );
+      const candidate = await createProviderBQueuedRun(setup, {
+        identity: setup.identity,
+        suffix: 'r7_06_candidate',
+        prefix: 'R7CND',
+        workstreamKeys: ['A', 'B'],
+        missionBudget: {
+          tokens: 5001,
+          cost_micros: 100000,
+          wall_time_seconds: 1800,
+          turns: 500
+        }
+      });
+      const candidateRun = await createExtraProviderQueuedRun(
+        setup, candidate, 1, 'r7-06-c-candidate'
+      );
+      const firstClaim = await claimProviderQueuedRun(
+        candidate, candidate.runId, 'r7-06-c-first'
+      );
+      const firstWorker = {
+        projectId: candidate.projectId,
+        missionId: candidate.missionId,
+        runId: candidate.runId,
+        actor: 'r2-worker-r7-06-c-first',
+        expectedGeneration: firstClaim.generation
+      };
+      setup.repository.beginRunLaunch({
+        ...firstWorker,
+        idempotencyKey: 'r7-06-c-first-begin'
+      });
+      setup.repository.confirmRunStarted({
+        ...firstWorker,
+        executorSessionId: 'r7-06-c-first-session',
+        processId: null,
+        idempotencyKey: 'r7-06-c-first-start'
+      });
+      setup.repository.appendWorkerEvent({
+        ...firstWorker,
+        event: {
+          id: 'r7-06-c-first-usage-5000',
+          type: 'run.usage',
+          summary: 'R7 candidate budget before preselect',
+          payload: {
+            usage: {
+              tokens: 5000, cost_micros: 0,
+              wall_time_seconds: 1, turns: 1
+            }
+          }
+        }
+      });
+      const preselected = setup.repository.assessRunDispatchEligibility({
+        projectId: candidate.projectId,
+        missionId: candidate.missionId,
+        runId: candidateRun
+      });
+      assert.equal(preselected.eligible, true);
+
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, {
+        counter, limitedRunIds: new Set([exhaustedRun.runId])
+      });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const limited = await launcher.launch(r7WorkerContext(setup), {
+        runId: exhaustedRun.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-06-cross-limit-a'
+      });
+      assert.equal(limited.rateLimited, true);
+      const exhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: exhausted.decisionId,
+        outcome: 'cancelled',
+        idempotencyKey: 'r7-06-cancel-initial'
+      });
+      const requester = await createProviderBQueuedRun(setup, {
+        identity: setup.identity,
+        suffix: 'r7_06_requester',
+        prefix: 'R7REQ'
+      });
+      const fallback = await createProviderBQueuedRun(setup, {
+        identity: setup.identity,
+        suffix: 'r7_06_fallback',
+        prefix: 'R7FAL'
+      });
+      const recovery = createProviderRecoveryRequest(requester, {
+        provider: setup.identity.provider,
+        revision: exhausted.revision,
+        runId: requester.runId,
+        key: 'r7-06-requester-recovery'
+      });
+      const competing = capturedError(() => createProviderRecoveryRequest(
+        candidate, {
+          provider: setup.identity.provider,
+          revision: exhausted.revision,
+          runId: candidateRun,
+          key: 'r7-06-competing-request'
+        }
+      ));
+      assert.equal(
+        competing?.code, 'PROVIDER_RATE_LIMIT_DECISION_ACTIVE'
+      );
+      approveProviderRecovery(
+        requester, recovery.id, 'r7-06-approve-requester'
+      );
+      const reopenedAfterApproval = new DatabaseSync(setup.databaseFile);
+      try {
+        const reopenedRepository = createRepository({
+          database: reopenedAfterApproval,
+          clock: setup.clock,
+          runtimeMatrix: setup.runtimeMatrix
+        });
+        const reopenedGovernance = createMissionGovernanceService({
+          repository: reopenedRepository,
+          runtimeMatrix: setup.runtimeMatrix,
+          clock: setup.clock
+        });
+        const replayed = reopenedGovernance.resolveHumanDecision(
+          requester.missionContext, {
+            missionId: requester.missionId,
+            decisionId: recovery.id,
+            outcome: 'approved',
+            resolution: { action: 'retry', reason: 'R2 Provider review' },
+            idempotencyKey: 'r7-06-approve-requester'
+          }
+        );
+        assert.equal(replayed.status, 'approved');
+        const current = readProviderRateLimitState(
+          reopenedAfterApproval, setup.identity.provider
+        );
+        assert.equal(current.status, 'exhausted');
+        assert.equal(current.revision, 1);
+      } finally {
+        reopenedAfterApproval.close();
+      }
+      setup.repository.appendWorkerEvent({
+        ...firstWorker,
+        event: {
+          id: 'r7-06-c-first-usage-5001',
+          type: 'run.usage',
+          summary: 'R7 candidate budget after preselect',
+          payload: {
+            usage: {
+              tokens: 5001, cost_micros: 0,
+              wall_time_seconds: 1, turns: 1
+            }
+          }
+        }
+      });
+      const candidateBlocked = await capturedRejection(() =>
+        claimProviderQueuedRun(
+          candidate, candidateRun, 'r7-06-c-candidate-budget'
+        )
+      );
+      assert.equal(candidateBlocked?.code, 'BUDGET_EXHAUSTED');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, candidateRun).status, 'queued');
+      assert.equal(row(setup, `SELECT lease_generation FROM agent_runs
+        WHERE id=?`, candidateRun).lease_generation, 0);
+      const stillExhausted = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(stillExhausted.status, 'exhausted');
+      assert.deepEqual(providerRateLimitDecisions(
+        setup.database, stillExhausted, setup.testClock.readIso()
+      ).effective.map(item => item.id), [recovery.id]);
+
+      let fallbackClaim = null;
+      let winner = null;
+      try {
+        winner = await claimProviderQueuedRun(
+          fallback, fallback.runId, 'r7-06-fallback-claim'
+        );
+      } catch (error) {
+        fallbackClaim = error;
+      }
+      assert.equal(
+        fallbackClaim, null,
+        JSON.stringify({
+          fallbackClaim,
+          decisions: providerRateLimitDecisions(
+            setup.database, stillExhausted, setup.testClock.readIso()
+          ),
+          requesterRun: row(setup, `SELECT d.status,r.lease_generation AS generation
+            FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
+            WHERE r.id=?`, requester.runId)
+        })
+      );
+      assert.equal(winner.generation, 1);
+      const cleared = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(cleared.status, 'cleared');
+      assert.equal(cleared.revision, 2);
+      const historicalReplay = capturedError(() =>
+        requester.governance.resolveHumanDecision(
+          requester.missionContext, {
+            missionId: requester.missionId,
+            decisionId: recovery.id,
+            outcome: 'approved',
+            resolution: { action: 'retry' },
+            idempotencyKey: 'r7-06-replay-historical-decision'
+          }
+        )
+      );
+      assert.equal(historicalReplay?.code, 'DECISION_ALREADY_RESOLVED');
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ).revision, 2);
+      const reopened = new DatabaseSync(setup.databaseFile);
+      try {
+        const reopenedRepository = createRepository({
+          database: reopened,
+          clock: setup.clock,
+          runtimeMatrix: setup.runtimeMatrix
+        });
+        const view = reopenedRepository.listMissionProviderRateLimits({
+          projectId: requester.projectId,
+          missionId: requester.missionId
+        })[0];
+        assert.equal(view.status, 'cleared');
+        assert.equal(view.decisionId, null);
+        assert.equal(view.currentDispositionDecisionId, null);
+        assert.deepEqual(view.pendingDecisionIds, []);
+        assert.deepEqual(view.effectiveDecisionIds, []);
+      } finally {
+        reopened.close();
+      }
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, candidateRun).status, 'queued');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  // Self-designed high-risk composition: a real gen-1 observation loses its
+  // first commit while the Run is released/reclaimed and gen-2 obtains a fresh
+  // approval. Retrying the original result must not touch gen-2 or consume it.
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-06-late-original', workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2, maxParallel: 2
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'late-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'late-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const aReady = gate();
+      const aRelease = Promise.withResolvers();
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = ({ runId }) => {
+        if (runId === runA.runId) {
+          aReady.open();
+          return aRelease.promise.then(() => {
+            throw createRuntimeError('RATE_LIMITED', 'late gen-1 observation');
+          });
+        }
+        if (runId === runB.runId) {
+          throw createRuntimeError('RATE_LIMITED', 'seed gen-1 exhausted');
+        }
+      };
+      let lateSettlementAttempts = 0;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          if (input.idempotencyKey === 'r7-06-late-gen1-a') {
+            lateSettlementAttempts += 1;
+            if (lateSettlementAttempts === 1) {
+              throw new Error('late original transient commit failure');
+            }
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const lateLaunch = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-06-late-gen1-a'
+      }).catch(error => error);
+      await withDeadline(aReady.promise, 'R7-06 late A entry', 5000);
+      await releaseClaimed(setup, runA.runId, 1, 'r7-06-late-release');
+      const reclaimed = await claimR4QueuedRun(setup, runA, {
+        actor: 'worker', idempotencyKey: 'r7-06-late-reclaim'
+      });
+      assert.equal(reclaimed.generation, 2);
+      const seed = await launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-06-seed-gen1-b'
+      });
+      assert.equal(seed.rateLimited, true);
+      const seedState = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: seedState.decisionId,
+        outcome: 'rejected',
+        resolution: { action: 'abort' },
+        idempotencyKey: 'r7-06-reject-seed'
+      });
+      const fresh = createProviderRecoveryRequest(setup, {
+        provider: setup.identity.provider,
+        revision: seedState.revision,
+        runId: runA.runId,
+        key: 'r7-06-gen2-fresh'
+      });
+      approveProviderRecovery(setup, fresh.id, 'r7-06-gen2-approve');
+      const gen2Before = row(setup, `SELECT version,lease_generation
+        FROM agent_runs WHERE id=?`, runA.runId);
+      aRelease.resolve();
+      const lateFailure = await lateLaunch;
+      assert.equal(
+        lateFailure?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED'
+      );
+      assert.equal(lateSettlementAttempts, 1);
+      const beforeRetry = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.deepEqual(providerRateLimitDecisions(
+        setup.database, beforeRetry, setup.testClock.readIso()
+      ).effective.map(item => item.id), [fresh.id]);
+      const lateReceipt = await lateFailure.retrySettlement();
+      assert.equal(lateReceipt.queued, false);
+      assert.equal(lateSettlementAttempts, 2);
+      assert.deepEqual(row(setup, `SELECT version,lease_generation
+        FROM agent_runs WHERE id=?`, runA.runId), gen2Before);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+      const afterRetry = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(afterRetry.status, 'exhausted');
+      assert.equal(afterRetry.revision, 1);
+      assert.deepEqual(providerRateLimitDecisions(
+        setup.database, afterRetry, setup.testClock.readIso()
+      ).effective.map(item => item.id), [fresh.id]);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.launch_requested'`, runA.runId).n, 0);
+      const consumed = setup.repository.consumeProviderRateLimitRecoveryForLaunch({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runA.runId,
+        actor: 'worker',
+        expectedGeneration: 2,
+        idempotencyKey: 'r7-06-gen2-consume'
+      }, { requireClaimed: true });
+      assert.equal(consumed.consumed, true);
+      assert.equal(consumed.rateLimit.status, 'cleared');
+      assert.equal(consumed.rateLimit.revision, 2);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r7-06-recovery-evidence', workstreamKeys: ['A']
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'recovery-evidence' }
+      );
+      setup.repository.beginRunLaunch({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: run.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-06-uncertain-begin'
+      });
+      const uncertain = setup.repository.markRunUncertain({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: run.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        idempotencyKey: 'r7-06-uncertain',
+        failureCode: 'EXECUTION_UNCERTAIN',
+        failureSummary: 'R7 recovery evidence fixture'
+      });
+      assert.ok(uncertain.decisionId);
+      setup.governance.blockMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'stop evidence required',
+        blockerType: 'run_recovery',
+        decisionId: uncertain.decisionId,
+        idempotencyKey: 'r7-06-block-recovery'
+      });
+      const evidenceMissing = capturedError(() =>
+        setup.governance.resolveHumanDecision(setup.context, {
+          missionId: setup.missionId,
+          decisionId: uncertain.decisionId,
+          outcome: 'approved',
+          resolution: { action: 'retry' },
+          idempotencyKey: 'r7-06-approve-without-evidence'
+        })
+      );
+      assert.equal(evidenceMissing?.code, 'RECOVERY_EVIDENCE_REQUIRED');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'uncertain');
+      setup.governance.resolveHumanDecision(setup.context, {
+        missionId: setup.missionId,
+        decisionId: uncertain.decisionId,
+        outcome: 'approved',
+        resolution: {
+          stopped: true,
+          workspacePreserved: true,
+          evidence: 'R7 fixture confirmed stop'
+        },
+        idempotencyKey: 'r7-06-approve-with-evidence'
+      });
+      const resumed = setup.governance.resumeMission(setup.context, {
+        missionId: setup.missionId,
+        reason: 'stop evidence confirmed',
+        idempotencyKey: 'r7-06-resume-with-evidence'
+      });
+      assert.equal(resumed.mission.state, 'running');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'uncertain');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R7-06 cross-entry disposition, budget, historical replay and late-observation combinations preserve one current authority');
+}
+
 const schedulerCases = new Map([
   ['d01', d01aConcurrencyRegression],
   ['d02-state', d02StateOccupancyAndRetirement],
@@ -9298,7 +12311,13 @@ const schedulerCases = new Map([
   ['r6-01', r6AdapterLimitSettlementIsIndependentOfWait],
   ['r6-02', r6SuccessfulClearUsesExecutionAdmissionEvidence],
   ['r6-03', r6RateLimitRecoveryBindsEffectiveWaitingTransitions],
-  ['r6-auto-retry', r6SupervisorRetriesObservedSettlementWithoutAdapterReplay]
+  ['r6-auto-retry', r6SupervisorRetriesObservedSettlementWithoutAdapterReplay],
+  ['r7-01-budget', r7BudgetPrecedesSlotsAndProvider],
+  ['r7-02-disposition', r7ProviderDispositionChainAndRecovery],
+  ['r7-03-audit', r7AuditIdentityAndFailureBoundaries],
+  ['r7-04-owner', r7SettlementOwnershipAndBoundedRetry],
+  ['r7-05-guards', r7SynchronousActionGuardsAndRequeueRecheck],
+  ['r7-06-cross', r7CrossEntryCompositionAndSelfReview]
 ]);
 
 function developerCaseSelection(argv) {

@@ -17,6 +17,7 @@ import {
   PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
   PROVIDER_RATE_LIMIT_EVENT,
   PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND,
+  providerRateLimitDispositionChain,
   providerRateLimitDecisions,
   providerRateLimitCycleRevision,
   providerRateLimitRecoveryRunIsWaiting,
@@ -33,7 +34,7 @@ const ELIGIBILITY_ERROR_CODES = new Set([
   'PROJECT_ACTIVE_MISSION_CONFLICT', 'DISPATCH_CONFLICT',
   'MISSION_CONCURRENCY_LIMIT', 'PLAN_CONCURRENCY_LIMIT',
   'WORKSTREAM_SERIAL_CONFLICT', 'PROVIDER_RATE_LIMITED',
-  'RATE_LIMIT_EXHAUSTED'
+  'RATE_LIMIT_EXHAUSTED', 'BUDGET_EXHAUSTED'
 ]);
 const LAUNCH_COMMAND_FIELDS = 'runId expectedGeneration';
 const RATE_LIMIT_OBSERVATION_EVENT = 'run.provider_rate_limit_observed';
@@ -360,6 +361,8 @@ export function createDispatchRepository({
             stage,
             provider: run.provider,
             revision: state.revision,
+            reason: decisions.conflict,
+            recoveryAction: 'audit_provider_rate_limit_decisions',
             pendingDecisionIds: decisions.pending.map(item => item.id),
             effectiveDecisionIds: decisions.effective.map(item => item.id)
           });
@@ -368,36 +371,22 @@ export function createDispatchRepository({
         const decision = decisions.effective[0];
         return { state, reason: 'manual_retry_authorized', decisionId: decision.id };
       }
-      const decision = state.decisionId
+      const evidenceDecisionId = decisions.pending[0]?.id
+        ?? decisions.blocking?.id ?? null;
+      const decision = evidenceDecisionId
         ? db.prepare(`SELECT id,project_id,mission_id,plan_id,task_id,run_id,
               status,context_json,resolution_json
             FROM human_decisions WHERE id=? AND type='clarification'`).get(
-            state.decisionId)
+            evidenceDecisionId)
         : null;
-      let decisionContext = null;
-      if (decision?.context_json) {
-        try { decisionContext = JSON.parse(decision.context_json); }
-        catch { decisionContext = null; }
-      }
-      let resolution = null;
-      if (decision?.resolution_json) {
-        try { resolution = JSON.parse(decision.resolution_json); }
-        catch { resolution = null; }
-      }
-      const bindingMatches = decision
-        && decision.project_id === state.projectId
-        && decision.mission_id === state.missionId
-        && decision.plan_id === state.planId
-        && decision.task_id === state.taskId
-        && decision.run_id === state.runId
-        && decisionContext?.kind === 'provider_rate_limit_exhausted'
-        && decisionContext?.provider === run.provider
-        && decisionContext?.generation === state.generation;
+      const bindingMatches = Boolean(decision && evidenceDecisionId
+        && (decisions.pending.some(item => item.id === evidenceDecisionId)
+          || decisions.blocking?.id === evidenceDecisionId));
       fail(429, 'RATE_LIMIT_EXHAUSTED', 'Provider 限流自动重试已耗尽，需要人工批准重试', {
         source: 'provider_rate_limit_guard',
         stage,
         provider: run.provider,
-        decisionId: decisions.pending[0]?.id ?? state.decisionId ?? null,
+        decisionId: evidenceDecisionId,
         decisionStatus: decision?.status ?? null,
         decisionBindingValid: Boolean(bindingMatches),
         failureCount: state.failureCount ?? null,
@@ -517,6 +506,7 @@ export function createDispatchRepository({
     let providerLimitReset = null;
     let providerLimitState = null;
     if (reserveSlot) {
+      assertRunBudgetCurrent(run);
       const slots = occupiedSlots(run);
       if (slots.length >= mission.concurrency_limit) {
         conflict('MISSION_CONCURRENCY_LIMIT', 'Mission 并发名额已满', {
@@ -698,7 +688,8 @@ export function createDispatchRepository({
       try { receipt = JSON.parse(previous.receipt_json); }
       catch { receipt = null; }
       if (receipt?.runId === input.runId
-          && receipt?.generation === input.expectedGeneration) {
+          && (receipt.requestGeneration
+            ?? receipt.generation) === input.expectedGeneration) {
         return {
           operation: previous.operation,
           requestHash: previous.request_hash,
@@ -1206,12 +1197,14 @@ export function createDispatchRepository({
     'RUN_CANCELLATION_REQUESTED'
   ]);
 
-  function snapshotSettlementReceipt(row) {
+  function snapshotSettlementReceipt(row, observation) {
     return {
       runId: row.run.id,
       status: row.dispatch?.status ?? null,
       version: row.run.version,
       generation: row.run.lease_generation,
+      requestGeneration: observation.expectedGeneration,
+      observedGeneration: row.run.lease_generation,
       expiresAt: row.run.lease_expires_at,
       runState: row.run.state
     };
@@ -1247,7 +1240,7 @@ export function createDispatchRepository({
   function rateLimitSettlementReceipt(input, row, observation, canRequeue) {
     if (!canRequeue) {
       return {
-        receipt: snapshotSettlementReceipt(row),
+        receipt: snapshotSettlementReceipt(row, observation),
         queued: false,
         dispatchStatus: row.dispatch?.status ?? null
       };
@@ -1256,7 +1249,12 @@ export function createDispatchRepository({
       row, { ...clearLease, worker_id: null }, 'queued'
     );
     return {
-      receipt: { ...receipt, runState: row.run.state },
+      receipt: {
+        ...receipt,
+        requestGeneration: observation.expectedGeneration,
+        observedGeneration: receipt.generation,
+        runState: row.run.state
+      },
       queued: true,
       dispatchStatus: 'queued'
     };
@@ -1267,6 +1265,7 @@ export function createDispatchRepository({
       incremented,
       staleCycle = false,
       decisionId = null,
+      observedDecisionId = null,
       decisionConflict = false
     } = {}
   ) {
@@ -1289,6 +1288,7 @@ export function createDispatchRepository({
       staleCycle,
       decisionConflict,
       decisionId,
+      observedDecisionId,
       rateLimit
     });
   }
@@ -1317,6 +1317,7 @@ export function createDispatchRepository({
       policy,
       failureCode,
       failureSummary,
+      predecessorDecisionId: null,
       waitingStateSequence: waitingEvent.sequence,
       waitingStateEventId: waitingEvent.id,
       waitingStateEventType: waitingEvent.type,
@@ -1392,19 +1393,27 @@ export function createDispatchRepository({
         ? null
         : decisions.effective[0]?.id
           ?? decisions.pending[0]?.id
-          ?? previous?.decisionId
+          ?? decisions.blocking?.id
           ?? null;
       const settled = rateLimitSettlementReceipt(
         input, row, observation, canRequeue
       );
+      const observedDecisionId = decisionId;
       emitRateLimitObservation(
         input, row, observation, settled, previous, {
           incremented: false,
           staleCycle: true,
-          decisionId,
+          decisionId: settled.queued ? null : decisionId,
+          observedDecisionId,
           decisionConflict: Boolean(decisions.conflict)
         }
       );
+      const currentDecisions = settled.queued && previous
+        ? providerRateLimitDecisions(db, previous, row.now)
+        : decisions;
+      const currentDecisionId = currentDecisions.effective[0]?.id
+        ?? currentDecisions.pending[0]?.id
+        ?? null;
       return {
         ...settled.receipt,
         rateLimited: true,
@@ -1412,7 +1421,8 @@ export function createDispatchRepository({
         dispatchStatus: settled.dispatchStatus,
         incremented: false,
         staleCycle: true,
-        decisionId,
+        decisionId: currentDecisionId,
+        observedDecisionId,
         rateLimit: previous
       };
     }
@@ -1435,22 +1445,31 @@ export function createDispatchRepository({
         ? null
         : decisions.effective[0]?.id
           ?? decisions.pending[0]?.id
-          ?? previous.decisionId
+          ?? decisions.blocking?.id
           ?? null;
+      const observedDecisionId = decisionId;
       emitRateLimitObservation(
         input, row, observation, settled, previous, {
           incremented: false,
-          decisionId,
+          decisionId: settled.queued ? null : decisionId,
+          observedDecisionId,
           decisionConflict: Boolean(decisions.conflict)
         }
       );
+      const currentDecisions = settled.queued
+        ? providerRateLimitDecisions(db, previous, row.now)
+        : decisions;
+      const currentDecisionId = currentDecisions.effective[0]?.id
+        ?? currentDecisions.pending[0]?.id
+        ?? null;
       return {
         ...settled.receipt,
         rateLimited: true,
         queued: settled.queued,
         dispatchStatus: settled.dispatchStatus,
         incremented: false,
-        decisionId,
+        decisionId: currentDecisionId,
+        observedDecisionId,
         rateLimit: previous
       };
     }
@@ -1659,30 +1678,115 @@ export function createDispatchRepository({
     });
   };
 
-  const requeueProviderBlockedClaim = command('rate-limit-requeue', fenced, (input, row) => {
-    assertLease(input, row, ['claimed']);
-    checkEligibility(row.run, { stage: 'rate-limit-requeue' });
-    const state = providerRateLimitState(row.run.provider);
-    if (!state || state.status === 'cleared'
-        || (state.status === 'cooldown'
+  function requeueProviderBlockedClaim(input) {
+    const identity = commandIdentity('rate-limit-requeue', fenced, input);
+    return runTransaction(() => {
+      const previous = storedExecutionCommand(identity);
+      if (previous) {
+        if (previous.request_hash === identity.hash) {
+          return {
+            ...JSON.parse(previous.receipt_json),
+            replayed: true,
+            launchGranted: false
+          };
+        }
+        const compatible = assertRunLaunchCommandAvailable(input);
+        return {
+          requeued: false,
+          retryRequired: false,
+          command: compatible,
+          dispatchStatus: compatible.receipt.dispatchStatus
+            ?? compatible.receipt.status
+            ?? null
+        };
+      }
+      const compatible = assertRunLaunchCommandAvailable(input);
+      if (compatible) {
+        return {
+          requeued: false,
+          retryRequired: false,
+          command: compatible,
+          dispatchStatus: compatible.receipt.dispatchStatus
+            ?? compatible.receipt.status
+            ?? null
+        };
+      }
+      const row = load(input);
+      assertLease(input, row, ['claimed']);
+      if (cancellationRequested(row)) {
+        conflict('RUN_CANCELLATION_REQUESTED', 'Run 已收到取消请求，不能继续启动');
+      }
+      // A rejected guard only stays a requeue while every hard condition and
+      // the latest Provider disposition still support that transition. No
+      // approval is consumed by this check.
+      checkEligibility(row.run, {
+        reserveSlot: true,
+        stage: 'rate-limit-requeue',
+        includeProviderLimit: false
+      });
+      const state = providerRateLimitState(row.run.provider);
+      const stateBlocks = state && state.status !== 'cleared'
+        && !(state.status === 'cooldown'
           && state.blockedUntil
-          && Date.parse(state.blockedUntil) <= Date.parse(row.now))) {
-      conflict('PROVIDER_RATE_LIMITED', 'Provider 已不在阻止当前领取的状态');
-    }
-    const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
-    emit(input, 'run.rate_limited', 'Provider 限制仍有效，未发许可的领取已回队', {
-      generation: receipt.generation,
-      rateLimit: state,
-      incremented: false
+          && Date.parse(state.blockedUntil) <= Date.parse(row.now));
+      if (!stateBlocks) {
+        return {
+          requeued: false,
+          retryRequired: true,
+          dispatchStatus: row.dispatch.status,
+          decisionId: null,
+          rateLimit: state ?? null
+        };
+      }
+      const decisions = providerRateLimitDecisions(db, state, row.now);
+      if (decisions.conflict) {
+        conflict('PROVIDER_RATE_LIMIT_STATE_CONFLICT',
+          'Provider 限流耗尽状态对应多个当前人工处置事实');
+      }
+      if (decisions.effective.length === 1) {
+        return {
+          requeued: false,
+          retryRequired: true,
+          dispatchStatus: row.dispatch.status,
+          decisionId: decisions.effective[0].id,
+          rateLimit: state
+        };
+      }
+      const observedDecisionId = decisions.pending[0]?.id
+        ?? decisions.blocking?.id ?? null;
+      const receipt = change(row, { ...clearLease, worker_id: null }, 'queued');
+      const event = emit(input, 'run.rate_limited',
+        'Provider 限制仍有效，未发许可的领取已回队', {
+        generation: receipt.generation,
+        rateLimit: state,
+        observedDecisionId,
+        incremented: false
+      });
+      // The waiting event just written invalidates any approval bound only to
+      // this claim. Re-read after it commits so the returned current ID never
+      // points at the decision that this same requeue made historical.
+      const current = providerRateLimitDecisions(db, state, row.now);
+      const decisionId = current.effective[0]?.id
+        ?? current.pending[0]?.id ?? null;
+      const result = {
+        ...receipt,
+        requestGeneration: input.expectedGeneration,
+        observedGeneration: receipt.generation,
+        rateLimited: true,
+        queued: true,
+        requeued: true,
+        retryRequired: false,
+        decisionId,
+        observedDecisionId,
+        eventId: event.id,
+        rateLimit: state,
+        replayed: false,
+        launchGranted: false
+      };
+      storeExecutionCommand(identity, 'rate-limit-requeue', result);
+      return result;
     });
-    return {
-      ...receipt,
-      rateLimited: true,
-      queued: true,
-      decisionId: state.decisionId ?? null,
-      rateLimit: state
-    };
-  });
+  }
 
   const createProviderRateLimitRecoveryDecision = command(
     'rate-limit-recovery-decision',
@@ -1722,11 +1826,14 @@ export function createDispatchRepository({
             currentRevision: state.revision
           });
       }
-      const decisions = providerRateLimitDecisions(db, state, row.now);
-      if (decisions.conflict) {
+      const disposition = providerRateLimitDispositionChain(db, state);
+      if (disposition.conflict) {
         conflict('PROVIDER_RATE_LIMIT_STATE_CONFLICT',
-          'Provider 限流耗尽状态对应多个当前人工处置事实');
+          'Provider 限流耗尽处置顺序不可信，拒绝创建新的决定', {
+            reason: disposition.conflict
+          });
       }
+      const decisions = providerRateLimitDecisions(db, state, row.now);
       if (decisions.pending.length === 1) {
         conflict('PROVIDER_RATE_LIMIT_DECISION_ACTIVE',
           '当前 Provider 限流处置已有待处理决定', {
@@ -1738,6 +1845,17 @@ export function createDispatchRepository({
           '当前 Provider 限流状态已有尚未消费的重试授权', {
             decisionId: decisions.effective[0].id
           });
+      }
+      if (decisions.blocking?.id) {
+        conflict(
+          disposition.tip?.status === 'approved'
+            ? 'PROVIDER_RATE_LIMIT_RECOVERY_ALREADY_AUTHORIZED'
+            : 'PROVIDER_RATE_LIMIT_DECISION_ACTIVE',
+          disposition.tip?.status === 'approved'
+            ? '当前 Provider 限流恢复批准仍被临时阻塞，不能创建替代授权'
+            : '当前 Provider 限流处置仍被临时阻塞，不能被新申请替代',
+          { decisionId: decisions.blocking.id }
+        );
       }
       const waitingState = providerRateLimitWaitingState(db, {
         projectId: row.run.project_id,
@@ -1777,6 +1895,7 @@ export function createDispatchRepository({
         runId: row.run.id,
         attempt: row.run.attempt,
         generation: row.run.lease_generation,
+        predecessorDecisionId: disposition.tip?.id ?? null,
         waitingStateSequence: waitingState?.sequence ?? 0,
         waitingStateEventId: waitingState?.eventId ?? null,
         waitingStateEventType: waitingState?.eventType ?? null,
@@ -3191,9 +3310,10 @@ export function createDispatchRepository({
       ORDER BY provider`).all(...ids).map(row => row.provider);
     return providers.map(provider => {
       const state = providerRateLimitState(provider);
-      const decisions = state ? providerRateLimitDecisions(db, state, now) : {
-        pending: [], effective: [], conflict: null
-      };
+      const decisions = state ? providerRateLimitDecisions(db, state, now)
+        : { pending: [], effective: [], blocking: null, conflict: null };
+      const disposition = state
+        ? providerRateLimitDispositionChain(db, state) : { tip: null };
       const waitingRuns = db.prepare(`SELECT r.id AS runId,
           r.plan_id AS planId,r.task_id AS taskId,
           r.attempt,r.lease_generation AS generation
@@ -3223,16 +3343,20 @@ export function createDispatchRepository({
         blockedUntil: state?.blockedUntil ?? null,
         decisionId: decisions.effective[0]?.id
           ?? decisions.pending[0]?.id
-          ?? state?.decisionId
           ?? null,
+        currentDispositionDecisionId: disposition.tip?.id ?? null,
+        temporarilyBlockedDecisionId: decisions.blocking?.id ?? null,
         pendingDecisionIds: decisions.pending.map(item => item.id),
         effectiveDecisionIds: decisions.effective.map(item => item.id),
         conflict: decisions.conflict,
+        recoveryAction: decisions.conflict
+          ? 'audit_provider_rate_limit_decisions' : null,
         canRequestRecovery: Boolean(
           state?.status === 'exhausted'
           && !decisions.conflict
           && decisions.pending.length === 0
           && decisions.effective.length === 0
+          && !decisions.blocking
           && hasWaitingRun
         )
       };

@@ -11,7 +11,7 @@ import {
   adapterIdentityKey
 } from './runtime-adapters.js';
 import {
-  classifyRuntimeError, createRuntimeError, serializeRuntimeError
+  classifyRuntimeError, createRuntimeError, redactSecrets, serializeRuntimeError
 } from './runtime-errors.js';
 import { assertWorkspacePermissions } from './security-policy.js';
 import { authorizeMissionRunRequest } from './mission-run-access.js';
@@ -41,6 +41,25 @@ const inputDeliveryFields = [
   'runId','expectedGeneration','idempotencyKey','requestId','decisionId','deliveryId'
 ];
 const RATE_LIMIT_SETTLEMENT_MAX_ATTEMPTS = 3;
+const MAX_PROVIDER_GUARD_RECHECKS = 8;
+const AUDIT_SUMMARY_LIMIT = 1024;
+const PREFLIGHT_PREPARATION_FAILURE_CODES = new Set([
+  'AUTH_FAILED',
+  'CREDENTIAL_BACKEND_UNAVAILABLE',
+  'CREDENTIAL_UNAVAILABLE',
+  'CREDENTIAL_SCOPE_MISMATCH',
+  'ADAPTER_UNAVAILABLE',
+  'RUNTIME_BINDING_INVALID',
+  'RUNTIME_CAPABILITY_UNMET',
+  'PROFILE_CONFIG_REQUIRED',
+  'RUN_EXECUTION_POLICY_MISSING',
+  'RUN_EXECUTION_POLICY_INVALID',
+  'DEPENDENCY_BASELINE_REQUIRED',
+  'WORKTREE_MANAGER_UNAVAILABLE',
+  'WORKTREE_RECOVERY_REQUIRED',
+  'PROJECT_REPOSITORY_NOT_AUTHORIZED',
+  'BASE_COMMIT_UNAVAILABLE'
+]);
 
 export function createTrustedMissionRunContext({ actor, projectId, missionId, role = 'worker',
   grants = [], actions = ['launch', 'cancel', 'status'], control = null }) {
@@ -125,8 +144,27 @@ function pickSnapshot(snapshot, snake, camel) {
   return snapshot[camel] ?? snapshot[snake];
 }
 
-function safeErrorMessage(error) {
-  return serializeRuntimeError(classifyRuntimeError(error));
+function auditFailureSummary(message, code, secrets = []) {
+  const redacted = redactSecrets(message ?? '', secrets).trim();
+  const fallback = code || 'RUNTIME_CRASHED';
+  return (redacted || fallback)
+    .slice(0, AUDIT_SUMMARY_LIMIT)
+    .toWellFormed();
+}
+
+function safeErrorMessage(
+  error, secrets = [], { classifyByMessage = false } = {}
+) {
+  const classified = classifyRuntimeError(
+    error, 'RUNTIME_CRASHED', secrets, { classifyByMessage }
+  );
+  const serialized = serializeRuntimeError(classified);
+  return {
+    ...serialized,
+    message: auditFailureSummary(
+      serialized.message, serialized.code, secrets
+    )
+  };
 }
 
 function usageFromEvents(events) {
@@ -176,13 +214,26 @@ export function createMissionRunLauncher({
   }
   const active = new Map();
   const detachedRateLimitSettlementFailures = new Map();
+  const rateLimitSettlementResults = new WeakMap();
+  const providerGuardResultKey = Symbol('providerGuardResult');
+  let settlementFailureSequence = 0;
 
-  function settlementFailureKey(input) {
-    return `${input.runId}\0${input.expectedGeneration}`;
+  function providerGuardOutcome(value) {
+    return { [providerGuardResultKey]: value };
   }
 
-  function rememberDetachedSettlementFailure(input, failure) {
-    const key = settlementFailureKey(input);
+  function providerGuardResultOf(value) {
+    return value && typeof value === 'object'
+      && Object.hasOwn(value, providerGuardResultKey)
+      ? value[providerGuardResultKey] : null;
+  }
+
+  function settlementFailureKey(observation) {
+    return observation.invocationId;
+  }
+
+  function rememberDetachedSettlementFailure(input, failure, observation) {
+    const key = settlementFailureKey(observation);
     if (detachedRateLimitSettlementFailures.size >= 256
         && !detachedRateLimitSettlementFailures.has(key)) {
       detachedRateLimitSettlementFailures.delete(
@@ -190,6 +241,10 @@ export function createMissionRunLauncher({
       );
     }
     detachedRateLimitSettlementFailures.set(key, {
+      invocationId: observation.invocationId,
+      runId: input.runId,
+      generation: input.expectedGeneration,
+      sequence: ++settlementFailureSequence,
       attempts: failure.attempts,
       maximumAttempts: failure.maximumAttempts,
       code: failure.error.code,
@@ -198,9 +253,9 @@ export function createMissionRunLauncher({
     });
   }
 
-  function forgetDetachedSettlementFailure(input) {
+  function forgetDetachedSettlementFailure(observation) {
     detachedRateLimitSettlementFailures.delete(
-      settlementFailureKey(input)
+      settlementFailureKey(observation)
     );
   }
 
@@ -235,6 +290,7 @@ export function createMissionRunLauncher({
       maximumAttempts,
       error: rateLimitSettlementError(error, attempts, maximumAttempts),
       retrySettlement: null,
+      inFlight: null,
       settledResult: null
     };
     const retrySettlement = async () => {
@@ -247,30 +303,41 @@ export function createMissionRunLauncher({
       if (state.attempts >= state.maximumAttempts) {
         throw state.error;
       }
-      state.attempts += 1;
-      try {
-        // Reuse the exact observed Adapter result and invocation identity.
-        // This retry never invokes Credential, Adapter preflight or execute.
-        const receipt = repository.deferRateLimitedRun(
-          settlementInput, observation
-        );
-        forgetDetachedSettlementFailure(settlementInput);
-        state.settledResult = rateLimitLaunchResult(
-          settlementInput.runId, receipt, receipt.replayed === true
-        );
-        return state.settledResult;
-      } catch (nextError) {
-        state.error = rateLimitSettlementError(
-          nextError, state.attempts, state.maximumAttempts
-        );
-        Object.defineProperty(state.error, 'retrySettlement', {
-          value: retrySettlement,
-          enumerable: false,
-          configurable: true
-        });
-        rememberDetachedSettlementFailure(settlementInput, state);
-        throw state.error;
-      }
+      if (state.inFlight) return state.inFlight;
+      state.inFlight = Promise.resolve().then(() => {
+        state.attempts += 1;
+        try {
+          // Reuse the exact observed Adapter result and invocation identity.
+          // This retry never invokes Credential, Adapter preflight or execute.
+          const receipt = repository.deferRateLimitedRun(
+            settlementInput, observation
+          );
+          forgetDetachedSettlementFailure(observation);
+          state.settledResult = rateLimitLaunchResult(
+            settlementInput.runId, receipt, receipt.replayed === true
+          );
+          return state.settledResult;
+        } catch (nextError) {
+          state.error = rateLimitSettlementError(
+            nextError, state.attempts, state.maximumAttempts
+          );
+          Object.defineProperty(state.error, 'retrySettlement', {
+            value: retrySettlement,
+            enumerable: false,
+            configurable: true
+          });
+          rememberDetachedSettlementFailure(
+            settlementInput, state, observation
+          );
+          throw state.error;
+        }
+      });
+      state.inFlight.then(() => {
+        state.inFlight = null;
+      }, () => {
+        state.inFlight = null;
+      });
+      return state.inFlight;
     };
     state.retrySettlement = retrySettlement;
     Object.defineProperty(state.error, 'retrySettlement', {
@@ -286,17 +353,25 @@ export function createMissionRunLauncher({
       const receipt = repository.deferRateLimitedRun(
         settlementInput, observation
       );
-      forgetDetachedSettlementFailure(settlementInput);
+      forgetDetachedSettlementFailure(observation);
       return {
         ok: true,
         receipt
       };
     } catch (error) {
+      if (Number.isSafeInteger(error?.status)
+          && error.status >= 400 && error.status < 500) {
+        // Repository validation/conflict errors are deterministic. They are
+        // reported directly and never spend the transaction-retry budget.
+        return { ok: false, error, failure: null, retryable: false };
+      }
       const failure = createRateLimitSettlementFailure(
         settlementInput, observation, error, 1,
         RATE_LIMIT_SETTLEMENT_MAX_ATTEMPTS
       );
-      rememberDetachedSettlementFailure(settlementInput, failure);
+      rememberDetachedSettlementFailure(
+        settlementInput, failure, observation
+      );
       return {
         ok: false,
         error: failure.error,
@@ -358,7 +433,7 @@ export function createMissionRunLauncher({
     }
   }
 
-  async function awaitControlled(control, operation, stage) {
+  async function awaitControlled(control, operation, stage, onUndelivered = null) {
     assertControlUsable(control, stage);
     let timer = null;
     let unsubscribe = () => {};
@@ -376,14 +451,52 @@ export function createMissionRunLauncher({
         timer?.unref?.();
       }
     });
-    try {
-      return await Promise.race([
-        Promise.resolve().then(operation),
-        cancelled
-      ]);
-    } finally {
+    const cleanup = () => {
       if (timer !== null) clearTimeout(timer);
       unsubscribe();
+    };
+    let observed;
+    try {
+      // Invoke the operation in this JavaScript turn. A slow operation may
+      // still return a Promise, but no extra microtask sits between the
+      // synchronous authorization checks and the first external service call.
+      observed = Promise.resolve(operation());
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+    let decided = false;
+    const deliverUndelivered = result => {
+      if (typeof onUndelivered !== 'function') return;
+      void Promise.resolve()
+        .then(() => onUndelivered(result))
+        .catch(() => {});
+    };
+    try {
+      return await new Promise((resolve, reject) => {
+        observed.then(value => {
+          if (decided) {
+            deliverUndelivered({ ok: true, value });
+            return;
+          }
+          decided = true;
+          resolve(value);
+        }, error => {
+          if (decided) {
+            deliverUndelivered({ ok: false, error });
+            return;
+          }
+          decided = true;
+          reject(error);
+        });
+        cancelled.then(undefined, error => {
+          if (decided) return;
+          decided = true;
+          reject(error);
+        });
+      });
+    } finally {
+      cleanup();
     }
   }
 
@@ -433,7 +546,27 @@ export function createMissionRunLauncher({
     });
   }
 
-  async function preflight(trusted, request, control, launchInput) {
+  async function preflight(
+    trusted, request, control, launchInput, reconcileProviderGuard = null
+  ) {
+    function guarded(operation) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return { kind: 'value', value: operation() };
+        } catch (error) {
+          if (!isProviderGuardError(error)
+              || typeof reconcileProviderGuard !== 'function'
+              || attempt >= MAX_PROVIDER_GUARD_RECHECKS) {
+            throw error;
+          }
+          const resolution = reconcileProviderGuard();
+          if (resolution.kind === 'result') {
+            return { kind: 'result', value: resolution.value };
+          }
+          if (resolution.kind !== 'retry') throw error;
+        }
+      }
+    }
     const ids = {
       projectId: trusted.projectId,
       missionId: trusted.missionId
@@ -465,13 +598,18 @@ export function createMissionRunLauncher({
     assertControlUsable(control, 'pre-adapter-authorized');
     // Read-only fast check before credentials and Adapter hooks. The same
     // mutable facts are checked again under the write lock in beginRunLaunch.
-    repository.validateRunDispatchEligibility({ ...ids, runId:run.id });
-    repository.validateRunLaunchCurrent({
-      ...ids,
-      runId: run.id,
-      actor: trusted.actor,
-      expectedGeneration: request.expectedGeneration
-    }, { requireClaimed: true });
+    const initialEligibility = guarded(() => {
+      repository.validateRunDispatchEligibility({ ...ids, runId:run.id });
+      repository.validateRunLaunchCurrent({
+        ...ids,
+        runId: run.id,
+        actor: trusted.actor,
+        expectedGeneration: request.expectedGeneration
+      }, { requireClaimed: true });
+    });
+    if (initialEligibility.kind === 'result') {
+      return providerGuardOutcome(initialEligibility.value);
+    }
 
     // Worktree ownership is part of pre-permit eligibility. Check it before
     // runtime/adapter lookup, credential access and Adapter preflight so an
@@ -492,24 +630,30 @@ export function createMissionRunLauncher({
         'pre-adapter-workspace'
       );
       assertControlUsable(control, 'pre-adapter-workspace');
-      repository.validateRunLaunchCurrent({
+      const current = guarded(() => repository.validateRunLaunchCurrent({
         ...ids,
         runId: run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      }, { requireClaimed: true });
+      }, { requireClaimed: true }));
+      if (current.kind === 'result') {
+        return providerGuardOutcome(current.value);
+      }
     }
     await awaitControlled(
       control, () => assertRunBaselineCurrent(trusted, run, 'pre-adapter'),
       'pre-adapter-baseline'
     );
     assertControlUsable(control, 'pre-adapter-baseline');
-    repository.validateRunLaunchCurrent({
+    const baselineCurrent = guarded(() => repository.validateRunLaunchCurrent({
       ...ids,
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    }, { requireClaimed: true });
+    }, { requireClaimed: true }));
+    if (baselineCurrent.kind === 'result') {
+      return providerGuardOutcome(baselineCurrent.value);
+    }
 
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
@@ -706,12 +850,15 @@ export function createMissionRunLauncher({
       'pre-adapter-workspace-root'
     );
     assertControlUsable(control, 'pre-adapter-workspace-root');
-    repository.validateRunLaunchCurrent({
+    const workspaceCurrent = guarded(() => repository.validateRunLaunchCurrent({
       ...ids,
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    }, { requireClaimed: true });
+    }, { requireClaimed: true }));
+    if (workspaceCurrent.kind === 'result') {
+      return providerGuardOutcome(workspaceCurrent.value);
+    }
     if (!workspaceObservation.valid) {
       throw createRuntimeError('PATH_OUTSIDE_WORKSPACE', workspaceObservation.message, {
         details: { reason: workspaceObservation.reason }
@@ -741,17 +888,27 @@ export function createMissionRunLauncher({
       // time. A Run that was already claimed before that approval must consume
       // it before credentials can cross the boundary. Ordinary reads above
       // never consume it.
-      assertControlUsable(control, 'pre-adapter-credential');
-      repository.consumeProviderRateLimitRecoveryForLaunch(
-        launchInput, { requireClaimed: true }
-      );
-      await awaitControlled(
+      const inspection = await awaitControlled(
         control,
-        () => credentialStore.inspectBinding({
-          ref: credentialRef, context: credentialBinding
-        }),
+        () => {
+          assertControlUsable(control, 'pre-adapter-credential');
+          const consumed = guarded(() =>
+            repository.consumeProviderRateLimitRecoveryForLaunch(
+              launchInput, { requireClaimed: true }
+            )
+          );
+          if (consumed.kind === 'result') {
+            return providerGuardOutcome(consumed.value);
+          }
+          assertControlUsable(control, 'pre-adapter-credential');
+          return credentialStore.inspectBinding({
+            ref: credentialRef, context: credentialBinding
+          });
+        },
         'pre-adapter-credential'
       );
+      const guardResult = providerGuardResultOf(inspection);
+      if (guardResult) return providerGuardOutcome(guardResult);
       assertControlUsable(control, 'pre-adapter-credential');
     }
     assertControlUsable(control, 'adapter-preflight');
@@ -762,10 +919,14 @@ export function createMissionRunLauncher({
           control,
           async () => {
             assertControlUsable(control, 'adapter-preflight');
-            const preflightCurrent = repository
+            const consumed = guarded(() => repository
               .consumeProviderRateLimitRecoveryForLaunch(
                 launchInput, { requireClaimed: true }
-              );
+              ));
+            if (consumed.kind === 'result') {
+              return providerGuardOutcome(consumed.value);
+            }
+            const preflightCurrent = consumed.value;
             assertControlUsable(control, 'adapter-preflight');
             preflightStartedAt = currentTime();
             // Associate the stable actual-call identity immediately before
@@ -824,50 +985,69 @@ export function createMissionRunLauncher({
                 }
                 throw error;
               }
-              settlementInput.failureSummary =
-                safeErrorMessage(error).message;
-              let settlement = settleAdmittedRateLimit(
+              settlementInput.failureSummary = safeErrorMessage(
+                error, [], { classifyByMessage: false }
+              ).message;
+              const settlement = settleAdmittedRateLimit(
                 settlementInput, observation
               );
-              if (!control.active && !settlement.ok) {
-                settlement = await completeDetachedSettlement(
-                  settlement.failure
-                );
-              }
               return {
                 rateLimited: true,
-                adapterError: error,
                 settlement
               };
             }
           },
-          'adapter-preflight'
+          'adapter-preflight',
+          async delivery => {
+            // Delivery is decided by which side actually won the wait, never
+            // by a later control.active read. If cancellation won, the
+            // observation remains responsible for its bounded retries.
+            const settlement = delivery.ok
+              ? delivery.value?.settlement : null;
+            if (settlement && !settlement.ok && settlement.failure) {
+              await completeDetachedSettlement(settlement.failure);
+            }
+          }
         );
+        const adapterGuardResult = providerGuardResultOf(adapterObservation);
+        if (adapterGuardResult) {
+          return providerGuardOutcome(adapterGuardResult);
+        }
         if (adapterObservation.rateLimited) {
           if (!adapterObservation.settlement.ok) {
             throw adapterObservation.settlement.error;
           }
-          const limitError = adapterObservation.adapterError;
-          limitError.providerRateLimitSettlement =
-            adapterObservation.settlement.receipt;
-          throw limitError;
+          const limitedError = createRuntimeError(
+            'RATE_LIMITED', 'Adapter 预检触发限流', { status: 429 }
+          );
+          rateLimitSettlementResults.set(
+            limitedError, adapterObservation.settlement.receipt
+          );
+          throw limitedError;
         }
       } catch (error) {
         throw error;
       }
       assertControlUsable(control, 'adapter-preflight');
-      repository.validateRunLaunchCurrent({
+      const afterAdapter = guarded(() => repository.validateRunLaunchCurrent({
         ...ids,
         runId: run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      }, { requireClaimed: true });
+      }, { requireClaimed: true }));
+      if (afterAdapter.kind === 'result') {
+        return providerGuardOutcome(afterAdapter.value);
+      }
     }
     if (typeof adapter.preflight !== 'function') {
       assertControlUsable(control, 'adapter-preflight');
-      repository.consumeProviderRateLimitRecoveryForLaunch(
-        launchInput, { requireClaimed: true }
-      );
+      const consumed = guarded(() => repository
+        .consumeProviderRateLimitRecoveryForLaunch(
+          launchInput, { requireClaimed: true }
+        ));
+      if (consumed.kind === 'result') {
+        return providerGuardOutcome(consumed.value);
+      }
       assertControlUsable(control, 'adapter-preflight');
       preflightStartedAt = currentTime();
     }
@@ -886,12 +1066,15 @@ export function createMissionRunLauncher({
         'post-adapter-preflight-workspace'
       );
       assertControlUsable(control, 'post-adapter-preflight-workspace');
-      repository.validateRunLaunchCurrent({
+      const postWorkspace = guarded(() => repository.validateRunLaunchCurrent({
         ...ids,
         runId: run.id,
         actor: trusted.actor,
         expectedGeneration: request.expectedGeneration
-      }, { requireClaimed: true });
+      }, { requireClaimed: true }));
+      if (postWorkspace.kind === 'result') {
+        return providerGuardOutcome(postWorkspace.value);
+      }
       if (!sameRunWorkspaceRoot(workspaceObservation, postAdapterWorkspace)) {
         throw createRuntimeError('PATH_OUTSIDE_WORKSPACE',
           'Adapter preflight 期间 Run 工作区被替换，拒绝继续启动', {
@@ -907,12 +1090,15 @@ export function createMissionRunLauncher({
       'post-adapter-preflight-baseline'
     );
     assertControlUsable(control, 'post-adapter-preflight-baseline');
-    repository.validateRunLaunchCurrent({
+    const finalPreflight = guarded(() => repository.validateRunLaunchCurrent({
       ...ids,
       runId: run.id,
       actor: trusted.actor,
       expectedGeneration: request.expectedGeneration
-    }, { requireClaimed: true });
+    }, { requireClaimed: true }));
+    if (finalPreflight.kind === 'result') {
+      return providerGuardOutcome(finalPreflight.value);
+    }
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
@@ -962,8 +1148,8 @@ export function createMissionRunLauncher({
     }
   }
 
-  async function postLaunchFailure(input, plan, error) {
-    const serialized = safeErrorMessage(error);
+  async function postLaunchFailure(input, plan, error, secrets = []) {
+    const serialized = safeErrorMessage(error, secrets);
     let stateRecorded = true;
     let stateRecordErrorCode = null;
     try {
@@ -1025,8 +1211,10 @@ export function createMissionRunLauncher({
     }
   }
 
-  async function markUncertain(input, plan, error, visibleResult = null, started = true) {
-    const serialized = safeErrorMessage(error);
+  async function markUncertain(
+    input, plan, error, visibleResult = null, started = true, secrets = []
+  ) {
+    const serialized = safeErrorMessage(error, secrets);
     let recorded = true;
     let persistedRunState = null;
     let persistedDispatchStatus = null;
@@ -1121,6 +1309,50 @@ export function createMissionRunLauncher({
     }
   }
 
+  function resolveProviderGuardRequeue(deferred, runId) {
+    if (deferred?.command) {
+      if (deferred.command.operation === 'launch') {
+        return {
+          kind: 'result',
+          value: replayLaunchResult(runId, {
+            ...deferred.command.receipt,
+            replayed: true
+          })
+        };
+      }
+      if (['rate-limit-defer', 'rate-limit-requeue']
+        .includes(deferred.command.operation)) {
+        return {
+          kind: 'result',
+          value: rateLimitLaunchResult(
+            runId, deferred.command.receipt, true
+          )
+        };
+      }
+      throw createRuntimeError(
+        'IDEMPOTENCY_KEY_CONFLICT',
+        '相同启动请求键已用于其他操作或内容'
+      );
+    }
+    if (deferred?.requeued === true) {
+      return {
+        kind: 'result',
+        value: rateLimitLaunchResult(
+          runId, deferred, deferred.replayed === true
+        )
+      };
+    }
+    if (deferred?.retryRequired === true) return { kind: 'retry' };
+    throw createRuntimeError(
+      'PROVIDER_RATE_LIMITED', '无法确认当前 Provider 守卫结果'
+    );
+  }
+
+  function isProviderGuardError(error) {
+    return ['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED']
+      .includes(error?.code);
+  }
+
   async function launch(trustedInput, rawRequest) {
     const trusted = requireTrusted(trustedInput, 'launch');
     const request = requireRequest(rawRequest, requestFields);
@@ -1159,58 +1391,108 @@ export function createMissionRunLauncher({
       ),
       label: `manual-launch:${request.runId}:${request.expectedGeneration}`
     });
+    const reconcilePrePermitGuard = () => resolveProviderGuardRequeue(
+      repository.requeueProviderBlockedClaim(launchInput), request.runId
+    );
+    function validatePrePermitCurrent(runId) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          repository.validateRunLaunchCurrent({
+            ...ids,
+            runId,
+            actor: trusted.actor,
+            expectedGeneration: request.expectedGeneration
+          }, { requireClaimed: true });
+          return null;
+        } catch (error) {
+          if (!isProviderGuardError(error)
+              || attempt >= MAX_PROVIDER_GUARD_RECHECKS) throw error;
+          const resolution = reconcilePrePermitGuard();
+          if (resolution.kind === 'result') return resolution.value;
+          if (resolution.kind !== 'retry') throw error;
+        }
+      }
+    }
+    function isManagedExecutionAttempt() {
+      if (initialRun?.runType !== 'execution') return false;
+      try {
+        return repository.getRunExecutionPolicy({
+          ...ids, runId: initialRun.id
+        })?.lifecycleManaged === true;
+      } catch {
+        return false;
+      }
+    }
     let plan;
-    try {
-      plan = await preflight(trusted, request, control, launchInput);
-    } catch (error) {
-      const replay = error?.code === 'IDEMPOTENCY_KEY_CONFLICT'
-        ? null : replayMatchingLaunchCommand(launchInput);
-      const priorCommand = repository.getExecutionCommandReceipt({
-        ...ids,
-        actor: trusted.actor,
-        idempotencyKey: request.idempotencyKey
-      });
-      if (error?.code === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED') {
-        // The real Adapter result is held by the retry closure on this error.
-        // A later launch request must not be used to disguise the missing
-        // settlement as a fresh Adapter call.
-        throw error;
-      }
-      if (error?.code === 'RATE_LIMITED'
-          && error.providerRateLimitSettlement) {
-        const deferred = error.providerRateLimitSettlement;
-        // A matching launch receipt created while this Adapter preflight was
-        // running is still the public replay result. The just-observed
-        // Provider effect has already been settled under an internal
-        // idempotency identity and must not be hidden or counted twice.
-        const ownRateLimitReceipt = priorCommand?.operation === 'rate-limit-defer'
-          && priorCommand.receipt?.preflightInvocationId
-            === deferred.preflightInvocationId;
-        if (replay && !ownRateLimitReceipt) return replay;
-        return rateLimitLaunchResult(
-          request.runId, deferred, deferred.replayed === true
+    for (let guardAttempt = 0; ; guardAttempt += 1) {
+      try {
+        const prepared = await preflight(
+          trusted, request, control, launchInput, reconcilePrePermitGuard
         );
-      }
-      if (replay) return replay;
-      if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
-          && initialDispatch?.status === 'claimed') {
-        const deferred = repository.requeueProviderBlockedClaim(launchInput);
-        return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
-      }
-      if (initialDispatch?.status === 'claimed'
-          && error?.code !== 'SCHEDULER_DISPATCH_STOPPED'
-          && (
-            error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
-            || control.preflightFailureSource === 'adapter'
-          )) {
-        error.preflightFailureSource = 'adapter';
-        await postPreflightFailure({
+        const guardResult = providerGuardResultOf(prepared);
+        if (guardResult) return guardResult;
+        plan = prepared;
+        break;
+      } catch (error) {
+        const replay = error?.code === 'IDEMPOTENCY_KEY_CONFLICT'
+          ? null : replayMatchingLaunchCommand(launchInput);
+        const priorCommand = repository.getExecutionCommandReceipt({
           ...ids,
           actor: trusted.actor,
-          generation: request.expectedGeneration
-        }, initialRun, error);
+          idempotencyKey: request.idempotencyKey
+        });
+        if (error?.code === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED') {
+          // The real Adapter result is held by the retry closure on this error.
+          // A later launch request must not disguise the missing settlement as
+          // a fresh Adapter call.
+          throw error;
+        }
+        const deferred = error?.code === 'RATE_LIMITED'
+          ? rateLimitSettlementResults.get(error) : null;
+        if (deferred) {
+          // A matching launch receipt created while this Adapter preflight was
+          // running remains the public replay result. The real observation was
+          // already settled under its own internal identity.
+          const ownRateLimitReceipt = priorCommand?.operation
+              === 'rate-limit-defer'
+            && priorCommand.receipt?.preflightInvocationId
+              === deferred.preflightInvocationId;
+          if (replay && !ownRateLimitReceipt) return replay;
+          return rateLimitLaunchResult(
+            request.runId, deferred, deferred.replayed === true
+          );
+        }
+        if (replay) return replay;
+        if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED']
+          .includes(error?.code)
+            && initialDispatch?.status === 'claimed') {
+          const rechecked = resolveProviderGuardRequeue(
+            repository.requeueProviderBlockedClaim(launchInput),
+            request.runId
+          );
+          if (rechecked.kind === 'result') return rechecked.value;
+          if (rechecked.kind === 'retry'
+              && guardAttempt < MAX_PROVIDER_GUARD_RECHECKS) continue;
+        }
+        const preparationFailure = PREFLIGHT_PREPARATION_FAILURE_CODES
+          .has(error?.code);
+        const managedPreparationFailure = preparationFailure
+          && isManagedExecutionAttempt();
+        if (initialDispatch?.status === 'claimed'
+            && error?.code !== 'SCHEDULER_DISPATCH_STOPPED'
+            && (
+              error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
+              || control.preflightFailureSource === 'adapter'
+              || managedPreparationFailure
+            )) {
+          await postPreflightFailure({
+            ...ids,
+            actor: trusted.actor,
+            generation: request.expectedGeneration
+          }, initialRun, error);
+        }
+        throw error;
       }
-      throw error;
     }
     let strictCurrent;
     try {
@@ -1232,12 +1514,8 @@ export function createMissionRunLauncher({
         )
         : null;
       assertControlUsable(control, 'pre-permit-workspace');
-      repository.validateRunLaunchCurrent({
-        ...ids,
-        runId: plan.run.id,
-        actor: trusted.actor,
-        expectedGeneration: request.expectedGeneration
-      }, { requireClaimed: true });
+      const guardResult = validatePrePermitCurrent(plan.run.id);
+      if (guardResult) return guardResult;
     } catch (error) {
       const replay = replayMatchingLaunchCommand(launchInput);
       if (replay) return replay;
@@ -1291,19 +1569,28 @@ export function createMissionRunLauncher({
     }
 
     let permit;
-    try {
-      permit = repository.beginRunLaunch(launchInput);
-    } catch (error) {
-      if (error?.code !== 'IDEMPOTENCY_KEY_CONFLICT') {
-        const replay = replayMatchingLaunchCommand(launchInput);
-        if (replay) return replay;
+    for (let guardAttempt = 0; ; guardAttempt += 1) {
+      try {
+        permit = repository.beginRunLaunch(launchInput);
+        break;
+      } catch (error) {
+        if (error?.code !== 'IDEMPOTENCY_KEY_CONFLICT') {
+          const replay = replayMatchingLaunchCommand(launchInput);
+          if (replay) return replay;
+        }
+        if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED']
+          .includes(error?.code)
+            && initialDispatch?.status === 'claimed') {
+          const rechecked = resolveProviderGuardRequeue(
+            repository.requeueProviderBlockedClaim(launchInput),
+            request.runId
+          );
+          if (rechecked.kind === 'result') return rechecked.value;
+          if (rechecked.kind === 'retry'
+              && guardAttempt < MAX_PROVIDER_GUARD_RECHECKS) continue;
+        }
+        throw error;
       }
-      if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED'].includes(error?.code)
-          && initialDispatch?.status === 'claimed') {
-        const deferred = repository.requeueProviderBlockedClaim(launchInput);
-        return rateLimitLaunchResult(request.runId, deferred, deferred.replayed === true);
-      }
-      throw error;
     }
     if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
     control.setPhase('post-permit');
@@ -1401,18 +1688,21 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
-        }, plan, error, null, false);
+        }, plan, error, null, false, secrets);
       }
       if (plan.credentialRef) {
         try {
-          assertControlUsable(control, 'post-permit-credential');
-          repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
           credential = await awaitControlled(
             control,
-            () => credentialStore.resolve({
-              ref: plan.credentialRef,
-              context: plan.credentialBinding
-            }),
+            () => {
+              assertControlUsable(control, 'post-permit-credential');
+              repository.consumeProviderRateLimitRecoveryForLaunch(launchInput);
+              assertControlUsable(control, 'post-permit-credential');
+              return credentialStore.resolve({
+                ref: plan.credentialRef,
+                context: plan.credentialBinding
+              });
+            },
             'post-permit-credential'
           );
           assertControlUsable(control, 'post-permit-credential');
@@ -1421,7 +1711,7 @@ export function createMissionRunLauncher({
         } catch (error) {
           return await markUncertain({
             ...ids, actor:trusted.actor, generation:request.expectedGeneration
-          }, plan, error, null, false);
+          }, plan, error, null, false, secrets);
         }
       }
       let executionWorkspacePath = plan.workspacePath;
@@ -1459,7 +1749,7 @@ export function createMissionRunLauncher({
         } catch (error) {
           return await markUncertain({
             ...ids, actor:trusted.actor, generation:request.expectedGeneration
-          }, plan, error, null, false);
+          }, plan, error, null, false, secrets);
         }
       }
       try {
@@ -1480,7 +1770,7 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
-        }, plan, error, null, false);
+        }, plan, error, null, false, secrets);
       }
       const subagentController = plan.subagents.mode === 'native'
         ? createSubagentBudgetController({
@@ -1696,19 +1986,21 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
-        }, plan, error, null, false);
+        }, plan, error, null, false, secrets);
       }
 
       let rawResult;
       try {
         rawResult = await plan.adapter.execute(executionContext);
       } catch (error) {
-        const classified = classifyRuntimeError(error, 'RUNTIME_CRASHED', secrets);
+        const classified = classifyRuntimeError(
+          error, 'RUNTIME_CRASHED', secrets, { classifyByMessage: false }
+        );
         const reportedStarted = error?.started === true || startedConfirmed;
         if (!reportedStarted) {
           return await postLaunchFailure({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
-          }, plan, classified);
+          }, plan, classified, secrets);
         }
         const errorStatus = typeof error?.processStatus === 'string'
           ? error.processStatus : 'unknown';
@@ -1732,7 +2024,7 @@ export function createMissionRunLauncher({
         if (outcome.disposition !== 'failed') {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, outcomeError, null, reportedStarted);
+          }, plan, outcomeError, null, reportedStarted, secrets);
         }
         const normalizedError = serializeRuntimeError(outcomeError);
         try {
@@ -1766,14 +2058,14 @@ export function createMissionRunLauncher({
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, recordError, null, reportedStarted);
+          }, plan, recordError, null, reportedStarted, secrets);
         }
       }
       await subagentEventQueue;
       if (subagentEventError) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, subagentEventError, null, startedConfirmed);
+        }, plan, subagentEventError, null, startedConfirmed, secrets);
       }
 
       let result;
@@ -1786,7 +2078,7 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, error, null, startedConfirmed);
+        }, plan, error, null, startedConfirmed, secrets);
       }
       activeEntry.sessionId = result.runtimeSessionId ?? activeEntry.sessionId;
       activeEntry.processId = result.processId ?? activeEntry.processId;
@@ -1805,7 +2097,7 @@ export function createMissionRunLauncher({
         } catch (error) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, error,result);
+          }, plan, error, result, true, secrets);
         }
       }
       if (result.logRef) {
@@ -1821,7 +2113,7 @@ export function createMissionRunLauncher({
         } catch (error) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, error,result);
+          }, plan, error, result, true, secrets);
         }
       }
 
@@ -1891,7 +2183,7 @@ export function createMissionRunLauncher({
       } catch (error) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, error,result);
+        }, plan, error, result, true, secrets);
       }
 
       const outcome = classifyAdapterOutcome(result,{
@@ -1905,12 +2197,12 @@ export function createMissionRunLauncher({
       if (outcome.disposition === 'uncertain') {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, outcomeError, result);
+        }, plan, outcomeError, result, true, secrets);
       }
       if (outcome.disposition === 'launch_failure') {
         return await postLaunchFailure({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration, request
-        }, plan, outcomeError);
+        }, plan, outcomeError, secrets);
       }
       if (outcome.disposition === 'cancelled') {
         try {
@@ -1934,7 +2226,7 @@ export function createMissionRunLauncher({
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, recordError, result, startedConfirmed);
+          }, plan, recordError, result, startedConfirmed, secrets);
         }
       }
       if (outcome.disposition === 'failed') {
@@ -1964,7 +2256,7 @@ export function createMissionRunLauncher({
         } catch (recordError) {
           return await markUncertain({
             ...ids, actor: trusted.actor, generation: request.expectedGeneration
-          }, plan, recordError, result, startedConfirmed);
+          }, plan, recordError, result, startedConfirmed, secrets);
         }
       }
 
@@ -2011,7 +2303,7 @@ export function createMissionRunLauncher({
       } catch (recordError) {
         return await markUncertain({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
-        }, plan, recordError, result, startedConfirmed);
+        }, plan, recordError, result, startedConfirmed, secrets);
       }
     } finally {
       credential = null;
@@ -2227,9 +2519,24 @@ export function createMissionRunLauncher({
     if (!run) throw createRuntimeError('RUN_NOT_FOUND', '当前 Mission 下不存在该 Run');
     const dispatch = repository.getRunDispatch({ ...ids, runId });
     const activeEntry = active.get(`${runId}\0${run.leaseGeneration}`);
-    const settlementFailure = detachedRateLimitSettlementFailures.get(
-      `${runId}\0${run.leaseGeneration}`
-    );
+    const settlementFailures = [...detachedRateLimitSettlementFailures.values()]
+      .filter(item => item.runId === runId)
+      .sort((left, right) => left.sequence - right.sequence)
+      .slice(-64)
+      .map(item => ({
+        invocationId: item.invocationId,
+        generation: item.generation,
+        attempts: item.attempts,
+        maximumAttempts: item.maximumAttempts,
+        terminal: item.attempts >= item.maximumAttempts,
+        code: item.code,
+        message: item.message,
+        retryAvailable: Boolean(item.retrySettlement)
+          && item.attempts < item.maximumAttempts
+      }));
+    const settlementFailure = settlementFailures
+      .filter(item => item.generation === run.leaseGeneration)
+      .at(-1) || null;
     let exitCode = run.exitCode ?? null;
     if (exitCode === null && ['exited', 'closed'].includes(dispatch?.status)) {
       const exitEvents = repository.listRunEventsAfterCursor({
@@ -2298,14 +2605,8 @@ export function createMissionRunLauncher({
         confirmed: cancelConfirmed,
         status: cancelConfirmed ? 'confirmed' : cancelRequested ? 'requested' : 'none'
       },
-      rateLimitSettlementFailure: settlementFailure ? {
-        attempts: settlementFailure.attempts,
-        maximumAttempts: settlementFailure.maximumAttempts,
-        code: settlementFailure.code,
-        message: settlementFailure.message,
-        retryAvailable: Boolean(settlementFailure.retrySettlement)
-          && settlementFailure.attempts < settlementFailure.maximumAttempts
-      } : null,
+      rateLimitSettlementFailure: settlementFailure,
+      rateLimitSettlementFailures: settlementFailures,
       failureCode: run.failureCode ?? null,
       verification
     };

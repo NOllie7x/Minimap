@@ -191,6 +191,7 @@ export function createRunFixture({
   databaseFile = ':memory:',
   workstreams = null,
   workerBudget = null,
+  missionBudget = null,
   workerExecutionPolicy = null,
   workerCredentialRef = null,
   workerRequirements = {},
@@ -280,7 +281,9 @@ export function createRunFixture({
     baseCommit:sha256('base-commit').slice(0,40),
     leadAgentId:planner.id,
     concurrencyLimit,
-    budget:{ tokens:5000,cost_micros:5000,wall_time_seconds:300,turns:100 }
+    budget: missionBudget || {
+      tokens:5000,cost_micros:5000,wall_time_seconds:300,turns:100
+    }
   });
   const setup = {
     name,root,file,database,repository,identity,runtimeMatrix,

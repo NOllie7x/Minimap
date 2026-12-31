@@ -32,7 +32,9 @@ import {
 import {
   PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
   PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND,
-  providerRateLimitDecisionIsCurrent
+  providerRateLimitDecisionIsCurrent,
+  providerRateLimitDecisions,
+  readProviderRateLimitState
 } from './provider-rate-limit-state.js';
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -2322,10 +2324,11 @@ export function createRepository({
         PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
       ].includes(current.context?.kind)) {
         const provider = current.context.provider;
-        if (typeof provider !== 'string'
+        const closing = outcome === 'cancelled';
+        if (!closing && (typeof provider !== 'string'
             || !providerRateLimitDecisionIsCurrent(
               database, row, provider, currentTime()
-            )) {
+            ))) {
           throw repositoryError(409, 'RATE_LIMIT_DECISION_STALE',
             'Provider 限流状态已变化或决定不属于当前处置事实', {
               decisionId,
@@ -4301,14 +4304,56 @@ export function createRepository({
           }
         }
       }
-      const stillPending = database.prepare(`
-        SELECT id FROM human_decisions
+      const pendingRows = database.prepare(`
+        SELECT id,type,status,context_json FROM human_decisions
         WHERE project_id = ? AND mission_id = ? AND status = 'pending'
         ORDER BY requested_at ASC, id ASC
-      `).all(command.projectId, command.missionId)
+      `).all(command.projectId, command.missionId);
+      const providerPendingState = new Map();
+      for (const pendingRow of pendingRows) {
+        let context = null;
+        try { context = pendingRow.context_json
+          ? JSON.parse(pendingRow.context_json) : null; } catch { context = null; }
+        if (![
+          PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
+          PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
+        ].includes(context?.kind)) continue;
+        if (typeof context.provider !== 'string' || !context.provider) continue;
+        if (!providerPendingState.has(context.provider)) {
+          const providerState = readProviderRateLimitState(
+            database, context.provider
+          );
+          const decisions = providerState
+            ? providerRateLimitDecisions(database, providerState, command.now)
+            : { pending: [], effective: [], conflict: null };
+          providerPendingState.set(context.provider, {
+            pendingIds: new Set(decisions.pending.map(item => item.id)),
+            conflict: Boolean(decisions.conflict)
+          });
+        }
+      }
+      const stillPending = pendingRows
         .filter(item => item.id !== preservedWaitingApproval
           && !(waitingApprovalDecision?.status !== 'pending'
-            && item.id === waitingApprovalDecision?.id));
+            && item.id === waitingApprovalDecision?.id))
+        .filter(item => {
+          let context = null;
+          try { context = item.context_json
+            ? JSON.parse(item.context_json) : null; } catch { context = null; }
+          if (![
+            PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
+            PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
+          ].includes(context?.kind)) return true;
+          if (typeof context.provider !== 'string' || !context.provider) {
+            // Corrupt provider-decision context is not proof that the pending
+            // work is stale; keep the explicit cancel path as its only safe
+            // close operation.
+            return true;
+          }
+          const state = providerPendingState.get(context.provider);
+          return state?.conflict === true
+            || state?.pendingIds.has(item.id) === true;
+        });
       if (stillPending.length) {
         throw repositoryError(409, 'MISSION_BLOCKER_PENDING', '仍有未解决的人工 Decision，不能恢复 Mission', {
           pendingDecisionIds: stillPending.map(item => item.id)

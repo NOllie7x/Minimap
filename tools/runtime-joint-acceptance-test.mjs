@@ -316,16 +316,22 @@ async function preGrantHostileCases() {
     } finally { closePreparedRun(prepared); }
   }
   {
-    const { prepared, adapter, matrix } = await scenario('budget', {
-      missionBudget: { tokens: 0 }
-    });
+    const { prepared, adapter, matrix } = await scenario('budget', {});
     const launcher = createMissionRunLauncher({
       repository: prepared.repository, runtimeMatrix: matrix, adapters: [adapter]
     });
     try {
+      // R7-01 requires a lawful claim to have happened before this later
+      // budget exhaustion; the pre-claim zero-budget case lives in S46.
+      prepared.database.prepare(`UPDATE missions
+        SET budget_json=json_set(budget_json,'$.tokens',0)
+        WHERE id='m'`).run();
       await expectCode(() => launcher.launch(trusted(), request(prepared.run.id)),
         'BUDGET_EXHAUSTED', 409);
       assert.equal(adapter.calls, 0);
+      assert.equal(prepared.repository.getRunDispatch({
+        projectId: 'p', missionId: 'm', runId: prepared.run.id
+      }).status, 'claimed');
       assert.equal(projectEvents(prepared, prepared.run.id)
         .some(event => event.type === 'run.launch_requested'), false);
     } finally { closePreparedRun(prepared); }

@@ -218,8 +218,14 @@ export function createRuntimeError(code, message, options = {}) {
   return error;
 }
 
-export function classifyRuntimeError(error, fallbackCode = 'RUNTIME_CRASHED', secrets = []) {
+export function classifyRuntimeError(
+  error, fallbackCode = 'RUNTIME_CRASHED', secrets = [],
+  { classifyByMessage = true } = {}
+) {
   if (error?.code && TAXONOMY[error.code]) return error;
+  if (!classifyByMessage) {
+    return createRuntimeError(fallbackCode, 'Runtime 执行失败', { secrets });
+  }
   const message = redactSecrets(error?.message || String(error || ''), secrets);
   if (/timeout|timed out|etimedout/i.test(message)) return createRuntimeError('RUN_TIMEOUT', '执行超时');
   if (/rate.?limit|\b429\b/i.test(message)) return createRuntimeError('RATE_LIMITED', 'Provider 触发限流');

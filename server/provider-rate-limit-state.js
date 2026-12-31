@@ -86,7 +86,8 @@ export function providerRateLimitWaitingState(database, {
 export function providerRateLimitRecoveryRunIsWaiting(database, {
   projectId, missionId, planId, taskId, runId, provider,
   attempt, generation, now,
-  waitingStateSequence, waitingStateEventId, waitingStateEventType
+  waitingStateSequence, waitingStateEventId, waitingStateEventType,
+  allowBlockedMission = false
 }) {
   if (![projectId, missionId, planId, taskId, runId, provider]
     .every(value => typeof value === 'string' && value)
@@ -146,7 +147,8 @@ export function providerRateLimitRecoveryRunIsWaiting(database, {
   if (!target || target.attempt !== attempt
       || target.lease_generation !== generation
       || target.runState !== 'dispatching'
-      || target.missionState !== 'running'
+      || !['running', 'blocked'].includes(target.missionState)
+      || (target.missionState === 'blocked' && allowBlockedMission !== true)
       || target.archivedAt !== null) {
     return false;
   }
@@ -184,87 +186,249 @@ export function providerRateLimitRecoveryRunIsWaiting(database, {
     && current.eventType === waitingStateEventType;
 }
 
+function decisionRateLimitRevision(row, context, state) {
+  if (Number.isSafeInteger(context.rateLimitRevision)) {
+    return context.rateLimitRevision;
+  }
+  return context.kind === PROVIDER_RATE_LIMIT_EXHAUSTED_KIND
+    && row.id === state.decisionId ? state.revision : null;
+}
+
+function decisionPredecessor(context) {
+  if (Object.hasOwn(context, 'predecessorDecisionId')) {
+    return {
+      known: true,
+      valid: context.predecessorDecisionId === null
+        || (typeof context.predecessorDecisionId === 'string'
+          && context.predecessorDecisionId.length > 0),
+      value: context.predecessorDecisionId
+    };
+  }
+  return { known: false, valid: true, value: null };
+}
+
+// Disposition order is an append-only predecessor chain stored in each
+// immutable Human Decision context. It is deliberately independent of the
+// decision's current status, so a rejected/replaced item never makes an older
+// approval current again.
+export function providerRateLimitDispositionChain(database, state) {
+  const empty = { tip: null, rows: [], conflict: null };
+  if (!state?.provider || !Number.isSafeInteger(state.revision)
+      || state.revision < 1) return empty;
+  const stored = database.prepare(`SELECT id,project_id,mission_id,plan_id,
+      task_id,run_id,status,context_json,resolution_json,requested_by,
+      requested_at,expires_at,resolved_by,resolved_at
+    FROM human_decisions
+    WHERE type='clarification'
+      AND status IN ('pending','approved','rejected','expired','cancelled')
+      AND json_extract(context_json,'$.provider')=?
+      AND json_extract(context_json,'$.kind') IN (?,?)`).all(
+    state.provider,
+    PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
+    PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND
+  );
+  const candidates = [];
+  for (const row of stored) {
+    const context = decisionContext(row);
+    if (!context || context.provider !== state.provider
+        || decisionRateLimitRevision(row, context, state) !== state.revision) {
+      continue;
+    }
+    const predecessor = decisionPredecessor(context);
+    if (!predecessor.valid) {
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: 'provider_rate_limit_disposition_order_invalid'
+      };
+    }
+    if (!predecessor.known
+        && row.id !== state.decisionId) {
+      // Legacy rows without an immutable predecessor cannot be ordered safely.
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: 'provider_rate_limit_disposition_order_missing'
+      };
+    }
+    candidates.push({ row, context, predecessor });
+  }
+  if (candidates.length === 0) return empty;
+  const byId = new Map(candidates.map(item => [item.row.id, item]));
+  let root = null;
+  if (state.decisionId !== null && state.decisionId !== undefined) {
+    root = byId.get(state.decisionId) || null;
+    if (!root) {
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: 'provider_rate_limit_disposition_root_missing'
+      };
+    }
+  } else {
+    const roots = candidates.filter(item => item.predecessor.known
+      && item.predecessor.value === null);
+    if (roots.length !== 1) {
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: roots.length === 0
+          ? 'provider_rate_limit_disposition_root_missing'
+          : 'provider_rate_limit_disposition_multiple_roots'
+      };
+    }
+    root = roots[0];
+  }
+  const successors = new Map();
+  for (const item of candidates) {
+    const predecessor = item.predecessor.known
+      ? item.predecessor.value : null;
+    if (predecessor === null) continue;
+    if (!byId.has(predecessor)) {
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: 'provider_rate_limit_disposition_predecessor_missing'
+      };
+    }
+    const list = successors.get(predecessor) || [];
+    list.push(item);
+    successors.set(predecessor, list);
+  }
+  const visited = new Set();
+  let current = root;
+  for (;;) {
+    if (visited.has(current.row.id)) {
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: 'provider_rate_limit_disposition_cycle'
+      };
+    }
+    visited.add(current.row.id);
+    const next = successors.get(current.row.id) || [];
+    if (next.length > 1) {
+      return {
+        tip: null,
+        rows: candidates,
+        conflict: 'provider_rate_limit_disposition_multiple_successors'
+      };
+    }
+    if (next.length === 0) break;
+    current = next[0];
+  }
+  if (visited.size !== candidates.length) {
+    return {
+      tip: null,
+      rows: candidates,
+      conflict: 'provider_rate_limit_disposition_unlinked_decision'
+    };
+  }
+  return { tip: current.row, rows: candidates, conflict: null };
+}
+
+function decisionWaitingBinding(context) {
+  return decisionWaitingStateBinding(context) || {};
+}
+
+function waitingArgumentsForDecision(row, context, state, now, extra = {}) {
+  return {
+    projectId: row.project_id,
+    missionId: row.mission_id,
+    planId: row.plan_id,
+    taskId: row.task_id,
+    runId: context.kind === PROVIDER_RATE_LIMIT_EXHAUSTED_KIND
+      ? state.runId : row.run_id,
+    provider: state.provider,
+    attempt: context.attempt,
+    generation: context.generation,
+    now,
+    ...decisionWaitingBinding(context),
+    ...extra
+  };
+}
+
 export function providerRateLimitDecisionMatchesState(database, row, state, now) {
   if (!state?.provider) return false;
   const context = decisionContext(row);
   if (!context || context.provider !== state.provider) return false;
+  if (decisionRateLimitRevision(row, context, state) !== state.revision) {
+    return false;
+  }
   if (context.kind === PROVIDER_RATE_LIMIT_EXHAUSTED_KIND) {
-    if (row.id !== state.decisionId) return false;
     if (context.runId !== state.runId
         || context.generation !== state.generation) return false;
-    if (context.rateLimitRevision !== undefined
-        && context.rateLimitRevision !== state.revision) return false;
-    const waitingStateBinding = decisionWaitingStateBinding(context);
     return Boolean(row.run_id) && row.run_id === state.runId
-      && providerRateLimitRecoveryRunIsWaiting(database, {
-        projectId: state.projectId,
-        missionId: state.missionId,
-        planId: state.planId,
-        taskId: state.taskId,
-        runId: state.runId,
-        provider: state.provider,
-        attempt: state.attempt,
-        generation: state.generation,
-        now,
-        ...(waitingStateBinding || {})
-      });
+      && providerRateLimitRecoveryRunIsWaiting(
+        database,
+        waitingArgumentsForDecision(row, context, state, now)
+      );
   }
   if (context.kind === PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND) {
     if (!Number.isSafeInteger(context.waitingStateSequence)
         || context.waitingStateSequence < 0) return false;
-    return context.rateLimitRevision === state.revision
-      && context.runId === row.run_id
-      && providerRateLimitRecoveryRunIsWaiting(database, {
-        projectId: row.project_id,
-        missionId: row.mission_id,
-        planId: row.plan_id,
-        taskId: row.task_id,
-        runId: row.run_id,
-        provider: state.provider,
-        attempt: context.attempt,
-        generation: context.generation,
-        now,
-        waitingStateSequence: context.waitingStateSequence,
-        waitingStateEventId: context.waitingStateEventId,
-        waitingStateEventType: context.waitingStateEventType
-      });
+    return context.runId === row.run_id
+      && providerRateLimitRecoveryRunIsWaiting(
+        database,
+        waitingArgumentsForDecision(row, context, state, now)
+      );
   }
   return false;
 }
 
 export function providerRateLimitDecisions(database, state, now) {
-  if (!state) return { pending: [], effective: [], conflict: null };
-  const rows = database.prepare(`SELECT id,project_id,mission_id,plan_id,
-      task_id,run_id,status,context_json,resolution_json,requested_by,
-      requested_at,expires_at,resolved_by,resolved_at
-    FROM human_decisions
-    WHERE type='clarification' AND status IN ('pending','approved')
-    ORDER BY id`).all();
-  const pending = [];
-  const effective = [];
-  for (const row of rows) {
-    if (row.expires_at !== null
-        && (!Number.isFinite(Date.parse(now))
-          || Date.parse(row.expires_at) <= Date.parse(now))) continue;
-    if (!providerRateLimitDecisionMatchesState(database, row, state, now)) continue;
-    if (row.status === 'pending') {
-      pending.push(row);
-      continue;
-    }
-    if (row.status === 'approved'
-        && decisionResolution(row)?.action === 'retry') {
-      effective.push(row);
-    }
+  if (!state) {
+    return { pending: [], effective: [], blocking: null, conflict: null };
   }
-  const conflict = pending.length > 1 || effective.length > 1
-    || (pending.length > 0 && effective.length > 0)
-    ? 'multiple_provider_rate_limit_decisions'
-    : null;
-  return { pending, effective, conflict };
+  const chain = providerRateLimitDispositionChain(database, state);
+  if (chain.conflict) {
+    return {
+      pending: [], effective: [], blocking: null, conflict: chain.conflict
+    };
+  }
+  if (state.status !== 'exhausted' || !chain.tip) {
+    return { pending: [], effective: [], blocking: null, conflict: null };
+  }
+  const row = chain.tip;
+  const context = decisionContext(row);
+  const unexpired = row.expires_at === null
+    || (Number.isFinite(Date.parse(now))
+      && Date.parse(row.expires_at) > Date.parse(now));
+  const approvedRetry = row.status === 'approved'
+    && decisionResolution(row)?.action === 'retry';
+  if (!unexpired || (row.status !== 'pending' && !approvedRetry)) {
+    return { pending: [], effective: [], blocking: null, conflict: null };
+  }
+  const applicable = providerRateLimitDecisionMatchesState(
+    database, row, state, now
+  );
+  const temporarilyBlocked = !applicable && context
+    && providerRateLimitRecoveryRunIsWaiting(database, {
+      ...waitingArgumentsForDecision(row, context, state, now),
+      allowBlockedMission: true
+    });
+  if (row.status === 'pending' && (applicable || temporarilyBlocked)) {
+    return {
+      pending: [row], effective: [], blocking: row, conflict: null
+    };
+  }
+  if (approvedRetry && applicable) {
+    return {
+      pending: [], effective: [row], blocking: null, conflict: null
+    };
+  }
+  return {
+    pending: [],
+    effective: [],
+    blocking: temporarilyBlocked && approvedRetry ? row : null,
+    conflict: null
+  };
 }
 
 export function providerRateLimitDecisionIsCurrent(database, row, provider, now) {
   const state = readProviderRateLimitState(database, provider);
   if (!state || state.status !== 'exhausted') return false;
-  return providerRateLimitDecisionMatchesState(database, row, state, now);
+  const chain = providerRateLimitDispositionChain(database, state);
+  return !chain.conflict && chain.tip?.id === row.id
+    && providerRateLimitDecisionMatchesState(database, row, state, now);
 }
