@@ -1844,7 +1844,15 @@ export function createMissionBudgetRepository({
     });
   }
   function runBudgetMaintenance() {
-    return directTransaction(() => {
+    const pending = db.prepare(`SELECT 1 AS found FROM budget_calls
+      WHERE status IN ('reserved','admitted','uncertain') LIMIT 1`).get();
+    if (!pending) return {
+      checkedAt:currentIso(), dueCalls:0, recoveredReservations:[],
+      createdOrExistingStops:[]
+    };
+    return directTransaction(() => runBudgetMaintenanceInTransaction());
+  }
+  function runBudgetMaintenanceInTransaction() {
       let at = currentIso();
       const activeCalls = db.prepare(`SELECT id,updated_at FROM budget_calls
         WHERE status IN ('reserved','admitted','uncertain')`).all();
@@ -1903,7 +1911,6 @@ export function createMissionBudgetRepository({
       }
       return { checkedAt:at, dueCalls:due.length, recoveredReservations,
         createdOrExistingStops:stops.map(row => ({ intentId:row.id, callId:row.call_id })) };
-    });
   }
   function initializeBudgetLimit(input) {
     return directTransaction(() => {
