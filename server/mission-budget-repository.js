@@ -1799,7 +1799,8 @@ export function createMissionBudgetRepository({
       input.missionId ?? null, input.missionId ?? null);
     return rows.map(row => ({
       id:row.id, projectId:row.project_id, missionId:row.mission_id,
-      runId:row.run_id, callId:row.call_id, generation:row.generation,
+      runId:row.run_id, callId:row.call_id, callKind:row.call_kind,
+      generation:row.generation,
       reasons:parse(row.reasons_json, []), state:row.state, attempts:row.attempts,
       createdAt:row.created_at, updatedAt:row.updated_at
     }));

@@ -1457,6 +1457,80 @@ async function preflightBillingCase() {
   console.log('ok: B04 costly preflight bounded/reserved before call, denied below minimum, deducted once');
 }
 
+async function costlyPreflightStopCase() {
+  const executeContract = alternativeBudget({ tokens:20,wallSeconds:30,turns:4 });
+  const preflightContract = alternativeBudget({ tokens:10,wallSeconds:5,turns:1 });
+  let releasePreflight = null;
+  let enteredPreflight = null;
+  const entered = new Promise(resolve => { enteredPreflight = resolve; });
+  let preflightSignal = null;
+  let abortedObserved = false;
+  const { adapter, counter } = createCountingAdapter({
+    execute: async (ctx,{ session }) => exitedResult(ctx.runId,session,{
+      usage:{ tokens:5,cost_micros:null,wall_time_seconds:1,turns:1 }
+    })
+  });
+  adapter.enforcement.budgetEnforcement = false;
+  adapter.enforcement.budgetCapabilities = fullCapability({ cost:false });
+  adapter.preflightBilling = {
+    costly:true, contract:preflightContract, capability:fullCapability({ cost:false }),
+    shrinkable:{ tokens:false,wall_time_ms:false,turns:false }
+  };
+  adapter.preflight = async context => {
+    preflightSignal = context.signal ?? null;
+    enteredPreflight();
+    await new Promise(resolve => {
+      releasePreflight = resolve;
+      if (context.signal?.aborted) resolve();
+      else context.signal?.addEventListener('abort',resolve,{ once:true });
+    });
+    abortedObserved = context.signal?.aborted === true;
+    return { usage:{ tokens:3,cost_micros:null,wall_time_seconds:1,turns:1 } };
+  };
+  const setup = createRunFixture({
+    name:'budget-preflight-stop', adapters:[adapter],
+    workerBudget:executeContract, missionBudget:executeContract,
+    workstreams:current => [workstream(current,'A',{ budget:executeContract })]
+  });
+  let launchPromise = null;
+  try {
+    setup.governance.initializeBudgetLimit(setup.context,{
+      scopeKind:'project',resource:'tokens',targetValue:25,
+      reason:'preflight stop project cap'
+    });
+    const run = await prepareRun(setup,setup.taskA,'preflight-stop');
+    const claimed = claimRun(setup,run.runId,'preflight-stop');
+    launchPromise = setup.launcher.launch(worker(setup,'launch'),{
+      runId:run.runId,expectedGeneration:claimed.generation,
+      idempotencyKey:'launch-preflight-stop'
+    });
+    await entered;
+    assert.ok(preflightSignal,
+      'costly preflight must receive a budget-stop abort signal');
+    setup.setNow(new Date(Date.parse('2026-12-27T08:00:00.000Z') + 5000).toISOString());
+    const scheduler = createMissionScheduler({
+      repository:setup.repository,lifecycle:setup.lifecycle,
+      launcher:setup.launcher,clock:setup.clock
+    });
+    const scan = await scheduler.scanOnce();
+    await scheduler.waitForIdle();
+    await assert.rejects(launchPromise,{ code:'BUDGET_CONTINUATION_REQUIRED' });
+    assert.equal(abortedObserved,true);
+    assert.equal(counter.calls,0);
+    const stop = setup.repository.budget.listBudgetStops({
+      projectId:setup.projectId
+    }).find(item => item.callKind === 'preflight');
+    assert.equal(stop.state,'confirmed');
+    assert.equal(stop.attempts,1);
+    assert.ok(scan.waiting.some(item => item.action === 'budget_time_exhausted'));
+  } finally {
+    releasePreflight?.();
+    if (launchPromise) await launchPromise.catch(() => {});
+    setup.cleanup();
+  }
+  console.log('ok: B05 costly preflight stops at budget deadline and acknowledges once');
+}
+
 async function main() {
   rmSync(TEMP,{ recursive:true,force:true }); mkdirSync(TEMP,{ recursive:true });
   try {
@@ -1473,6 +1547,7 @@ async function main() {
     await continuationCase();
     await interruptionRecoveryCase();
     await preflightBillingCase();
+    await costlyPreflightStopCase();
     console.log('Mission layered budget tests passed');
   } finally {
     rmSync(TEMP,{ recursive:true,force:true });

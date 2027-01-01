@@ -1090,6 +1090,7 @@ export function createMissionRunLauncher({
     assertControlUsable(control, 'adapter-preflight');
     let preflightStartedAt = null;
     let preflightBudgetCall = null;
+    let preflightBudgetController = null;
     if (typeof adapter.preflight === 'function') {
       try {
         const adapterObservation = await awaitControlled(
@@ -1164,6 +1165,10 @@ export function createMissionRunLauncher({
                 projectId:trusted.projectId, callId:preflightBudgetCall.id,
                 invocationId:preflightBudgetCall.invocationId
               });
+              preflightBudgetController = new AbortController();
+              registerBudgetStopTarget(
+                preflightBudgetCall.id, preflightBudgetController
+              );
             }
             try {
               const preflightValue = await adapter.preflight({
@@ -1176,7 +1181,9 @@ export function createMissionRunLauncher({
                 workspacePath,
                 budget: structuredClone(budget),
                 permissionScope: structuredClone(permissionScope),
-                timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
+                timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds,
+                ...(preflightBudgetController
+                  ? { signal: preflightBudgetController.signal } : {})
               });
               if (preflightBudgetCall) {
                 const raw = isJsonObject(preflightValue?.usage) ? preflightValue.usage : {};
@@ -1192,6 +1199,12 @@ export function createMissionRunLauncher({
                     tool_calls:Number.isSafeInteger(raw.tool_calls) ? raw.tool_calls : null },
                   evidence:{ preflight:true }
                 });
+                if (preflightBudgetController.signal.aborted) {
+                  repository.budget.acknowledgeBudgetStop({
+                    callId:preflightBudgetCall.id,confirmed:true,
+                    evidence:{ preflightReturned:true }
+                  });
+                }
               }
               return { rateLimited: false };
             } catch (error) {
@@ -1204,6 +1217,14 @@ export function createMissionRunLauncher({
                     turns:null,tool_calls:null },
                   evidence:{ errorCode:error?.code || 'ADAPTER_PREFLIGHT_ERROR' }
                 });
+                if (preflightBudgetController.signal.aborted) {
+                  repository.budget.acknowledgeBudgetStop({
+                    callId:preflightBudgetCall.id,
+                    confirmed:error?.name === 'AbortError' || error?.code === 'ABORT_ERR',
+                    evidence:{ preflightReturned:false,
+                      errorCode:error?.code || error?.name || 'ADAPTER_PREFLIGHT_ERROR' }
+                  });
+                }
               }
               if (error?.code !== 'RATE_LIMITED') {
                 if (!['SCHEDULER_DISPATCH_STOPPED',
@@ -1223,6 +1244,10 @@ export function createMissionRunLauncher({
                 rateLimited: true,
                 settlement
               };
+            } finally {
+              if (preflightBudgetCall && preflightBudgetController) {
+                unregisterBudgetStopTarget(preflightBudgetCall.id);
+              }
             }
           },
           'adapter-preflight',
