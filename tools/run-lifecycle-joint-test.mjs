@@ -670,7 +670,12 @@ async function artifactAuthorizationAndVerificationCase() {
         setup.mission.id,prepared.runId).n,0);
       repair = true;
       const verified = await setup.lifecycle.verifyRun(
-        managerAction(setup,'verify-run'),command
+        managerAction(setup,'verify-run'),{
+          ...command,
+          verificationId:'acceptance-repair-rerun',
+          idempotencyKey:'acceptance-repair-rerun',
+          rerunReason:'repair invalid acceptance evidence returned by the verifier'
+        }
       );
       assert.equal(verified.outcome,'passed');
       assert.equal(setup.repository.listRunEventsAfterCursor({
@@ -3330,12 +3335,14 @@ async function transactionFaultInjectionCase() {
     assert.equal(after.verifiedEvents,1);
     assert.equal(after.artifactEvents,1);
     assert.equal(after.receipts,1);
-    assert.equal(verifierCalls,6);
+    // §6.2 persists the first trusted verifier result and only retries the
+    // failed final commit; a retry must not invoke the verifier again.
+    assert.equal(verifierCalls,1);
     const replay = await setup.lifecycle.verifyRun(
       managerAction(setup,'verify-run'),verifyInput
     );
     assert.equal(replay.replayed,true);
-    assert.equal(verifierCalls,6);
+    assert.equal(verifierCalls,1);
   } finally {
     setup.cleanup();
   }
@@ -3396,6 +3403,7 @@ async function attemptAndTaskArtifactIsolationCase() {
         await ctx.createArtifact(oldArtifact);
         return exitedResult(ctx.runId,session,{
           exitCode:null,processStatus:'crashed',
+          usage:{ tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 },
           error:{ code:'RATE_LIMITED',message:'retryable first attempt failure' }
         });
       }
@@ -4155,7 +4163,7 @@ async function dispatchWorker() {
             exitSignal:null,
             logRef:null,
             events:[],
-            usage:null,
+            usage:{ tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 },
             error:{ code:'RATE_LIMITED',message:'deterministic retryable failure' },
             verification:{ status:'pending',passed:false,independent:false }
           };

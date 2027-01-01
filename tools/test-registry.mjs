@@ -80,7 +80,8 @@ export const registeredTests = Object.freeze([
   suite('S43', 'Test runner self-test', 'tools/test-runner-test.mjs'),
   suite('S44', 'Controllable clock', 'tools/test-clock-test.mjs'),
   suite('S45', 'Worktree fixture template isolation', 'tools/worktree-fixture-template-test.mjs'),
-  suite('S46', 'Mission scheduler and Run Supervisor', 'tools/mission-scheduler-test.mjs', 900000)
+  suite('S46', 'Mission scheduler and Run Supervisor', 'tools/mission-scheduler-test.mjs', 900000),
+  suite('S47', 'Mission layered budget', 'tools/mission-budget-test.mjs', 300000)
 ]);
 
 export function cloneRegisteredTests(manifest = registeredTests) {

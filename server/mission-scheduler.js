@@ -491,12 +491,26 @@ export function createMissionScheduler({
         return;
       }
       const claimKey = keyFor('claim', mission, plan, task, run);
-      const claimed = await lifecycle.claimExecutionRun(missionContexts.worker, {
-        missionId: mission.missionId,
-        runId: run.id,
-        ttlSeconds: leaseTtlSeconds,
-        idempotencyKey: claimKey
-      });
+      let claimed;
+      try {
+        claimed = await lifecycle.claimExecutionRun(missionContexts.worker, {
+          missionId: mission.missionId,
+          runId: run.id,
+          ttlSeconds: leaseTtlSeconds,
+          idempotencyKey: claimKey
+        });
+      } catch (error) {
+        if (['BUDGET_EXHAUSTED','BUDGET_CONTINUATION_REQUIRED',
+          'BUDGET_CONTINUATION_STALE'].includes(error?.code)) {
+          trackWaiting(result, 'budget_blocked', {
+            projectId:mission.projectId, missionId:mission.missionId,
+            taskId:task.id, runId:run.id, code:error.code,
+            message:error.message, details:error.details || {}
+          });
+          return;
+        }
+        throw error;
+      }
       run = reloadRun(mission.projectId, mission.missionId, run.id);
       dispatch = repository.getRunDispatch({
         projectId: mission.projectId,
@@ -612,7 +626,12 @@ export function createMissionScheduler({
           outcome: verified.outcome ?? null
         });
       } catch (error) {
-        if (['RUN_VERIFIER_UNAVAILABLE', 'RUN_VERIFICATION_UNAVAILABLE'].includes(error?.code)) {
+        if (['RUN_VERIFIER_UNAVAILABLE', 'RUN_VERIFICATION_UNAVAILABLE',
+          'RUN_VERIFICATION_IN_PROGRESS', 'RUN_VERIFICATION_UNCERTAIN',
+          'RUN_VERIFICATION_REJECTED_REQUIRES_RERUN',
+          'BUDGET_EXHAUSTED', 'BUDGET_CONTINUATION_REQUIRED',
+          'VERIFIER_BUDGET_ENFORCEMENT_UNPROVEN',
+          'VERIFIER_BUDGET_UPPER_BOUND_REQUIRED'].includes(error?.code)) {
           trackWaiting(result, 'verification_unavailable', {
             projectId: mission.projectId,
             missionId: mission.missionId,
@@ -648,6 +667,8 @@ export function createMissionScheduler({
       startedAt,
       completedAt: null,
       recoveryMutations: [],
+      budgetMaintenance: null,
+      budgetStops: null,
       scannedMissions: 0,
       scannedTasks: 0,
       created: [],
@@ -670,6 +691,17 @@ export function createMissionScheduler({
         return result;
       }
       result.recoveryMutations = repository.recoverDispatchesOnStartup();
+      if (repository.budget) {
+        result.budgetMaintenance = repository.budget.runBudgetMaintenance();
+        result.budgetStops = typeof launcher.enforceBudgetStops === 'function'
+          ? launcher.enforceBudgetStops() : null;
+        if (result.budgetMaintenance.dueCalls > 0) {
+          trackWaiting(result, 'budget_time_exhausted', {
+            dueCalls:result.budgetMaintenance.dueCalls,
+            stops:result.budgetStops?.sent || []
+          });
+        }
+      }
       const missions = repository.listRunningMissionsForDispatch();
       result.scannedMissions = missions.length;
       for (const mission of missions) {

@@ -3,6 +3,7 @@ import {
   capabilityNames, externalSideEffects as externalEffectNames, highRiskOperations,
   PROFILE_CONFIG_VERSION, strictOperations, strictToolNames
 } from './runtime-definitions.js';
+import { normalizeBudgetContract } from './budget-contract.js';
 export { PROFILE_CONFIG_VERSION };
 
 const MISSION_PLAN_HASH_PREFIX = 'minimap-mission-plan-v1\n';
@@ -392,12 +393,11 @@ export function normalizeStrictPermissionScope(input = {}) {
 }
 
 export function validateStrictBudget(budget) {
-  strictObject(budget, budgetFields, 'budget');
-  if (budget.schema_version !== PROFILE_CONFIG_VERSION) throw policyError('budget.schema_version 必须为 2');
-  safeIntegerField(budget.tokens, 'budget.tokens', 0, Number.MAX_SAFE_INTEGER);
-  safeIntegerField(budget.cost_micros, 'budget.cost_micros', 0, Number.MAX_SAFE_INTEGER);
-  safeIntegerField(budget.wall_time_seconds, 'budget.wall_time_seconds', 0, 604800);
-  safeIntegerField(budget.turns, 'budget.turns', 0, 10000);
+  try {
+    normalizeBudgetContract(budget, { label: 'budget', allowV3: true });
+  } catch (error) {
+    throw policyError(error.message || 'budget 契约无效');
+  }
 }
 
 export function normalizeProfileConfig(capabilities, permissionScope, budget) {

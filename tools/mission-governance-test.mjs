@@ -1403,7 +1403,7 @@ async function reviewAndRevisionCases() {
     assert.equal(reviewerCalls, 2);
     assert.equal(revisionCalls, 1);
     assert.equal(reviewed.plan.validationResult.review_resolution.status, 'addressed');
-    assert.equal(reviewed.plan.validationResult.validator_version, 'mission-plan-validator-v2.2');
+    assert.equal(reviewed.plan.validationResult.validator_version, 'mission-plan-validator-v2.3');
     assert.equal(reviewed.plan.validationResult.evidence.planner.id, setup.planner.id);
     const repeated = setup.service.reviewPlan(setup.context, {
       missionId: setup.mission.id,

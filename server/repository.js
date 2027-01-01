@@ -14,6 +14,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createExecutionRepository } from './execution-repository.js';
+import { createMissionBudgetRepository } from './mission-budget-repository.js';
+import { hasBudgetSchema } from './budget-schema.js';
 import { runtimeMatrix, snapshotForRun } from './runtime-catalog.js';
 import {
   buildAgentProfileSnapshot as buildProfileSnapshot,
@@ -656,6 +658,12 @@ export function createRepository({
     }
     return result;
   }
+
+  const budget = hasBudgetSchema(database)
+    ? createMissionBudgetRepository({
+      database, currentTime, runTransaction, generatedId
+    })
+    : null;
 
   function projectRow(projectId) {
     return database.prepare('SELECT id FROM projects WHERE id = ?').get(projectId) || null;
@@ -4846,8 +4854,12 @@ export function createRepository({
 
     ...createExecutionRepository({
       database, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan, generatedId,
+      budget,
       snapshotForRun: profile => snapshotForRun(profile, capabilityMatrix)
     }),
+    budget,
+    getBudgetStatus: budget?.getBudgetStatus ?? null,
+    getBudgetCapabilities: budget?.getBudgetCapabilities ?? null,
 
     insertProject(uow, project) {
       return uow.add(

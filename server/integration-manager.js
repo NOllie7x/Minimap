@@ -744,7 +744,7 @@ export function createIntegrationManager({
         || approved.validationResult?.validator_version !== PLAN_VALIDATOR_VERSION
         || approved.validationResult?.evidence?.validatorVersion !== PLAN_VALIDATOR_VERSION) {
       throw integrationError('INTEGRATION_INPUT_INVALID',
-        'Integration 只接受当前校验器产生的 v2.2 批准 Plan 证据');
+        'Integration 只接受当前校验器产生的 v2.3 批准 Plan 证据');
     }
     const charter = repository.getProjectCharter(projectId, mission.charterVersion);
     const latestCharter = repository.getLatestProjectCharter(projectId);

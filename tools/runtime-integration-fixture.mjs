@@ -198,7 +198,7 @@ export function createPreparedRun({
   const schema = metrics.measureSync('filesystem', 'read_schema', () =>
     readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
   metrics.measureSync('sqlite', 'apply_schema', () => database.exec(schema));
-  metrics.measureSync('migrations', 'run_migrations', () => runMigrations(database));
+  metrics.measureSync('migrations', 'run_migrations', () => runMigrations(database, { through: 13 }));
   const testClock = createControllableClock(TEST_NOW);
   const clock = testClock.clock;
   const repository = createRepository({ database, clock, runtimeMatrix });

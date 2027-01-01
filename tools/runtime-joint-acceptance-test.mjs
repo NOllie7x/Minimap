@@ -323,9 +323,15 @@ async function preGrantHostileCases() {
     try {
       // R7-01 requires a lawful claim to have happened before this later
       // budget exhaustion; the pre-claim zero-budget case lives in S46.
-      prepared.database.prepare(`UPDATE missions
-        SET budget_json=json_set(budget_json,'$.tokens',0)
-        WHERE id='m'`).run();
+      const budgetDecision = prepared.repository.budget.beginBudgetAdjustment({
+        projectId:'p',actor:'owner',missionId:'m',scopeKind:'mission',scopeId:'m',
+        resource:'tokens',targetValue:0,expectedVersion:1,reason:'later budget exhaustion',
+        idempotencyKey:'s27-budget-zero'
+      }).decision;
+      prepared.repository.budget.resolveBudgetAdjustment({
+        projectId:'p',actor:'owner',decisionId:budgetDecision.id,
+        outcome:'approved',idempotencyKey:'s27-budget-zero-approve'
+      });
       await expectCode(() => launcher.launch(trusted(), request(prepared.run.id)),
         'BUDGET_EXHAUSTED', 409);
       assert.equal(adapter.calls, 0);

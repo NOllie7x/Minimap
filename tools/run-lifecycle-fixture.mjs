@@ -36,8 +36,8 @@ export function openLifecycleDatabase(file = ':memory:', { metrics = null } = {}
     : readSchema();
   if (metrics) metrics.measureSync('sqlite', 'apply_schema', () => database.exec(schema));
   else database.exec(schema);
-  if (metrics) metrics.measureSync('migrations', 'run_migrations', () => runMigrations(database));
-  else runMigrations(database);
+  if (metrics) metrics.measureSync('migrations', 'run_migrations', () => runMigrations(database, { through: 13 }));
+  else runMigrations(database, { through: 13 });
   return database;
 }
 
@@ -191,6 +191,7 @@ export function createRunFixture({
   databaseFile = ':memory:',
   workstreams = null,
   workerBudget = null,
+  workerSubagentPolicy = null,
   missionBudget = null,
   workerExecutionPolicy = null,
   workerCredentialRef = null,
@@ -260,6 +261,7 @@ export function createRunFixture({
     reasoningLevel:'medium',
     capabilities:baseCapabilities(identity,{
       requirements:workerRequirements,
+      ...(workerSubagentPolicy ? {subagentPolicy:workerSubagentPolicy} : {}),
       executionPolicy:workerExecutionPolicy || undefined
     }),
     permissionScope:basePermission({

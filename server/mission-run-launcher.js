@@ -31,6 +31,10 @@ import {
 import {
   createProviderRateLimitObservation, readProviderRateLimitObservation
 } from './provider-rate-limit-observation.js';
+import {
+  BUDGET_LAUNCH_CONTEXT, BUDGET_RESOURCES, BUDGET_USAGE_ALREADY_RECORDED,
+  executionBudgetFromCall, executionTimeoutSeconds, requestedLedgerBounds
+} from './budget-contract.js';
 
 const TRUSTED_CONTEXTS = new WeakSet();
 const TRUSTED_CONTROLS = new WeakMap();
@@ -178,6 +182,39 @@ function usageFromEvents(events) {
 
 function budgetExhausted(details) {
   return createRuntimeError('BUDGET_EXHAUSTED', 'Run 或 Mission 预算已耗尽', { details });
+}
+
+function adapterBudgetCapabilities(enforcement = {}) {
+  const source = enforcement?.budgetCapabilities || {};
+  const legacy = enforcement?.budgetEnforcement === true;
+  return Object.fromEntries(BUDGET_RESOURCES.map(resource => {
+    const entry = source[resource] || {};
+    return [resource, {
+      enforce: typeof entry.enforce === 'boolean'
+        ? entry.enforce : (resource === 'tool_calls' ? false : legacy),
+      report: typeof entry.report === 'boolean'
+        ? entry.report : (resource === 'tool_calls' ? false : legacy),
+      observable: typeof entry.observable === 'boolean'
+        ? entry.observable : (typeof entry.report === 'boolean'
+          ? entry.report : (resource === 'tool_calls' ? false : legacy)),
+      shrinkable: entry.shrinkable !== false
+    }];
+  }));
+}
+
+function numericExecutionBudget(budget, fallback = {}) {
+  if (budget?.schema_version === 2) return {
+    tokens:budget.tokens, cost_micros:budget.cost_micros,
+    wall_time_seconds:budget.wall_time_seconds, turns:budget.turns
+  };
+  return Object.fromEntries([
+    ['tokens','tokens'], ['cost_micros','cost_micros'],
+    ['wall_time_seconds','wall_time_seconds'], ['turns','turns']
+  ].map(([field]) => {
+    const entry = budget?.resources?.[field];
+    return [field, entry?.enforcement === 'hard' ? entry.limit
+      : (Number.isSafeInteger(fallback[field]) ? fallback[field] : 0)];
+  }));
 }
 
 export function createMissionRunLauncher({
@@ -697,6 +734,20 @@ export function createMissionRunLauncher({
       'pre-adapter-authorized'
     );
     assertControlUsable(control, 'pre-adapter-authorized');
+    if (repository.budget) {
+      try {
+        repository.budget.assertBudgetRunAvailableReadOnly({
+          projectId: trusted.projectId, missionId: trusted.missionId,
+          runId: run.id, consume:false
+        });
+      } catch (error) {
+        if (error?.status === 409) {
+          throw createRuntimeError(error.code || 'BUDGET_EXHAUSTED', error.message,
+            { details: error.details || {} });
+        }
+        throw error;
+      }
+    }
     // Read-only fast check before credentials and Adapter hooks. The same
     // mutable facts are checked again under the write lock in beginRunLaunch.
     const initialEligibility = guarded(() => {
@@ -807,7 +858,6 @@ export function createMissionRunLauncher({
         || (run.reasoningLevel ?? null) !== (snapshot.reasoning_level ?? null)) {
       throw managedPreparationError(createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 身份与不可变快照不一致'));
     }
-
     const inspected = preInspected;
     const requirements = snapshot.capabilities.requirements;
     const comparison = runtimeMatrix.compareRequirements(snapshot, requirements);
@@ -867,13 +917,25 @@ export function createMissionRunLauncher({
         }
       }));
     }
-    if (!adapter.enforcement?.budgetEnforcement) {
-      throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制或核算四项预算', {
-        details: {
-          capability: 'budget_enforcement', expected: 'enforced', actual: 'unavailable',
-          reason: 'adapter_enforcement_contract'
-        }
-      }));
+    const budgetCapabilities = adapterBudgetCapabilities(adapter.enforcement);
+    const hardBudgetResources = budget.schema_version === 2
+      ? new Set(['tokens','cost_micros','wall_time_seconds','turns'])
+      : new Set(BUDGET_RESOURCES.filter(resource =>
+        budget.resources?.[resource]?.enforcement === 'hard'));
+    for (const resource of hardBudgetResources) {
+      if (budgetCapabilities[resource].enforce !== true) {
+        throw managedPreparationError(createRuntimeError(
+          'RUNTIME_CAPABILITY_UNMET',
+          `Adapter 无法证明可以强制执行预算资源：${resource}`, {
+            details: {
+              capability: budget.schema_version === 2
+                ? 'budget_enforcement' : `budget_enforcement:${resource}`,
+              resource,
+              expected: 'enforced', actual: 'unavailable',
+              reason: 'adapter_enforcement_contract'
+            }
+          }));
+      }
     }
     if (permissionScope.tools.some(tool => tool === 'run_command' || tool === 'run_tests')
         && adapter.enforcement.commandPolicy !== true) {
@@ -907,28 +969,30 @@ export function createMissionRunLauncher({
       }
     }
 
-    const runUsage = usageFromEvents(repository.listRunEventsAfterCursor({
-      ...ids, runId: run.id, type: 'run.usage', limit: 200
-    }));
-    for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
-      if (budget[field] === 0 || runUsage[field] >= budget[field]) {
-        throw budgetExhausted({ scope: 'run', budget: field, limit: budget[field], used: runUsage[field] });
-      }
-    }
-    const missionUsage = repository.getMissionBudgetUsage(ids);
-    const missionBudget = mission.budget && typeof mission.budget === 'object' ? mission.budget : {};
-    for (const [budgetField, usageField] of [
-      ['tokens', 'tokens'], ['cost_micros', 'costMicros'],
-      ['wall_time_seconds', 'wallTimeSeconds'], ['turns', 'turns']
-    ]) {
-      const limit = missionBudget[budgetField];
-      if (limit !== undefined) {
-        if (!Number.isSafeInteger(limit) || limit < 0) {
-          throw managedPreparationError(createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Mission 预算无效'));
+    if (!repository.budget) {
+      const runUsage = usageFromEvents(repository.listRunEventsAfterCursor({
+        ...ids, runId: run.id, type: 'run.usage', limit: 200
+      }));
+      for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+        if (budget[field] === 0 || runUsage[field] >= budget[field]) {
+          throw budgetExhausted({ scope: 'run', budget: field, limit: budget[field], used: runUsage[field] });
         }
-        if (missionUsage[usageField] >= limit) {
-          throw budgetExhausted({ scope: 'mission', budget: budgetField, limit,
-            used: missionUsage[usageField] });
+      }
+      const missionUsage = repository.getMissionBudgetUsage(ids);
+      const missionBudget = mission.budget && typeof mission.budget === 'object' ? mission.budget : {};
+      for (const [budgetField, usageField] of [
+        ['tokens', 'tokens'], ['cost_micros', 'costMicros'],
+        ['wall_time_seconds', 'wallTimeSeconds'], ['turns', 'turns']
+      ]) {
+        const limit = missionBudget[budgetField];
+        if (limit !== undefined) {
+          if (!Number.isSafeInteger(limit) || limit < 0) {
+            throw managedPreparationError(createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Mission 预算无效'));
+          }
+          if (missionUsage[usageField] >= limit) {
+            throw budgetExhausted({ scope: 'mission', budget: budgetField, limit,
+              used: missionUsage[usageField] });
+          }
         }
       }
     }
@@ -1024,6 +1088,7 @@ export function createMissionRunLauncher({
     }
     assertControlUsable(control, 'adapter-preflight');
     let preflightStartedAt = null;
+    let preflightBudgetCall = null;
     if (typeof adapter.preflight === 'function') {
       try {
         const adapterObservation = await awaitControlled(
@@ -1073,8 +1138,34 @@ export function createMissionRunLauncher({
               failureCode: 'RATE_LIMITED',
               failureSummary: null
             };
+            if (adapter.preflightBilling?.costly === true) {
+              if (!repository.budget) {
+                throw managedPreparationError(createRuntimeError(
+                  'BUDGET_LEDGER_UNAVAILABLE',
+                  '可收费预检需要受信预算账本'));
+              }
+              if (!adapter.preflightBilling.contract || !adapter.preflightBilling.capability) {
+                throw managedPreparationError(createRuntimeError(
+                  'BUDGET_UPPER_BOUND_REQUIRED',
+                  '可收费预检必须声明预算契约和执行器强制能力'));
+              }
+              preflightBudgetCall = repository.budget.reserveBudgetCall({
+                projectId:trusted.projectId, missionId:trusted.missionId, runId:run.id,
+                invocationId:`minimap-budget:${run.id}:g${request.expectedGeneration}:preflight:${randomUUID()}`,
+                kind:'preflight',
+                requested:requestedLedgerBounds(adapter.preflightBilling.contract),
+                shrinkable:adapter.preflightBilling.shrinkable || {},
+                contract:adapter.preflightBilling.contract,
+                capability:adapter.preflightBilling.capability,
+                provider:run.provider
+              });
+              preflightBudgetCall = repository.budget.admitBudgetCall({
+                projectId:trusted.projectId, callId:preflightBudgetCall.id,
+                invocationId:preflightBudgetCall.invocationId
+              });
+            }
             try {
-              await adapter.preflight({
+              const preflightValue = await adapter.preflight({
                 runId: run.id,
                 projectId: trusted.projectId,
                 missionId: trusted.missionId,
@@ -1086,8 +1177,33 @@ export function createMissionRunLauncher({
                 permissionScope: structuredClone(permissionScope),
                 timeoutSeconds: snapshot.capabilities.execution_policy.timeout_seconds
               });
+              if (preflightBudgetCall) {
+                const raw = isJsonObject(preflightValue?.usage) ? preflightValue.usage : {};
+                repository.budget.settleBudgetCall({
+                  projectId:trusted.projectId, callId:preflightBudgetCall.id,
+                  reportId:'preflight-result', sequence:1, kind:'cumulative', final:true,
+                  coverage:'exclusive', trustedSource:'adapter_preflight',
+                  values:{ tokens:Number.isSafeInteger(raw.tokens) ? raw.tokens : null,
+                    cost_micros:Number.isSafeInteger(raw.cost_micros) ? raw.cost_micros : null,
+                    wall_time_ms:Number.isSafeInteger(raw.wall_time_seconds)
+                      ? raw.wall_time_seconds * 1000 : null,
+                    turns:Number.isSafeInteger(raw.turns) ? raw.turns : null,
+                    tool_calls:Number.isSafeInteger(raw.tool_calls) ? raw.tool_calls : null },
+                  evidence:{ preflight:true }
+                });
+              }
               return { rateLimited: false };
             } catch (error) {
+              if (preflightBudgetCall) {
+                repository.budget.settleBudgetCall({
+                  projectId:trusted.projectId, callId:preflightBudgetCall.id,
+                  reportId:'preflight-result', sequence:1, kind:'cumulative', final:true,
+                  coverage:'exclusive', trustedSource:'adapter_preflight',
+                  values:{ tokens:null,cost_micros:null,wall_time_ms:null,
+                    turns:null,tool_calls:null },
+                  evidence:{ errorCode:error?.code || 'ADAPTER_PREFLIGHT_ERROR' }
+                });
+              }
               if (error?.code !== 'RATE_LIMITED') {
                 if (!['SCHEDULER_DISPATCH_STOPPED',
                   'ADAPTER_PREFLIGHT_TIMEOUT',
@@ -1213,6 +1329,7 @@ export function createMissionRunLauncher({
 
     return {
       run, mission, dispatch, adapter, inspected, permissionScope, budget, subagents,
+      budgetCapabilities,
       workspacePath, workspaceObservation, credentialBinding, credentialRef,
       policy: effectiveCapabilities,
       boundPolicy, preflightStartedAt
@@ -1673,12 +1790,39 @@ export function createMissionRunLauncher({
       throw error;
     }
 
+    const budgetInvocationId =
+      `minimap-budget:${plan.run.id}:g${request.expectedGeneration}:execution`;
+    const budgetShrinkable = Object.fromEntries(BUDGET_RESOURCES.map(resource => [
+      resource, plan.budgetCapabilities[resource]?.shrinkable !== false
+    ]));
+    const budgetPermitInput = repository.budget ? {
+      ...launchInput,
+      [BUDGET_LAUNCH_CONTEXT]:{
+        invocationId:budgetInvocationId,
+        requested:requestedLedgerBounds(plan.budget), shrinkable:budgetShrinkable,
+        contract:plan.budget, capability:plan.adapter.enforcement,
+        provider:plan.run.provider
+      }
+    } : launchInput;
     let permit;
     for (let guardAttempt = 0; ; guardAttempt += 1) {
       try {
-        permit = repository.beginRunLaunch(launchInput);
+        permit = repository.beginRunLaunch(budgetPermitInput);
         break;
       } catch (error) {
+        if (['BUDGET_EXHAUSTED','BUDGET_CONTINUATION_REQUIRED',
+          'BUDGET_CONTINUATION_STALE','BUDGET_CURRENCY_CONFLICT',
+          'BUDGET_UPPER_BOUND_REQUIRED','BUDGET_ENFORCEMENT_UNPROVEN'].includes(error?.code)) {
+          try {
+            repository.releaseRunLease({
+              projectId:trusted.projectId, missionId:trusted.missionId,
+              runId:plan.run.id, actor:trusted.actor,
+              expectedGeneration:request.expectedGeneration,
+              idempotencyKey:commandKey('budget-blocked-release', plan.run.id,
+                request.expectedGeneration)
+            });
+          } catch { /* original budget refusal remains authoritative */ }
+        }
         if (error?.code !== 'IDEMPOTENCY_KEY_CONFLICT') {
           const replay = replayMatchingLaunchCommand(launchInput);
           if (replay) return replay;
@@ -1697,7 +1841,9 @@ export function createMissionRunLauncher({
         throw error;
       }
     }
-    if (!permit.launchGranted) return replayLaunchResult(plan.run.id, permit);
+    if (!permit.launchGranted) {
+      return replayLaunchResult(plan.run.id, permit);
+    }
     control.setPhase('post-permit');
 
     const activeKey = `${plan.run.id}\0${request.expectedGeneration}`;
@@ -1709,6 +1855,11 @@ export function createMissionRunLauncher({
       started: false,
       processId: null,
       sessionId: null,
+      budgetCallId:repository.budget ? budgetInvocationId : null,
+      budgetInvocationId:repository.budget ? budgetInvocationId : null,
+      budgetAdmitted:false,
+      budgetReportSequence:0,
+      toolStartEventIds:new Set(),
       waiters: new Map(),
       closed: false
     };
@@ -1721,6 +1872,55 @@ export function createMissionRunLauncher({
     let subagentEventQueue = Promise.resolve();
     let subagentEventError = null;
     const emittedById = new Map();
+
+    function settleExecutionBudget(result) {
+      if (!repository.budget || !activeEntry.budgetCallId || activeEntry.budgetSettlement) {
+        return activeEntry.budgetSettlement || null;
+      }
+      const usage = result?.usage || {};
+      const knownUsage = [usage.tokens, usage.cost_micros, usage.wall_time_seconds, usage.turns]
+        .filter(value => value !== null && value !== undefined);
+      if (!startedConfirmed && result?.processStatus === 'failed_to_start'
+          && knownUsage.length === 0) {
+        const released = repository.budget.releaseBudgetCall({
+          projectId:trusted.projectId, callId:activeEntry.budgetCallId,
+          proof:{ provablyNotSent:true, source:'adapter_result', processStatus:'failed_to_start' }
+        });
+        activeEntry.budgetSettlement = { released, events:[] };
+        return activeEntry.budgetSettlement;
+      }
+      const values = {
+        tokens:Number.isSafeInteger(usage.tokens) ? usage.tokens : null,
+        cost_micros:Number.isSafeInteger(usage.cost_micros) ? usage.cost_micros : null,
+        turns:Number.isSafeInteger(usage.turns) ? usage.turns : null,
+        wall_time_ms:Number.isSafeInteger(usage.wall_time_seconds)
+          ? usage.wall_time_seconds * 1000 : null
+      };
+      const toolEventIds = new Set(activeEntry.toolStartEventIds);
+      for (const event of result?.events || []) {
+        if (event.type === 'tool.started') toolEventIds.add(event.id);
+      }
+      const toolReportable = plan.budgetCapabilities?.tool_calls?.report === true;
+      values.tool_calls = toolEventIds.size > 0 || toolReportable
+        ? toolEventIds.size : null;
+      let lastError = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          activeEntry.budgetSettlement = repository.budget.settleBudgetCall({
+            projectId:trusted.projectId, callId:activeEntry.budgetCallId,
+            invocationId:activeEntry.budgetInvocationId,
+            reportId:`execution:${request.expectedGeneration}:result`,
+            kind:'cumulative', coverage:plan.subagents.mode === 'native'
+              ? 'inclusive_children' : 'exclusive', final:true,
+            trustedSource:'adapter_result', values,
+            evidence:{ runId:plan.run.id, generation:request.expectedGeneration,
+              processStatus:result?.processStatus ?? null }
+          });
+          return activeEntry.budgetSettlement;
+        } catch (error) { lastError = error; }
+      }
+      throw lastError;
+    }
 
     const emitEvents = async (rawEvents, normalized = false) => {
       const incoming = normalized ? rawEvents : (() => {
@@ -1768,6 +1968,7 @@ export function createMissionRunLauncher({
         });
         emittedById.set(event.id, event);
         lastSequence = event.sequence;
+        if (event.type === 'tool.started') activeEntry.toolStartEventIds.add(event.id);
         if (written.id !== event.id) {
           throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter 事件 ID 冲突');
         }
@@ -1880,8 +2081,16 @@ export function createMissionRunLauncher({
       const subagentController = plan.subagents.mode === 'native'
         ? createSubagentBudgetController({
           evaluation: plan.subagents,
-          parentBudget: plan.budget,
+          parentBudget:numericExecutionBudget(plan.budget, plan.subagents.policy.budget),
           parentSignal: controller.signal,
+          budgetLedger:repository.budget || null,
+          projectId:trusted.projectId, missionId:trusted.missionId,
+          parentCallId:repository.budget ? budgetInvocationId : null,
+          contract:plan.budget, capability:plan.adapter.enforcement,
+          allocateReportSequence:() => {
+            activeEntry.budgetReportSequence += 1;
+            return activeEntry.budgetReportSequence;
+          },
           onEvent: (type, payload) => {
             const nextSequence = Math.max(lastSequence, queuedSubagentSequence) + 1;
             queuedSubagentSequence = nextSequence;
@@ -1899,7 +2108,7 @@ export function createMissionRunLauncher({
           }
         })
         : null;
-      const executionContext = Object.freeze({
+      const executionContext = {
         runId: plan.run.id,
         projectId: trusted.projectId,
         missionId: trusted.missionId,
@@ -1942,7 +2151,8 @@ export function createMissionRunLauncher({
           if (!isJsonObject(rawInput)) {
             throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'requestInput 必须是对象');
           }
-          const allowed = ['requestKey','reason','title','question','options','expiresAt'];
+          const allowed = ['requestKey','reason','title','question','options','expiresAt',
+            'pauseEvidence'];
           if (Object.keys(rawInput).some(key => !allowed.includes(key))
               || typeof rawInput.requestKey !== 'string' || !rawInput.requestKey.trim()
               || typeof rawInput.reason !== 'string' || !rawInput.reason.trim()
@@ -1950,6 +2160,13 @@ export function createMissionRunLauncher({
               || typeof rawInput.question !== 'string' || !rawInput.question.trim()
               || !Array.isArray(rawInput.options)) {
             throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'requestInput 参数无效');
+          }
+          if (rawInput.pauseEvidence !== undefined
+              && (!isJsonObject(rawInput.pauseEvidence)
+                || rawInput.pauseEvidence.reliablePause !== true
+                || rawInput.pauseEvidence.noResourceUse !== true)) {
+            throw createRuntimeError('BUDGET_PAUSE_UNPROVEN',
+              '等待输入时暂停资源计时必须提供可靠且不继续消耗的证据');
           }
           const result = repository.beginRunInputWait({
             ...ids,
@@ -1977,6 +2194,12 @@ export function createMissionRunLauncher({
             throw createRuntimeError('RUN_INPUT_REQUEST_REPLAYED',
               '该输入请求已经结束，Adapter 不能沿用旧 requestKey 重新等待');
           }
+          if (rawInput.pauseEvidence && activeEntry.budgetCallId && repository.budget) {
+            repository.budget.pauseBudgetTime({
+              callId:activeEntry.budgetCallId, evidence:rawInput.pauseEvidence
+            });
+            activeEntry.budgetPaused = true;
+          }
           return await new Promise((resolve, reject) => {
             activeEntry.waiters.set(result.decisionId, {
               resolve,
@@ -1992,6 +2215,23 @@ export function createMissionRunLauncher({
             throw createRuntimeError('INVALID_ADAPTER_REQUEST',
               'acknowledgeInput 需要 decisionId 与 deliveryId');
           }
+          let budgetContext = {};
+          if (repository.budget && activeEntry.budgetCallId) {
+            try {
+              if (activeEntry.budgetPaused) {
+                repository.budget.resumeBudgetTime({ callId:activeEntry.budgetCallId });
+                activeEntry.budgetPaused = false;
+              }
+              repository.budget.authorizeBudgetCallResume({
+                projectId:trusted.projectId, callId:activeEntry.budgetCallId
+              });
+            } catch (error) {
+              budgetContext = { budgetResume:false,
+                budgetReason:error.code || 'BUDGET_EXHAUSTED' };
+              activeEntry.budgetStopRequested = true;
+              controller.abort('budget_exhausted');
+            }
+          }
           const requestResult = repository.confirmRunInputDelivery({
             ...ids,
             runId: plan.run.id,
@@ -2004,9 +2244,31 @@ export function createMissionRunLauncher({
             ),
             decisionId,
             deliveryId
-          });
+          }, budgetContext);
           activeEntry.waiters.delete(decisionId);
           return requestResult;
+        },
+        async onLateResult(rawResult) {
+          if (!activeEntry.budgetCallId || activeEntry.budgetSettlement) {
+            return { recorded:false };
+          }
+          try {
+            const normalized = normalizeAdapterResult(rawResult, {
+              runId:plan.run.id, started:true, secrets
+            });
+            settleExecutionBudget(normalized);
+            if (activeEntry.budgetStopRequested && repository.budget) {
+              repository.budget.acknowledgeBudgetStop({
+                callId:activeEntry.budgetCallId,
+                confirmed:!['unknown','failed_to_start'].includes(normalized.processStatus),
+                evidence:{ lateResult:true, processStatus:normalized.processStatus }
+              });
+            }
+            return { recorded:true };
+          } catch {
+            // Keep the unresolved upper bound when late evidence cannot be trusted.
+            return { recorded:false };
+          }
         },
         async createArtifact(artifact) {
           try {
@@ -2063,7 +2325,7 @@ export function createMissionRunLauncher({
             throw error;
           }
         }
-      });
+      };
 
       let executionAdmission = null;
       try {
@@ -2080,7 +2342,6 @@ export function createMissionRunLauncher({
             'Run 已收到取消信号，禁止调用执行器'
           );
         }
-        executionAdmission = repository.admitRunExecution(launchInput);
         assertControlUsable(control, 'pre-execute');
         if (!control.setPhase('executing')) {
           throw controlError(
@@ -2088,6 +2349,29 @@ export function createMissionRunLauncher({
             'pre-execute'
           );
         }
+        executionAdmission = repository.admitRunExecution(launchInput, {
+          reservedAtPermit:true,
+          invocationId: budgetInvocationId,
+          timeoutSeconds: plan.policy.execution_policy.timeout_seconds
+        });
+        if (repository.budget) {
+          const admitted = repository.getExecutionAdmission(executionAdmission);
+          const call = admitted?.budgetCallId
+            ? repository.budget.getBudgetCall({
+              projectId:trusted.projectId, callId:admitted.budgetCallId
+            }) : null;
+          if (!call) throw createRuntimeError('BUDGET_CALL_NOT_FOUND', '最终执行准入缺少预算调用');
+          activeEntry.budgetAdmitted = call.status === 'admitted';
+          const effectiveBudget = executionBudgetFromCall(call);
+          executionContext.budget = effectiveBudget;
+          executionContext.timeoutSeconds = executionTimeoutSeconds(
+            effectiveBudget, plan.policy.execution_policy.timeout_seconds
+          );
+          activeEntry.budgetCallId = call.id;
+          activeEntry.budgetInvocationId = call.invocationId;
+          activeEntry.budget = effectiveBudget;
+        }
+        Object.freeze(executionContext);
       } catch (error) {
         return await markUncertain({
           ...ids, actor:trusted.actor, generation:request.expectedGeneration
@@ -2185,6 +2469,17 @@ export function createMissionRunLauncher({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
         }, plan, error, null, startedConfirmed, secrets);
       }
+      try {
+        settleExecutionBudget(result);
+      } catch (error) {
+        return await markUncertain({
+          ...ids, actor: trusted.actor, generation: request.expectedGeneration
+        }, plan, error, result, startedConfirmed, secrets);
+      }
+      if (activeEntry.budgetStopRequested) {
+        activeEntry.budgetStopConfirmed = !['unknown','failed_to_start']
+          .includes(result.processStatus);
+      }
       activeEntry.sessionId = result.runtimeSessionId ?? activeEntry.sessionId;
       activeEntry.processId = result.processId ?? activeEntry.processId;
 
@@ -2227,9 +2522,6 @@ export function createMissionRunLauncher({
         await emitEvents(result.events, true);
         let usage = null;
         if (result.usage && Object.values(result.usage).some(value => value !== null)) {
-          if (Object.values(result.usage).some(value => value === null)) {
-            throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'Adapter usage 必须完整报告四项或全部缺失');
-          }
           usage = {
             tokens: result.usage.tokens,
             cost_micros: result.usage.cost_micros,
@@ -2239,6 +2531,7 @@ export function createMissionRunLauncher({
           repository.appendWorkerEvent({
             ...ids,
             runId: plan.run.id,
+            [BUDGET_USAGE_ALREADY_RECORDED]:true,
             actor: trusted.actor,
             expectedGeneration: request.expectedGeneration,
             event: {
@@ -2248,38 +2541,64 @@ export function createMissionRunLauncher({
               payload: { usage }
             }
           });
-          const exceeded = [];
-          for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
-            if (usage[field] > plan.budget[field]) {
-              exceeded.push({
-                scope: 'run', budget: field, limit: plan.budget[field], used: usage[field]
-              });
+          if (!repository.budget) {
+            const exceeded = [];
+            for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
+              if (usage[field] > plan.budget[field]) {
+                exceeded.push({
+                  scope: 'run', budget: field, limit: plan.budget[field], used: usage[field]
+                });
+              }
+            }
+            const missionUsageAfter = repository.getMissionBudgetUsage(ids);
+            const missionBudget = plan.mission.budget && typeof plan.mission.budget === 'object'
+              ? plan.mission.budget : {};
+            for (const [budgetField, usageField] of [
+              ['tokens', 'tokens'], ['cost_micros', 'costMicros'],
+              ['wall_time_seconds', 'wallTimeSeconds'], ['turns', 'turns']
+            ]) {
+              const limit = missionBudget[budgetField];
+              if (Number.isSafeInteger(limit) && missionUsageAfter[usageField] > limit) {
+                exceeded.push({
+                  scope: 'mission', budget: budgetField, limit,
+                  used: missionUsageAfter[usageField]
+                });
+              }
+            }
+            if (exceeded.length) {
+              budgetExceeded = { exceeded:true, items:exceeded };
+              result.budgetExceeded = budgetExceeded;
+              const causeAlreadyLocked = result.error !== null
+                || ['timed_out','crashed','cancelled'].includes(result.processStatus);
+              if (!causeAlreadyLocked) {
+                result.error = serializeRuntimeError(createRuntimeError(
+                  'BUDGET_EXHAUSTED', 'Adapter 报告的用量超过 Run 或 Mission 预算',
+                  { details: exceeded[0] }
+                ));
+              }
             }
           }
-          const missionUsageAfter = repository.getMissionBudgetUsage(ids);
-          const missionBudget = plan.mission.budget && typeof plan.mission.budget === 'object'
-            ? plan.mission.budget : {};
-          for (const [budgetField, usageField] of [
-            ['tokens', 'tokens'], ['cost_micros', 'costMicros'],
-            ['wall_time_seconds', 'wallTimeSeconds'], ['turns', 'turns']
-          ]) {
-            const limit = missionBudget[budgetField];
-            if (Number.isSafeInteger(limit) && missionUsageAfter[usageField] > limit) {
-              exceeded.push({
-                scope: 'mission', budget: budgetField, limit,
-                used: missionUsageAfter[usageField]
-              });
-            }
-          }
-          if (exceeded.length) {
-            budgetExceeded = { exceeded:true, items:exceeded };
+        }
+        if (repository.budget) {
+          const items = (activeEntry.budgetSettlement?.events || [])
+            .filter(event => event.kind === 'overage')
+            .map(event => {
+              const payload = JSON.parse(event.payload_json || '{}');
+              return {
+                scope:event.scope_kind, scopeId:event.scope_id, budget:event.resource,
+                limit:payload.limit, used:payload.confirmed,
+                overage:payload.overage, limitVersion:event.limit_version
+              };
+            });
+          if (items.length) {
+            budgetExceeded = { exceeded:true, items };
             result.budgetExceeded = budgetExceeded;
             const causeAlreadyLocked = result.error !== null
               || ['timed_out','crashed','cancelled'].includes(result.processStatus);
             if (!causeAlreadyLocked) {
               result.error = serializeRuntimeError(createRuntimeError(
-                'BUDGET_EXHAUSTED', 'Adapter 报告的用量超过 Run 或 Mission 预算',
-                { details: exceeded[0] }
+                'BUDGET_EXHAUSTED', '可信用量超出分层预算硬限',
+                { details: items[0] }
               ));
             }
           }
@@ -2413,6 +2732,29 @@ export function createMissionRunLauncher({
     } finally {
       credential = null;
       secrets.length = 0;
+      if (activeEntry.budgetCallId && activeEntry.budgetAdmitted !== true
+          && repository.budget) {
+        try {
+          repository.budget.releaseBudgetCall({
+            projectId:trusted.projectId, callId:activeEntry.budgetCallId,
+            proof:{ provablyNotSent:true, source:'launcher_stopped_before_execute' }
+          });
+        } catch {
+          // A later admission or recovery fact remains authoritative.
+        }
+      }
+      if (activeEntry.budgetStopRequested && activeEntry.budgetCallId && repository.budget) {
+        try {
+          repository.budget.acknowledgeBudgetStop({
+            callId:activeEntry.budgetCallId,
+            confirmed:activeEntry.budgetStopConfirmed === true,
+            evidence:{ runId:plan.run.id, generation:request.expectedGeneration,
+              confirmedAtCompletion:activeEntry.budgetStopConfirmed === true }
+          });
+        } catch {
+          // The original stop intent and execution result remain authoritative.
+        }
+      }
       activeEntry.closed = true;
       for (const waiter of activeEntry.waiters.values()) {
         waiter.reject(createRuntimeError('RUN_INPUT_WAIT_CLOSED',
@@ -2512,6 +2854,10 @@ export function createMissionRunLauncher({
     if (activeEntry && receipt.replayed !== true && receipt.reused !== true) {
       activeEntry.cancelRequested = true;
       activeEntry.controller.abort('cancel_requested');
+      for (const waiter of activeEntry.waiters.values()) {
+        waiter.reject(createRuntimeError('RUN_CANCELLED', '执行实例已取消，等待输入结束'));
+      }
+      activeEntry.waiters.clear();
     }
     return {
       runId: request.runId,
@@ -2544,6 +2890,10 @@ export function createMissionRunLauncher({
     if (activeEntry && !activeEntry.cancelRequested) {
       activeEntry.cancelRequested = true;
       activeEntry.controller.abort('cancel_requested');
+      for (const waiter of activeEntry.waiters.values()) {
+        waiter.reject(createRuntimeError('RUN_CANCELLED', '执行实例已取消，等待输入结束'));
+      }
+      activeEntry.waiters.clear();
       signalSent = true;
     }
     return {
@@ -2571,6 +2921,20 @@ export function createMissionRunLauncher({
     if (!activeEntry || activeEntry.closed || !waiter) {
       throw createRuntimeError('RUN_INPUT_SESSION_UNAVAILABLE',
         '当前没有可安全投递的同会话等待实例');
+    }
+    if (repository.budget && activeEntry.budgetCallId) {
+      if (activeEntry.budgetStopRequested) {
+        throw createRuntimeError('BUDGET_STOP_REQUESTED',
+          '预算停止意图已经生效，不能向该执行实例投递新的唤醒输入');
+      }
+      try {
+        repository.budget.authorizeBudgetCallResume({
+          projectId:trusted.projectId, callId:activeEntry.budgetCallId
+        });
+      } catch (error) {
+        throw createRuntimeError(error.code || 'BUDGET_EXHAUSTED', error.message,
+          { details:error.details || {} });
+      }
     }
     const receipt = repository.beginRunInputDelivery({
       ...ids,
@@ -2624,6 +2988,10 @@ export function createMissionRunLauncher({
     if (!run) throw createRuntimeError('RUN_NOT_FOUND', '当前 Mission 下不存在该 Run');
     const dispatch = repository.getRunDispatch({ ...ids, runId });
     const activeEntry = active.get(`${runId}\0${run.leaseGeneration}`);
+    const budgetCall = repository.budget && activeEntry?.budgetInvocationId
+      ? repository.budget.getBudgetCallByInvocation({
+        projectId:trusted.projectId, invocationId:activeEntry.budgetInvocationId
+      }) : null;
     const settlementFailures = [...detachedRateLimitSettlementFailures.values()]
       .filter(item => item.runId === runId)
       .sort((left, right) => left.sequence - right.sequence)
@@ -2712,10 +3080,74 @@ export function createMissionRunLauncher({
       },
       rateLimitSettlementFailure: settlementFailure,
       rateLimitSettlementFailures: settlementFailures,
+      budget: budgetCall ? {
+        callId:budgetCall.id, status:budgetCall.status,
+        deadlineAt:budgetCall.deadlineAt, allowed:budgetCall.allowed,
+        stopRequested:activeEntry?.budgetStopRequested === true
+      } : null,
       failureCode: run.failureCode ?? null,
       verification
     };
   }
 
-  return Object.freeze({ launch, cancel, signalCancellation, status, deliverInput });
+  function enforceBudgetStops({ projectId = null, missionId = null } = {}) {
+    if (!repository.budget) return { attempted:0, sent:[], unavailable:[] };
+    const intents = repository.budget.listBudgetStops({ projectId, missionId })
+      .filter(item => ['pending','sent'].includes(item.state) && item.attempts < 3);
+    const sent = [];
+    const unavailable = [];
+    for (const intent of intents) {
+      const activeKey = `${intent.runId}\0${intent.generation}`;
+      const entry = active.get(activeKey);
+      if (!entry || entry.closed || entry.budgetCallId !== intent.callId) {
+        unavailable.push({ intentId:intent.id, callId:intent.callId,
+          runId:intent.runId, generation:intent.generation });
+        continue;
+      }
+      entry.budgetStopRequested = true;
+      entry.controller.abort('budget_exhausted');
+      for (const waiter of entry.waiters.values()) {
+        waiter.reject(createRuntimeError('BUDGET_EXHAUSTED',
+          '预算硬限已要求停止当前执行实例'));
+      }
+      entry.waiters.clear();
+      const marked = repository.budget.markBudgetStopSent({ intentId:intent.id });
+      sent.push({ intentId:intent.id, callId:intent.callId,
+        runId:intent.runId, generation:intent.generation,
+        attempts:marked.attempts, replayed:marked.replayed === true });
+    }
+    return { attempted:intents.length, sent, unavailable };
+  }
+
+  function inspectBudgetCapabilities(trustedInput, { runId } = {}) {
+    const trusted = requireTrusted(trustedInput, 'status');
+    if (!repository.budget) {
+      throw createRuntimeError('BUDGET_LEDGER_UNAVAILABLE', '当前服务实例没有预算账本');
+    }
+    if (typeof runId !== 'string' || !runId) {
+      throw createRuntimeError('INVALID_ADAPTER_REQUEST', 'runId 无效');
+    }
+    const run = repository.getAgentRun({
+      projectId:trusted.projectId, missionId:trusted.missionId, id:runId
+    });
+    if (!run) throw createRuntimeError('RUN_NOT_FOUND', 'Run 不存在');
+    const inspected = runtimeMatrix.inspectSnapshot(run.profileSnapshot);
+    const row = inspected.reason === 'matched' ? inspected.row : null;
+    const adapter = row ? adapterMap.get(adapterIdentityKey({
+      provider:row.provider,executorType:row.executorType,runtime:row.runtime,
+      version:row.version,model:row.model,platform:row.platform
+    })) || null : null;
+    return {
+      adapterAvailable:Boolean(adapter),
+      ...repository.budget.getBudgetCapabilities({
+        projectId:trusted.projectId, missionId:trusted.missionId, runId,
+        capability:adapter?.enforcement || {}
+      })
+    };
+  }
+
+  return Object.freeze({
+    launch, cancel, signalCancellation, status, deliverInput,
+    enforceBudgetStops, inspectBudgetCapabilities
+  });
 }

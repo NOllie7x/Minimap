@@ -530,7 +530,7 @@ async function loadState() {
     CREATE INDEX IF NOT EXISTS idx_peer_asks_recipient_status ON peer_asks(recipient_id, status);
   `);
   try { database.exec('ALTER TABLE tasks ADD COLUMN blocked_by TEXT'); } catch { /* already present */ }
-  runMigrations(database, { through: 12 });
+  runMigrations(database, { through: 13 });
   repository = createRepository({ database });
   worktreeManager = createWorktreeManager({
     database,

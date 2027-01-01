@@ -14,6 +14,9 @@ import {
 } from './run-lifecycle-policy.js';
 import { rateLimitDelaySeconds } from './scheduler-policy.js';
 import {
+  BUDGET_LAUNCH_CONTEXT, BUDGET_USAGE_ALREADY_RECORDED, requestedLedgerBounds
+} from './budget-contract.js';
+import {
   PROVIDER_RATE_LIMIT_EXHAUSTED_KIND,
   PROVIDER_RATE_LIMIT_EVENT,
   PROVIDER_RATE_LIMIT_REAUTHORIZATION_KIND,
@@ -44,7 +47,7 @@ const executionAdmissions = new WeakMap();
 // A command returns only after COMMIT. The launch permit is never persisted.
 export function createDispatchRepository({
   db, currentTime, runTransaction, scope, requireRun, text, integer, fail, generatedId,
-  createAgentRun, appendRunEvent, createArtifact, getApprovedMissionPlan
+  createAgentRun, appendRunEvent, createArtifact, getApprovedMissionPlan, budget = null
 }) {
   const conflict = (code, message, details = {}) => fail(409, code, message, details);
   const invalid = message => fail(400, 'INVALID_DISPATCH', message);
@@ -184,6 +187,7 @@ export function createDispatchRepository({
   }
 
   function assertRunBudgetCurrent(run) {
+    if (budget) return;
     const ids = [run.project_id, run.mission_id];
     const { runBudget, missionBudget: limits } = launchBudgetPolicy(run);
     const runUsage = latestUsageForRun(ids, run.id);
@@ -258,11 +262,30 @@ export function createDispatchRepository({
     const attempts = db.prepare(`SELECT count(*) AS n FROM agent_runs
       WHERE project_id=? AND mission_id=? AND logical_run_key=?`)
       .get(...ids, run.logical_run_key).n;
+    let budgetAvailability = null;
+    if (budget) {
+      try {
+        const evaluated = budget.evaluateBudgetForRunInTransaction({
+          projectId:run.project_id, missionId:run.mission_id, runId:run.id
+        });
+        budgetAvailability = {
+          ok:evaluated.reasons.length === 0,
+          logicalBudget:{ ok:evaluated.reasons.every(item => item.layer !== 'workstream'),
+            field:evaluated.reasons.find(item => item.layer === 'workstream')?.resource ?? null },
+          missionBudget:{ ok:evaluated.reasons.every(item =>
+            !['mission','project'].includes(item.layer)),
+            field:evaluated.reasons.find(item =>
+              ['mission','project'].includes(item.layer))?.resource ?? null }
+        };
+      } catch { budgetAvailability = { ok:false,
+        logicalBudget:{ ok:false, field:'budget_evaluation' },
+        missionBudget:{ ok:false, field:'budget_evaluation' } }; }
+    }
     return {
       run, snapshot, workstream, attempts,
       logicalUsage: latestUsageByRun(ids, run.logical_run_key),
       missionUsage: latestUsageByRun(ids),
-      missionBudget: missionBudget(ids)
+      missionBudget: missionBudget(ids), budgetAvailability
     };
   }
 
@@ -656,7 +679,7 @@ export function createDispatchRepository({
     const {requestId, ...body} = input;
     if (requestId != null) text(requestId, 'requestId');
     const hash = createHash('sha256')
-      .update(canonicalJson({operation, body}))
+      .update(canonicalJson({operation, body:Object.fromEntries(Object.entries(body))}))
       .digest('hex');
     return { ids, actor, key, hash };
   }
@@ -863,6 +886,11 @@ export function createDispatchRepository({
       conflict('DISPATCH_NOT_QUEUED', 'Run 不在待领取队列');
     }
     const eligibility = checkEligibility(run, { reserveSlot: true, stage: 'claim' });
+    if (budget) {
+      budget.assertBudgetRunForClaimInTransaction({
+        projectId:run.project_id, missionId:run.mission_id, runId:run.id
+      });
+    }
     if (run.lease_generation >= Number.MAX_SAFE_INTEGER) conflict('RUN_LEASE_EXHAUSTED', '租约代际已达上限');
     const receipt = change(row, { lease_owner:input.actor, worker_id:input.actor,
       lease_expires_at:expiry(now,input), lease_generation:run.lease_generation+1, last_heartbeat_at:now }, 'claimed');
@@ -1161,6 +1189,20 @@ export function createDispatchRepository({
 
   const beginRunLaunch = command('launch', fenced, (input,row) => {
     assertLease(input,row,['claimed']);
+    if (budget) {
+      const context = input[BUDGET_LAUNCH_CONTEXT];
+      if (context) {
+        budget.reserveBudgetCallInTransaction({
+          ...context, projectId:row.run.project_id,
+          missionId:row.run.mission_id, runId:row.run.id,
+          kind:'execution'
+        });
+      } else {
+        budget.authorizeExecutionPermitInTransaction({
+          projectId:row.run.project_id,missionId:row.run.mission_id,runId:row.run.id
+        });
+      }
+    }
     const eligibility = checkEligibility(
       row.run, { reserveSlot: true, stage: 'launch' }
     );
@@ -1194,6 +1236,8 @@ export function createDispatchRepository({
   const SETTLEMENT_ELIGIBILITY_ERROR_CODES = new Set([
     ...ELIGIBILITY_ERROR_CODES,
     'BUDGET_EXHAUSTED',
+    'BUDGET_CONTINUATION_REQUIRED',
+    'BUDGET_CONTINUATION_STALE',
     'RUN_CANCELLATION_REQUESTED'
   ]);
 
@@ -1230,6 +1274,10 @@ export function createDispatchRepository({
         includeProviderLimit: false
       });
       assertRunBudgetCurrent(row.run);
+      if (budget) budget.assertBudgetRunForClaimInTransaction({
+        projectId:row.run.project_id,missionId:row.run.mission_id,runId:row.run.id,
+        consume:false
+      });
       return true;
     } catch (error) {
       if (SETTLEMENT_ELIGIBILITY_ERROR_CODES.has(error?.code)) return false;
@@ -1724,6 +1772,10 @@ export function createDispatchRepository({
         stage: 'rate-limit-requeue',
         includeProviderLimit: false
       });
+      if (budget) budget.assertBudgetRunForClaimInTransaction({
+        projectId:row.run.project_id,missionId:row.run.mission_id,runId:row.run.id,
+        consume:false
+      });
       const state = providerRateLimitState(row.run.provider);
       const stateBlocks = state && state.status !== 'cleared'
         && !(state.status === 'cooldown'
@@ -1990,7 +2042,7 @@ export function createDispatchRepository({
       return receipt;
     });
 
-  function admitRunExecution(input) {
+  function admitRunExecution(input, budgetContext = null) {
     const ids = scope(
       input, 'actor runId expectedGeneration idempotencyKey requestId'
     );
@@ -2035,6 +2087,31 @@ export function createDispatchRepository({
     const row = current.row;
     const currentProviderState = current.rateLimit
       ?? providerRateLimitState(row.run.provider);
+    let budgetCall = null;
+    if (budget) {
+      if (!budgetContext || budgetContext.reservedAtPermit === true) {
+        budgetCall = budget.admitReservedExecutionCall({
+          projectId:ids[0], missionId:ids[1], runId:row.run.id,
+          actor, generation:expectedGeneration,
+          timeoutSeconds:budgetContext?.timeoutSeconds
+        });
+      } else {
+        const invocationId = budgetContext.invocationId
+          || `minimap-budget:${row.run.id}:g${expectedGeneration}:execution`;
+        if (!budgetContext.contract || !budgetContext.capability) {
+          conflict('BUDGET_ENFORCEMENT_UNPROVEN',
+            '最终执行准入缺少受信预算契约或执行器能力证据');
+        }
+        const requested = requestedLedgerBounds(budgetContext.contract);
+        budgetCall = budget.reserveAndAdmitBudgetCall({
+          projectId:ids[0], missionId:ids[1], runId:row.run.id,
+          actor, expectedGeneration, invocationId, kind:'execution', requested,
+          shrinkable:budgetContext.shrinkable || {},
+          contract:budgetContext.contract, capability:budgetContext.capability,
+          provider:row.run.provider, timeoutSeconds:budgetContext.timeoutSeconds
+        });
+      }
+    }
     const admission = Object.freeze({});
     executionAdmissions.set(admission, Object.freeze({
       projectId: ids[0],
@@ -2045,6 +2122,8 @@ export function createDispatchRepository({
       provider: row.run.provider,
       permitKey: idempotencyKey,
       permitRequestHash: permit.request_hash,
+      budgetCallId: budgetCall?.id ?? null,
+      budgetInvocationId: budgetCall?.invocationId ?? null,
       admittedAt: row.now,
       providerLimitState: currentProviderState ? Object.freeze({
         status: currentProviderState.status,
@@ -2296,7 +2375,7 @@ export function createDispatchRepository({
     });
 
   const confirmRunInputDelivery = command('input-delivered',
-    fenced+' decisionId deliveryId', (input,row) => {
+    fenced+' decisionId deliveryId', (input,row,commandContext) => {
       assertLease(input,row,['running']);
       if (row.run.state !== 'waiting_input' || row.dispatch.status !== 'running') {
         conflict('RUN_NOT_WAITING_INPUT', 'Run 已离开等待输入阶段');
@@ -2333,12 +2412,12 @@ export function createDispatchRepository({
       if (decision?.status !== 'approved') {
         conflict('RUN_INPUT_NOT_APPROVED', '输入 Decision 已失效，不能确认恢复');
       }
-      let context;
-      try { context = JSON.parse(decision.context_json || 'null'); }
+      let decisionContext;
+      try { decisionContext = JSON.parse(decision.context_json || 'null'); }
       catch { conflict('RUN_INPUT_DECISION_INVALID','输入 Decision 内容损坏'); }
-      if (context?.kind !== 'run_input' || context.runId !== row.run.id
-          || context.attempt !== row.run.attempt
-          || context.generation !== row.run.lease_generation) {
+      if (decisionContext?.kind !== 'run_input' || decisionContext.runId !== row.run.id
+          || decisionContext.attempt !== row.run.attempt
+          || decisionContext.generation !== row.run.lease_generation) {
         conflict('RUN_INPUT_DECISION_INVALID',
           '输入 Decision 与当前 Run / Attempt / 代际不一致');
       }
@@ -2348,12 +2427,22 @@ export function createDispatchRepository({
       if (pending) {
         conflict('RUN_INPUT_BLOCKED','仍有关联当前 Run 的未解决人工决定');
       }
-      const receipt = change(row,{state:'running'},'running');
-      const event = emit(input,'run.input_delivered','适配器已确认收到绑定输入并恢复运行',
+      const resumeAllowed = commandContext?.budgetResume !== false;
+      const receipt = resumeAllowed
+        ? change(row,{state:'running'},'running')
+        : {version:row.run.version,generation:row.run.lease_generation,
+          status:row.dispatch.status,runId:row.run.id,expiresAt:row.run.lease_expires_at};
+      const event = emit(input,'run.input_delivered',
+        resumeAllowed
+          ? '适配器已确认收到绑定输入并恢复运行'
+          : '适配器已确认收到绑定输入，但预算或期限不允许恢复新增消耗',
         {decisionId,deliveryId,generation:receipt.generation,
-          answerDigest:requested.answerDigest});
+          answerDigest:requested.answerDigest,resumed:resumeAllowed,
+          ...(resumeAllowed ? {} : {budgetBlocked:true,
+            reason:commandContext?.budgetReason || 'BUDGET_EXHAUSTED'})});
       return {
-        runId: row.run.id, status: 'running', decisionId, deliveryId,
+        runId: row.run.id, status: resumeAllowed ? 'running' : 'waiting_input',
+        resumed: resumeAllowed, decisionId, deliveryId,
         generation: receipt.generation, version: receipt.version, eventId: event.id
       };
     });
@@ -2513,7 +2602,8 @@ export function createDispatchRepository({
 
   const recordRunVerification = command('verify',
     fenced+' expectedAttempt verificationId verifierId outcome evidenceDigest evidence '
-      + 'artifactChecks workspaceSummary exitEventId verificationBaseline snapshotId snapshotDigest',
+      + 'artifactChecks workspaceSummary exitEventId verificationBaseline snapshotId snapshotDigest '
+      + 'verificationRunId',
     (input,row) => {
       const {run,dispatch,now} = row;
       if (run.state !== 'blocked' || dispatch?.status !== 'exited') {
@@ -2880,7 +2970,7 @@ export function createDispatchRepository({
       });
       const failurePolicy = input.outcome === 'failed'
         ? recordFailurePolicy(input,row,receipt,'RUN_VERIFICATION_FAILED') : null;
-      return {
+      const finalReceipt = {
         runId:run.id, status:receipt.status, runState:changes.state,
         verificationId,verifierId,outcome:input.outcome,
         evidenceDigest:input.evidenceDigest,artifactIds:requiredIds,
@@ -2891,6 +2981,13 @@ export function createDispatchRepository({
           snapshotVerificationStatus:input.outcome } : {}),
         ...(dependencyDelivery ? { dependencyDelivery } : {})
       };
+      if (input.verificationRunId && budget) {
+        budget.completeVerificationRoundInTransaction({
+          verificationRunId:input.verificationRunId,
+          outcome:input.outcome, receipt:finalReceipt
+        });
+      }
+      return finalReceipt;
     });
 
   const requestRunCancellation = command('cancel-requested', fenced, (input,row) => {
@@ -2970,6 +3067,14 @@ export function createDispatchRepository({
           const storageRef = authorizeFileAccess(scope,'write',data.storageRef);
           workerData = { ...data,storageKind:'relative_path',storageRef };
         }
+      }
+      if (field === 'event' && workerData.type === 'run.usage' && budget
+          && input[BUDGET_USAGE_ALREADY_RECORDED] !== true) {
+        budget.recordWorkerUsageInTransaction({
+          projectId:input.projectId,missionId:input.missionId,runId:input.runId,
+          eventId:workerData.id,usage:workerData.payload?.usage,
+          actor:input.actor,generation:row.run.lease_generation
+        });
       }
       return apply({...workerData,projectId:input.projectId,missionId:input.missionId,runId:input.runId,
         ...(field === 'event' ? {source:'worker'} : {createdBy:input.actor})}, true);
@@ -3464,6 +3569,7 @@ export function createDispatchRepository({
     cancelPendingRun, cancelClaimedRun, cancelRunLifecycle,
     claimRunLease, renewRunLease, releaseRunLease, beginRunLaunch,
     admitRunExecution, bindRunRuntimeIdentity,
+    getExecutionAdmission: admission => executionAdmissions.get(admission) ?? null,
     confirmRunStarted, bindRunLogReference, recordRunExit,
     recordFailedRun, recordRunLaunchFailure, recordPreflightFailure,
     requestRunCancellation, confirmRunCancellation,

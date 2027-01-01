@@ -17,6 +17,9 @@ import {
   reconfirmPassedVerificationWorkspace
 } from './run-verification-evidence.js';
 import { createRuntimeError, redactSecrets, safeDetails } from './runtime-errors.js';
+import {
+  BUDGET_RESOURCES, normalizeBudgetContract, requestedLedgerBounds
+} from './budget-contract.js';
 
 const MANAGERS = ['manager', 'admin'];
 const WORKERS = ['worker', 'manager', 'admin'];
@@ -86,7 +89,7 @@ function normalizeVerifierResult(result, verifierId, context) {
   if (!isJsonObject(result)) {
     throw lifecycleError('INVALID_VERIFICATION_EVIDENCE','独立验证器必须返回结构化对象');
   }
-  const allowed = ['outcome','artifactChecks','workspace','acceptance','failureReason'];
+  const allowed = ['outcome','artifactChecks','workspace','acceptance','failureReason','usage'];
   if (Object.keys(result).some(key => !allowed.includes(key))
       || !['passed','failed'].includes(result.outcome)) {
     throw lifecycleError('INVALID_VERIFICATION_EVIDENCE','独立验证结果字段或 outcome 无效');
@@ -228,6 +231,73 @@ export function createMissionRunLifecycleService({
     return date.toISOString();
   };
 
+  function verifierBudgetDescriptor() {
+    const spec = verifierSpec?.budget;
+    if (!spec || spec.costly !== true) return null;
+    let contract = spec.contract;
+    if (!contract && isJsonObject(spec.requested)) {
+      const resources = {};
+      for (const resource of BUDGET_RESOURCES) {
+        const requestedField = resource === 'wall_time_seconds' ? 'wall_time_ms' : resource;
+        const raw = spec.requested[requestedField] ?? spec.requested[resource];
+        if (Number.isSafeInteger(raw) && raw >= 0) {
+          const limit = resource === 'wall_time_seconds'
+            ? raw / 1000 : raw;
+          if (!Number.isSafeInteger(limit)) {
+            throw lifecycleError('VERIFIER_BUDGET_UPPER_BOUND_INVALID',
+              '验证器时间上界必须为整秒');
+          }
+          resources[resource] = { enforcement:'hard', limit };
+        } else resources[resource] = { enforcement:'observe', limit:null };
+      }
+      if (!Object.values(resources).some(item => item.enforcement === 'hard')) {
+        throw lifecycleError('VERIFIER_BUDGET_UPPER_BOUND_REQUIRED',
+          '有成本验证必须至少声明一项可证上界');
+      }
+      contract = { schema_version:3, mode:'alternative', resources };
+    }
+    if (!contract) {
+      throw lifecycleError('VERIFIER_BUDGET_UPPER_BOUND_REQUIRED',
+        '有成本验证必须声明版本化预算契约');
+    }
+    let normalized;
+    try { normalized = normalizeBudgetContract(contract, { label:'verifier.budget' }); }
+    catch (error) {
+      throw lifecycleError('VERIFIER_BUDGET_UPPER_BOUND_INVALID', error.message);
+    }
+    const capability = spec.capability || (spec.enforced === true
+      ? Object.fromEntries(BUDGET_RESOURCES.map(resource => [resource, {
+        enforce:true, report:true, observable:true
+      }])) : null);
+    if (!capability) {
+      throw lifecycleError('VERIFIER_BUDGET_ENFORCEMENT_UNPROVEN',
+        '验证器未声明足以兑现本次上界的强制能力');
+    }
+    return {
+      contract, requested:requestedLedgerBounds(normalized), capability,
+      shrinkable:spec.shrinkable || {}
+    };
+  }
+
+  function settleVerifierBudget(projectId, callId, rawResult) {
+    if (!repository.budget || !callId) return;
+    const usage = isJsonObject(rawResult?.usage) ? rawResult.usage : {};
+    const values = {
+      tokens:Number.isSafeInteger(usage.tokens) ? usage.tokens : null,
+      cost_micros:Number.isSafeInteger(usage.cost_micros) ? usage.cost_micros : null,
+      wall_time_ms:Number.isSafeInteger(usage.wall_time_seconds)
+        ? usage.wall_time_seconds * 1000 : null,
+      turns:Number.isSafeInteger(usage.turns) ? usage.turns : null,
+      tool_calls:Number.isSafeInteger(usage.tool_calls) ? usage.tool_calls : null
+    };
+    repository.budget.settleBudgetCall({
+      projectId, callId,
+      reportId:'verification-result', sequence:1, kind:'cumulative', final:true,
+      coverage:'inclusive_children', trustedSource:'trusted_verifier', values,
+      evidence:{ verifierId:verifierSpec.id }
+    });
+  }
+
   function planningContext(trusted) {
     const project = repository.getProject(trusted.projectId);
     const mission = repository.getMission(trusted.projectId, trusted.missionId);
@@ -238,7 +308,7 @@ export function createMissionRunLifecycleService({
         || approvedPlan.validationResult?.validator_version !== PLAN_VALIDATOR_VERSION
         || approvedPlan.validationResult?.evidence?.validatorVersion !== PLAN_VALIDATOR_VERSION) {
       throw lifecycleError('PLAN_EVIDENCE_STALE',
-        '新执行只能使用当前 validator 的 v2.2 有效批准证据');
+        '新执行只能使用当前 validator 的 v2.3 有效批准证据');
     }
     const charter = repository.getProjectCharter(trusted.projectId, mission.charterVersion);
     const latestCharter = repository.getLatestProjectCharter(trusted.projectId);
@@ -721,7 +791,7 @@ export function createMissionRunLifecycleService({
     const trusted = requireTrustedMissionRunContext(trustedInput,'verify-run',MANAGERS);
     const input = pick(rawInput,[
       'missionId','runId','expectedGeneration','expectedAttempt','verificationId',
-      'idempotencyKey','requestId'
+      'idempotencyKey','requestId','rerunReason'
     ],['missionId','runId','expectedGeneration','expectedAttempt',
       'verificationId','idempotencyKey']);
     const missionId = trustedMission(trusted,input.missionId);
@@ -878,16 +948,89 @@ export function createMissionRunLifecycleService({
       workspacePath,
       requiredAcceptance:[...(workstream.acceptance_tests || [])]
     });
+    const verificationEvidenceDigest = digestJson({
+      baseline:verificationBaseline,
+      planId:plan.id, planHash:plan.planHash, verifierId:verifierSpec.id,
+      snapshotDigest:finalSnapshot?.evidenceDigest ?? null,
+      acceptance:verifierContext.requiredAcceptance
+    });
+    const verifierBudget = verifierBudgetDescriptor();
+    let verificationRound = null;
+    if (repository.budget) {
+      const claimed = repository.budget.claimVerificationRound({
+        projectId:trusted.projectId, missionId, runId,
+        attempt:expectedAttempt, generation:expectedGeneration,
+        evidenceDigest:verificationEvidenceDigest, verifierId:verifierSpec.id,
+        actor:trusted.actor, idempotencyKey:input.idempotencyKey,
+        rerunReason:input.rerunReason ?? null,
+        costly:Boolean(verifierBudget), requested:verifierBudget?.requested || null,
+        shrinkable:verifierBudget?.shrinkable || {},
+        contract:verifierBudget?.contract || null,
+        capability:verifierBudget?.capability || null
+      });
+      if (!claimed.owner) {
+        const existing = claimed.round;
+        if (existing.status === 'completed' && existing.resultReceipt) {
+          return { ...existing.resultReceipt, replayed:true };
+        }
+        if (existing.status === 'rejected') {
+          throw lifecycleError('RUN_VERIFICATION_REJECTED_REQUIRES_RERUN',
+            '上一验证结果未被接受；必须提供明确原因创建新验证轮次');
+        }
+        if (existing.result) {
+          if (existing.callId) {
+            settleVerifierBudget(trusted.projectId, existing.callId,
+              { usage:existing.result.usage });
+          }
+          const storedBase = {
+            missionId, runId, expectedGeneration, expectedAttempt,
+            verificationId:existing.result.verificationId,
+            idempotencyKey:existing.ownerIdempotencyKey,
+            ...(existing.result.requestId ? { requestId:existing.result.requestId } : {})
+          };
+          return repository.recordRunVerification(commandInput(
+            { ...trusted, actor:existing.ownerActor }, missionId, storedBase,
+            { ...existing.result.payload, verificationRunId:existing.id }
+          ));
+        }
+        throw lifecycleError(existing.status === 'uncertain'
+          ? 'RUN_VERIFICATION_UNCERTAIN' : 'RUN_VERIFICATION_IN_PROGRESS',
+          existing.status === 'uncertain'
+            ? '原验证调用是否发生尚未核实，不能重复付费验证'
+            : '同一验证证据轮次正在由另一入口执行');
+      }
+      verificationRound = repository.budget.startVerificationRound({
+        verificationRunId:claimed.round.id
+      });
+    }
     let rawResult;
     try {
       rawResult = await verifierSpec.verify(verifierContext);
     } catch (error) {
+      if (verificationRound && repository.budget) {
+        repository.budget.markVerificationUncertain({
+          verificationRunId:verificationRound.id
+        });
+      }
       throw lifecycleError('RUN_VERIFICATION_UNAVAILABLE',
         `独立验证器无法完成验证：${error?.code || 'VERIFIER_ERROR'}`);
     }
-    const normalized = normalizeVerifierResult(rawResult,verifierSpec.id,{
-      run,exitEvent,requiredAcceptance:verifierContext.requiredAcceptance
-    });
+    if (verificationRound?.callId) {
+      settleVerifierBudget(trusted.projectId, verificationRound.callId, rawResult);
+    }
+    let normalized;
+    try {
+      normalized = normalizeVerifierResult(rawResult,verifierSpec.id,{
+        run,exitEvent,requiredAcceptance:verifierContext.requiredAcceptance
+      });
+    } catch (error) {
+      if (verificationRound && repository.budget) {
+        repository.budget.markVerificationRejected({
+          verificationRunId:verificationRound.id
+        });
+      }
+      throw error;
+    }
     if (worktreeManager) {
       const currentWorkspace = await worktreeManager.verifyRunWorkspace({
         projectId:trusted.projectId,
@@ -937,23 +1080,44 @@ export function createMissionRunLifecycleService({
       };
       normalized.evidenceDigest = digestJson(normalized.evidence);
     }
-    return repository.recordRunVerification(commandInput(
-      { ...trusted, missionId },missionId,input,{
-        runId,expectedGeneration,expectedAttempt,verificationId,
-        verifierId:verifierSpec.id,
-        outcome:normalized.outcome,
-        evidenceDigest:normalized.evidenceDigest,
-        evidence:normalized.evidence,
-        artifactChecks:normalized.artifactChecks,
-        workspaceSummary:normalized.workspace,
-        exitEventId:exitEvent.id,
-        verificationBaseline,
-        ...(finalSnapshot ? {
-          snapshotId:finalSnapshot.id,
-          snapshotDigest:finalSnapshot.evidenceDigest
-        } : {})
+    const verificationPayload = {
+      runId,expectedGeneration,expectedAttempt,verificationId,
+      verifierId:verifierSpec.id,
+      outcome:normalized.outcome,
+      evidenceDigest:normalized.evidenceDigest,
+      evidence:normalized.evidence,
+      artifactChecks:normalized.artifactChecks,
+      workspaceSummary:normalized.workspace,
+      exitEventId:exitEvent.id,
+      verificationBaseline,
+      ...(finalSnapshot ? {
+        snapshotId:finalSnapshot.id,
+        snapshotDigest:finalSnapshot.evidenceDigest
+      } : {})
+    };
+    if (verificationRound && repository.budget) {
+      repository.budget.storeVerificationResult({
+        verificationRunId:verificationRound.id, outcome:normalized.outcome,
+        result:{ verificationId, requestId:input.requestId ?? null,
+          payload:verificationPayload, usage:isJsonObject(rawResult.usage)
+            ? rawResult.usage : null }
+      });
+    }
+    try {
+      return repository.recordRunVerification(commandInput(
+        { ...trusted, missionId },missionId,input,{
+          ...verificationPayload,
+          ...(verificationRound ? { verificationRunId:verificationRound.id } : {})
+        }
+      ));
+    } catch (error) {
+      if (verificationRound && repository.budget && Number(error?.status) === 409) {
+        repository.budget.markVerificationRejected({
+          verificationRunId:verificationRound.id
+        });
       }
-    ));
+      throw error;
+    }
   }
 
   function retryRun(trustedInput, rawInput) {

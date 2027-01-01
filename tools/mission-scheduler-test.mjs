@@ -4719,6 +4719,13 @@ async function r3BudgetIsRecheckedAtEveryLaunchBoundary() {
         processId: null,
         idempotencyKey: 'r3-02-tokens-after-claim-start'
       });
+      const budgetCall = setup.repository.budget.getBudgetCallByInvocation({
+        projectId:setup.projectId,
+        invocationId:`minimap-budget:${runB.runId}:g1:direct-permit`
+      });
+      setup.repository.budget.admitBudgetCall({
+        projectId:setup.projectId,callId:budgetCall.id,invocationId:budgetCall.invocationId
+      });
       setup.repository.appendWorkerEvent({
         ...worker,
         event: {
@@ -4734,6 +4741,12 @@ async function r3BudgetIsRecheckedAtEveryLaunchBoundary() {
         }
       });
       const claimed = await claimR4QueuedRun(setup, runA);
+      setup.repository.budget.recordBudgetUsage({
+        projectId:setup.projectId,callId:budgetCall.id,reportId:'r3-02-meter-5000',
+        kind:'revision',revisionOf:'r3-02-tokens-after-claim-b-meter-4999',
+        final:true,coverage:'exclusive',
+        trustedSource:'trusted_probe',values:{ tokens:5000 }
+      });
       setup.repository.appendWorkerEvent({
         ...worker,
         event: {
@@ -9662,7 +9675,7 @@ async function r7BudgetPrecedesSlotsAndProvider() {
         }
       ));
       assert.equal(rejected?.code, 'BUDGET_EXHAUSTED');
-      assert.equal(rejected.details?.scope, 'run');
+      assert.equal(rejected.details?.scope, 'workstream');
       assert.equal(rejected.details?.budget, 'cost_micros');
       assert.equal(rejected.details?.limit, 0);
       assert.equal(row(setup, `SELECT status FROM run_dispatches

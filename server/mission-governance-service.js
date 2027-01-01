@@ -547,6 +547,59 @@ export function createMissionGovernanceService({
     });
   }
 
+  function requireBudgetLedger() {
+    if (!repository.budget) {
+      throw serviceError('BUDGET_LEDGER_UNAVAILABLE', 503, '当前服务实例未安装预算账本');
+    }
+    return repository.budget;
+  }
+
+  function budgetCommand(trusted, input, roles, allowed, required, apply) {
+    requireTrusted(trusted, roles);
+    const picked = pick(input, allowed, required);
+    return apply({
+      ...picked,
+      projectId: trusted.projectId,
+      actor: trusted.actor
+    });
+  }
+
+  function initializeBudgetLimit(trusted, input) {
+    return budgetCommand(trusted, input, MANAGEMENT_ROLES,
+      ['missionId','scopeKind','scopeId','resource','targetValue','reason','currency'],
+      ['scopeKind','resource','targetValue','reason'],
+      value => requireBudgetLedger().initializeBudgetLimit(value));
+  }
+
+  function beginBudgetAdjustment(trusted, input) {
+    return budgetCommand(trusted, input, MANAGEMENT_ROLES,
+      ['missionId','scopeKind','scopeId','resource','targetValue','expectedVersion',
+        'reason','expiresAt','idempotencyKey'],
+      ['scopeKind','resource','targetValue','expectedVersion','reason','idempotencyKey'],
+      value => requireBudgetLedger().beginBudgetAdjustment(value));
+  }
+
+  function resolveBudgetAdjustment(trusted, input) {
+    return budgetCommand(trusted, input, MANAGEMENT_ROLES,
+      ['decisionId','outcome','idempotencyKey'],
+      ['decisionId','outcome','idempotencyKey'],
+      value => requireBudgetLedger().resolveBudgetAdjustment(value));
+  }
+
+  function beginBudgetContinuation(trusted, input) {
+    return budgetCommand(trusted, input, MANAGEMENT_ROLES,
+      ['missionId','runId','reason','expiresAt','idempotencyKey'],
+      ['missionId','runId','reason','idempotencyKey'],
+      value => requireBudgetLedger().beginBudgetContinuation(value));
+  }
+
+  function resolveBudgetContinuation(trusted, input) {
+    return budgetCommand(trusted, input, MANAGEMENT_ROLES,
+      ['decisionId','outcome','idempotencyKey'],
+      ['decisionId','outcome','idempotencyKey'],
+      value => requireBudgetLedger().resolveBudgetContinuation(value));
+  }
+
   function readMission(trusted, { missionId }) {
     requireTrusted(trusted, TRUSTED_ROLES);
     if (typeof missionId !== 'string' || !missionId) {
@@ -597,6 +650,11 @@ export function createMissionGovernanceService({
     expireDecisions,
     createHumanDecision,
     resolveHumanDecision,
+    initializeBudgetLimit,
+    beginBudgetAdjustment,
+    resolveBudgetAdjustment,
+    beginBudgetContinuation,
+    resolveBudgetContinuation,
     markAwaitingReview,
     completeMission,
     readMission,

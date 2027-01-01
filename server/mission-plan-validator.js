@@ -3,9 +3,12 @@ import {
   buildAgentProfileSnapshot, canonicalJson, isJsonObject, PROFILE_CONFIG_VERSION
 } from './mission-domain.js';
 import { capabilityNames, strictToolNames } from './runtime-definitions.js';
+import {
+  BUDGET_RESOURCES, CORE_BUDGET_RESOURCES, normalizeBudgetContract
+} from './budget-contract.js';
 
 export const PLAN_SCHEMA_VERSION = 2;
-export const PLAN_VALIDATOR_VERSION = 'mission-plan-validator-v2.2';
+export const PLAN_VALIDATOR_VERSION = 'mission-plan-validator-v2.3';
 export const ACTIVE_MISSION_STATES = Object.freeze([
   'planning', 'awaiting_plan_approval', 'running', 'blocked', 'synthesizing', 'awaiting_review'
 ]);
@@ -506,12 +509,14 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
         }
       }
     }
-    if (!isJsonObject(workstream.budget)
-        || Object.keys(workstream.budget).some(field => !BUDGET_FIELDS.includes(field))
-        || !BUDGET_FIELDS.every(field =>
-          safeInteger(workstream.budget[field], 0,
-            field === 'wall_time_seconds' ? 604800 : field === 'turns' ? 10000 : Number.MAX_SAFE_INTEGER))) {
-      push('INVALID_WORKSTREAM_BUDGET', `${base}.budget`, 'Workstream 必须声明完整四项非负整数预算', key);
+    let workstreamBudgetContract = null;
+    try {
+      workstreamBudgetContract = normalizeBudgetContract(workstream.budget, {
+        label: `${base}.budget`, allowImplicitV2: true
+      });
+    } catch (error) {
+      push('INVALID_WORKSTREAM_BUDGET', `${base}.budget`,
+        error.message || 'Workstream 预算契约无效', key);
     }
     if (!Array.isArray(workstream.depends_on) || workstream.depends_on.some(dep => !identifier(dep, 64))
         || new Set(workstream.depends_on).size !== workstream.depends_on.length) {
@@ -590,13 +595,29 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
         push('PLAN_WRITE_SCOPE_REQUIRED', `${base}.write_scope`,
           '声明文件写入工具时必须提供写范围', key);
       }
-      if (isJsonObject(workstream.budget) && isJsonObject(profile.budget)) {
-        for (const field of BUDGET_FIELDS) {
-          if (safeInteger(workstream.budget[field], 0, Number.MAX_SAFE_INTEGER)
-              && (!safeInteger(profile.budget[field], 0, Number.MAX_SAFE_INTEGER)
-                || workstream.budget[field] > profile.budget[field])) {
-            push('PLAN_PROFILE_BUDGET_EXCEEDED', `${base}.budget.${field}`,
-              `Workstream 预算超过 Profile 上限：${field}`, key);
+      let profileBudgetContract = null;
+      try {
+        profileBudgetContract = normalizeBudgetContract(profile.budget, {
+          label: `${base}.profile.budget`
+        });
+      } catch { /* Profile validity is reported by its own contract check. */ }
+      if (workstreamBudgetContract && profileBudgetContract) {
+        if (workstreamBudgetContract.currency && profileBudgetContract.currency
+            && workstreamBudgetContract.currency !== profileBudgetContract.currency) {
+          push('PLAN_BUDGET_CURRENCY_CONFLICT', `${base}.budget.currency`,
+            'Workstream 与 Profile 使用了不同币种且没有受权换算规则', key);
+        }
+        for (const resource of BUDGET_RESOURCES) {
+          const requested = workstreamBudgetContract.resources[resource];
+          const ceiling = profileBudgetContract.resources[resource];
+          if (!requested || !ceiling) continue;
+          if (ceiling.enforcement === 'hard' && requested.enforcement !== 'hard') {
+            push('PLAN_PROFILE_BUDGET_MODE_CONFLICT', `${base}.budget.${resource}`,
+              `Profile 强制 ${resource}，Workstream 不能静默选择非强制模式`, key);
+          } else if (requested.enforcement === 'hard' && ceiling.enforcement === 'hard'
+              && requested.limit > ceiling.limit) {
+            push('PLAN_PROFILE_BUDGET_EXCEEDED', `${base}.budget.${resource}`,
+              `Workstream 预算超过 Profile 上限：${resource}`, key);
           }
         }
       }
@@ -876,29 +897,57 @@ export function validateMissionPlan({ mission, project, charter, latestCharter, 
   }
 
   const missionBudget = mission.budget;
-  for (const field of BUDGET_FIELDS) {
-    if (!safeInteger(missionBudget?.[field], 0, Number.MAX_SAFE_INTEGER)) {
-      push('MISSION_BUDGET_REQUIRED', `$.budget.${field}`, `Mission 缺少预算上限：${field}`);
-    }
+  let missionBudgetContract = null;
+  try {
+    missionBudgetContract = normalizeBudgetContract(missionBudget, {
+      label: 'mission.budget', allowImplicitV2: true
+    });
+  } catch (error) {
+    push('MISSION_BUDGET_REQUIRED', '$.budget', error.message || 'Mission 预算契约无效');
   }
-  const totals = Object.fromEntries(BUDGET_FIELDS.map(field => [field, 0]));
-  for (const workstream of workstreams) {
-    if (!isJsonObject(workstream) || !isJsonObject(workstream.budget)) continue;
-    for (const field of BUDGET_FIELDS) {
-      if (safeInteger(workstream.budget[field], 0, Number.MAX_SAFE_INTEGER)) {
-        totals[field] += workstream.budget[field];
+  const totals = Object.fromEntries(BUDGET_RESOURCES.map(resource => [resource, 0]));
+  const totalHard = Object.fromEntries(BUDGET_RESOURCES.map(resource => [resource, false]));
+  const streamContracts = workstreams.map(workstream => {
+    try {
+      return normalizeBudgetContract(workstream?.budget, {
+        label: 'workstream.budget', allowImplicitV2: true
+      });
+    } catch { return null; }
+  });
+  for (const contract of streamContracts) {
+    if (!contract) continue;
+    if (contract.currency && missionBudgetContract?.currency
+        && contract.currency !== missionBudgetContract.currency) {
+      push('PLAN_BUDGET_CURRENCY_CONFLICT', '$.workstreams',
+        'Workstream 与 Mission 使用了不同币种且没有受权换算规则');
+    }
+    for (const resource of BUDGET_RESOURCES) {
+      const entry = contract.resources[resource];
+      if (!entry) continue;
+      if (entry.enforcement !== 'hard') {
+        const missionEntry = missionBudgetContract?.resources?.[resource];
+        if (missionEntry?.enforcement === 'hard') {
+          push('PLAN_MISSION_BUDGET_MODE_CONFLICT', '$.workstreams',
+            `Mission 强制 ${resource}，Workstream 不能选择非强制模式`);
+        }
+        continue;
       }
+      if (totals[resource] > Number.MAX_SAFE_INTEGER - entry.limit) {
+        push('PLAN_BUDGET_OVERFLOW', '$.workstreams', '预算合计超过安全整数范围');
+        continue;
+      }
+      totals[resource] += entry.limit;
+      totalHard[resource] = true;
     }
   }
-  for (const field of BUDGET_FIELDS) {
-    if (safeInteger(missionBudget?.[field], 0, Number.MAX_SAFE_INTEGER)
-        && totals[field] > missionBudget[field]) {
-      push('PLAN_MISSION_BUDGET_EXCEEDED', `$.workstreams`,
-        `Workstream ${field} 预算合计超过 Mission 上限`);
+  for (const resource of BUDGET_RESOURCES) {
+    const ceiling = missionBudgetContract?.resources?.[resource];
+    if (!totalHard[resource]) totals[resource] = null;
+    if (ceiling?.enforcement === 'hard' && totalHard[resource]
+        && totals[resource] > ceiling.limit) {
+      push('PLAN_MISSION_BUDGET_EXCEEDED', '$.workstreams',
+        `Workstream ${resource} 预算合计超过 Mission 上限`);
     }
-  }
-  if (Object.values(totals).some(value => !Number.isSafeInteger(value))) {
-    push('PLAN_BUDGET_OVERFLOW', '$.workstreams', '预算合计超过安全整数范围');
   }
 
   const batches = [];

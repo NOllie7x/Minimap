@@ -62,6 +62,30 @@ function validateIdentity(identity, executorType) {
 }
 
 function normalizeEnforcement(value = {}) {
+  const legacy = value.budgetEnforcement === true;
+  const supplied = value.budgetCapabilities && typeof value.budgetCapabilities === 'object'
+    && !Array.isArray(value.budgetCapabilities) ? value.budgetCapabilities : {};
+  const capability = resource => {
+    const entry = supplied[resource] && typeof supplied[resource] === 'object'
+      && !Array.isArray(supplied[resource]) ? supplied[resource] : {};
+    return Object.freeze({
+      enforce: typeof entry.enforce === 'boolean'
+        ? entry.enforce : (resource === 'tool_calls' ? false : legacy),
+      report: typeof entry.report === 'boolean'
+        ? entry.report : (resource === 'tool_calls' ? false : legacy),
+      observable: typeof entry.observable === 'boolean'
+        ? entry.observable : (typeof entry.report === 'boolean' ? entry.report : (resource === 'tool_calls' ? false : legacy)),
+      shrinkable: entry.shrinkable !== false
+    });
+  };
+  const budgetCapabilities = Object.freeze({
+    version: 'adapter-budget-capabilities-v1',
+    tokens: capability('tokens'),
+    cost_micros: capability('cost_micros'),
+    wall_time_seconds: capability('wall_time_seconds'),
+    turns: capability('turns'),
+    tool_calls: capability('tool_calls')
+  });
   const result = {
     workspaceContainment: value.workspaceContainment === true,
     environmentWhitelist: value.environmentWhitelist === true,
@@ -70,7 +94,8 @@ function normalizeEnforcement(value = {}) {
     commandPolicy: value.commandPolicy === true,
     networkDenial: value.networkDenial === true,
     subagentBounds: value.subagentBounds === true,
-    budgetEnforcement: value.budgetEnforcement === true
+    budgetEnforcement: value.budgetEnforcement === true,
+    budgetCapabilities
   };
   return Object.freeze(result);
 }
@@ -512,16 +537,20 @@ export function createApiAdapter({
                 transportSettled:false,stopConfirmed:true,requestStarted:false } }
           });
         }
-        const invocation = Promise.resolve().then(() => request({
-          runId: ctx.runId,
-          model: ctx.model,
-          reasoningLevel: ctx.reasoningLevel,
-          credential,
-          signal: controller.signal,
-          budget: structuredClone(ctx.budget),
-          permission: structuredClone(ctx.permissionScope),
-          subagents: ctx.subagents || null
-        }));
+        const preSendAbort = Symbol('minimap-pre-send-abort');
+        const invocation = Promise.resolve().then(() => {
+          if (controller.signal.aborted) return preSendAbort;
+          return request({
+            runId: ctx.runId,
+            model: ctx.model,
+            reasoningLevel: ctx.reasoningLevel,
+            credential,
+            signal: controller.signal,
+            budget: structuredClone(ctx.budget),
+            permission: structuredClone(ctx.permissionScope),
+            subagents: ctx.subagents || null
+          });
+        });
         const observed = invocation.then(
           value => ({ kind:'value',value }),
           error => ({ kind:'error',error })
@@ -537,8 +566,30 @@ export function createApiAdapter({
         const outcome = await Promise.race([observed,abortNotice]);
         if (abortTimer) clearTimeout(abortTimer);
         if (outcome.kind === 'unconfirmed') {
+          Promise.resolve(observed).then(async (late) => {
+            if (late.kind !== 'value') return;
+            try {
+              const decodedLate = decode(late.value);
+              if (!decodedLate || typeof decodedLate !== 'object' || Array.isArray(decodedLate)) return;
+              if (typeof ctx.onLateResult === 'function') {
+                await ctx.onLateResult(makeResult(decodedLate));
+              }
+            } catch { /* the unresolved reservation remains conservative */ }
+          }).catch(() => {});
           throw unconfirmed(cause === 'cancel' ? 'CANCEL_NOT_CONFIRMED' : 'RUN_TIMEOUT',{
             transportSettled:false
+          });
+        }
+        if (outcome.kind === 'value' && outcome.value === preSendAbort) {
+          if (cause === 'cancel') {
+            return makeResult({}, { processStatus:'cancelled', error:null,
+              requestStarted:false, stopConfirmed:true });
+          }
+          return makeResult({}, {
+            processStatus:'timed_out',
+            error:{ code:'RUN_TIMEOUT', message:'API 调用在发出前已超时',
+              details:{ timeoutSeconds:ctx.timeoutSeconds, abortSent:true,
+                transportSettled:false, stopConfirmed:true, requestStarted:false } }
           });
         }
         if (outcome.kind === 'error') {

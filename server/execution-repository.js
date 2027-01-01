@@ -72,7 +72,7 @@ function pageSize(input) {
 // Only internal column lists reach SQL. Callers supply values, never identifiers.
 export function createExecutionRepository({
   database: db, currentTime, runTransaction, requireMission, getAgentProfile, getApprovedMissionPlan,
-  generatedId, snapshotForRun: buildRunSnapshot = snapshotForRun
+  generatedId, budget = null, snapshotForRun: buildRunSnapshot = snapshotForRun
 }) {
   function scope(input, fields) {
     if (!isJsonObject(input)) invalid('必须提供参数对象');
@@ -328,6 +328,17 @@ export function createExecutionRepository({
 
   function getMissionBudgetUsage(input) {
     const ids = scope(input, '');
+    if (budget) {
+      const status = budget.getBudgetStatus({ projectId:ids[0], missionId:ids[1] });
+      const mission = status.layers.find(layer => layer.scopeKind === 'mission');
+      return {
+        tokens:mission?.resources.tokens.confirmed ?? 0,
+        costMicros:mission?.resources.cost_micros.confirmed ?? 0,
+        wallTimeSeconds:(mission?.resources.wall_time_ms.confirmed ?? 0) / 1000,
+        turns:mission?.resources.turns.confirmed ?? 0,
+        toolCalls:mission?.resources.tool_calls.confirmed ?? 0
+      };
+    }
     const rows = db.prepare(`SELECT run_id,payload_json FROM run_events
       WHERE project_id=? AND mission_id=? AND type='run.usage'
       ORDER BY run_id,sequence`).all(...ids);
@@ -460,7 +471,7 @@ export function createExecutionRepository({
   return {
     ...createDispatchRepository({
       db, currentTime, runTransaction, scope, requireRun, text, integer, fail, generatedId,
-      createAgentRun, appendRunEvent, createArtifact, getApprovedMissionPlan
+      createAgentRun, appendRunEvent, createArtifact, getApprovedMissionPlan, budget
     }),
     ...Object.fromEntries(Object.keys(writes).map(name => [name, input =>
       withExecutionTransaction(tx => tx[name](input))])),

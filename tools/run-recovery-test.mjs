@@ -1306,6 +1306,7 @@ async function gitWorkspaceCase() {
         writeFileSync(path.join(ctx.workspacePath,'src','untracked.txt'),'new before retry\n');
         return exitedResult(ctx.runId,session,{
           processStatus:'crashed',exitCode:5,
+          usage:{ tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 },
           error:{ code:'RATE_LIMITED',message:'retryable fixture failure',retryable:true }
         });
       }

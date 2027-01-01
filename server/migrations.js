@@ -1,5 +1,6 @@
 import { installDispatchSchema } from './dispatch-schema.js';
 import { installWorktreeSchema } from './worktree-schema.js';
+import { installBudgetSchema } from './budget-schema.js';
 
 // Versioned SQLite migrations. Each migration is idempotent and records its
 // completion in schema_migrations. Legacy databases are validated before the
@@ -762,7 +763,7 @@ function validateHumanDecisionRunColumn(db, { requireForeignKeys = true } = {}) 
 }
 
 export function runMigrations(db, { through = 11 } = {}) {
-  if (![11, 12].includes(through)) {
+  if (![11, 12, 13].includes(through)) {
     throw new Error(`不支持的目标 Schema 版本：${through}`);
   }
   db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`);
@@ -1731,6 +1732,17 @@ export function runMigrations(db, { through = 11 } = {}) {
     try {
       installWorktreeSchema(db);
       mark(12);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
+  if (through >= 13 && !applied.has(13)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      installBudgetSchema(db);
+      mark(13);
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }

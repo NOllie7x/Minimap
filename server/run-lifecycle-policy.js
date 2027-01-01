@@ -6,6 +6,9 @@ import {
 import { PLAN_VALIDATOR_VERSION } from './mission-plan-validator.js';
 import { runtimeErrorTaxonomy } from './runtime-errors.js';
 import { validateRelativeAgentPath } from './security-policy.js';
+import {
+  budgetFieldValue, executionBudgetFromContracts, normalizeBudgetContract
+} from './budget-contract.js';
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -403,24 +406,20 @@ export function buildBoundExecutionPolicy({ profile, profileSnapshot, mission, p
     write: writeScope
   });
   const profileBudget = profileSnapshot.budget;
-  validateStrictBudget(profileBudget);
-  const requestedBudget = {
-    schema_version: 2,
-    tokens: workstream.budget?.tokens,
-    cost_micros: workstream.budget?.cost_micros,
-    wall_time_seconds: workstream.budget?.wall_time_seconds,
-    turns: workstream.budget?.turns
-  };
-  validateStrictBudget(requestedBudget);
-  const budget = {
-    schema_version: 2,
-    tokens: Math.min(profileBudget.tokens, requestedBudget.tokens),
-    cost_micros: Math.min(profileBudget.cost_micros, requestedBudget.cost_micros),
-    wall_time_seconds: Math.min(profileBudget.wall_time_seconds, requestedBudget.wall_time_seconds),
-    turns: Math.min(profileBudget.turns, requestedBudget.turns)
-  };
+  const profileContract = normalizeBudgetContract(profileBudget, { label: 'profile.budget' });
+  const workstreamContract = normalizeBudgetContract(workstream.budget, {
+    label: 'workstream.budget', allowImplicitV2: true
+  });
+  const budget = executionBudgetFromContracts([profileContract, workstreamContract]);
+  validateStrictBudget(budget);
   const executionPolicy = structuredClone(profileSnapshot.capabilities.execution_policy);
   const subagentPolicy = effectiveSubagentPolicy(profileSnapshot, workstream);
+  if (budget.subagents && subagentPolicy.enabled) {
+    subagentPolicy.max_concurrent = Math.min(
+      subagentPolicy.max_concurrent, budget.subagents.max_concurrent);
+    subagentPolicy.max_depth = Math.min(subagentPolicy.max_depth, budget.subagents.max_depth);
+    subagentPolicy.max_total = Math.min(subagentPolicy.max_total, budget.subagents.max_total);
+  }
   const policy = {
     schemaVersion: 1,
     workstreamKey: workstream.key,
@@ -444,6 +443,7 @@ export function buildBoundExecutionPolicy({ profile, profileSnapshot, mission, p
     profileId: profile.id,
     profileVersion: profile.version,
     snapshotDigest: digestJson(profileSnapshot),
+    budgetContractVersion: budget.schema_version,
     validatorVersion: PLAN_VALIDATOR_VERSION,
     logicalRunKey: `workstream:${task.id}`
   };
@@ -486,6 +486,10 @@ export function verifyBoundExecutionPolicy(payload, { run, approvedPlan = null, 
       || payload.policyDigest !== digestJson(payload.policy)) {
     return { valid: false, reason: 'digest' };
   }
+  if (binding.budgetContractVersion !== undefined
+      && binding.budgetContractVersion !== payload.policy.budget?.schema_version) {
+    return { valid: false, reason: 'binding:budgetContractVersion' };
+  }
   if (binding.planId !== approvedPlan?.id
       || binding.planHash !== approvedPlan?.planHash
       || pick(task, 'source_plan_id', 'sourcePlanId') !== approvedPlan?.id) {
@@ -503,18 +507,21 @@ function classifyFailureCode(code) {
 }
 
 function remainingBudget(limit, used) {
-  for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
-    if (!Number.isSafeInteger(limit?.[field]) || limit[field] < 0
+  for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns', 'tool_calls']) {
+    let ceiling;
+    try { ceiling = budgetFieldValue(limit, field); } catch { return { ok: false, field }; }
+    if (ceiling === null) continue;
+    if (!Number.isSafeInteger(ceiling) || ceiling < 0
         || !Number.isSafeInteger(used?.[field]) || used[field] < 0) {
       return { ok: false, field };
     }
-    if (used[field] >= limit[field]) return { ok: false, field };
+    if (used[field] >= ceiling) return { ok: false, field };
   }
   return { ok: true, field: null };
 }
 
 export function assessFailurePolicy({ run, snapshot, workstream, failureCode, attempts,
-  logicalUsage, missionUsage, missionBudget, now }) {
+  logicalUsage, missionUsage, missionBudget, budgetAvailability = null, now }) {
   const classification = classifyFailureCode(failureCode);
   const executionPolicy = snapshot.capabilities?.execution_policy || {};
   const maxRetries = Number.isSafeInteger(executionPolicy.max_retries)
@@ -522,12 +529,17 @@ export function assessFailurePolicy({ run, snapshot, workstream, failureCode, at
   const maxAttempts = 1 + maxRetries;
   const strategy = workstream.failure_strategy;
   const attempt = Number(run.attempt);
-  const logicalRemain = remainingBudget(snapshot.budget, logicalUsage);
-  const missionRemain = remainingBudget(missionBudget, missionUsage);
+  const logicalRemain = budgetAvailability?.logicalBudget
+    ? { ...budgetAvailability.logicalBudget }
+    : remainingBudget(snapshot.budget, logicalUsage);
+  const missionRemain = budgetAvailability?.missionBudget
+    ? { ...budgetAvailability.missionBudget }
+    : remainingBudget(missionBudget, missionUsage);
   const sideEffectsDenied =
     (snapshot.permission_scope?.external_side_effects?.mode ?? 'deny') === 'deny';
   const attemptAvailable = attempt < maxAttempts;
-  const budgetAvailable = logicalRemain.ok && missionRemain.ok;
+  const budgetAvailable = budgetAvailability
+    ? budgetAvailability.ok === true : logicalRemain.ok && missionRemain.ok;
   const backoff = Number.isSafeInteger(executionPolicy.retry_backoff_seconds)
     ? executionPolicy.retry_backoff_seconds : 0;
   const earliestRetryAt = new Date(

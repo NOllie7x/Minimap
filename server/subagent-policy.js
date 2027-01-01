@@ -1,4 +1,5 @@
 import { createRuntimeError } from './runtime-errors.js';
+import { budgetFieldValue } from './budget-contract.js';
 
 function capabilityUnmet(name, expected, actual, reason = 'unmet') {
   return createRuntimeError('RUNTIME_CAPABILITY_UNMET', `Subagent 能力不满足：${name}`, {
@@ -76,13 +77,17 @@ export function evaluateSubagentPolicy({ snapshot, matrix, adapterEnforcement, p
       throw createRuntimeError('INVALID_PROFILE', '并行写配置与并发上限不一致');
     }
   }
-  if (!allPositiveIntegers(policy.budget) || !allPositiveIntegers(parentBudget)) {
+  if (!allPositiveIntegers(policy.budget) || !parentBudget || typeof parentBudget !== 'object') {
     throw createRuntimeError('BUDGET_EXHAUSTED', 'Subagent 或父级预算未声明');
   }
   for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
-    if (policy.budget[field] > parentBudget[field]) {
+    let parentMaximum;
+    try { parentMaximum = budgetFieldValue(parentBudget, field); }
+    catch { parentMaximum = null; }
+    if (parentMaximum === null) continue;
+    if (policy.budget[field] > parentMaximum) {
       throw createRuntimeError('BUDGET_EXHAUSTED', 'Subagent 预算不能超过父级 Run 总预算', {
-        details: { budget: field, childMaximum: policy.budget[field], parentMaximum: parentBudget[field] }
+        details: { budget: field, childMaximum: policy.budget[field], parentMaximum }
       });
     }
   }
@@ -132,22 +137,94 @@ function sumInto(target, source, sign = 1) {
 // idempotent commit/release and cancellation. Persistence across a scheduler
 // restart belongs to the later scheduler stage.
 export function createSubagentBudgetController({
-  evaluation, parentBudget, parentSignal, onEvent = () => {}
+  evaluation, parentBudget, parentSignal, onEvent = () => {}, budgetLedger = null,
+  projectId = null, missionId = null, parentCallId = null, contract = null,
+  capability = null, parentUsed = {}, allocateReportSequence = null
 }) {
   if (evaluation.mode !== 'native') throw createRuntimeError('PERMISSION_DENIED', 'Subagent 未启用');
   const policy = evaluation.policy;
+  const fields = ['tokens', 'cost_micros', 'wall_time_seconds', 'turns'];
   const reservations = new Map();
   const totalChildren = { value: 0 };
-  const consumed = { tokens: 0, cost_micros: 0, wall_time_seconds: 0, turns: 0 };
   const reserved = { tokens: 0, cost_micros: 0, wall_time_seconds: 0, turns: 0 };
+  const confirmed = { tokens: 0, cost_micros: 0, wall_time_seconds: 0, turns: 0 };
+  const parentDirect = Object.fromEntries(fields.map(field => [
+    field, Number.isSafeInteger(parentUsed[field]) && parentUsed[field] >= 0
+      ? parentUsed[field] : 0
+  ]));
+  let parentReportSequence = 0;
+  if (budgetLedger && (!projectId || !missionId || !parentCallId || !contract)) {
+    throw new Error('接入账本的 Subagent 控制器需要 parentCallId、projectId、missionId 与 contract');
+  }
+
+  function normalizeActual(value) {
+    if (value === undefined || value === null) return {};
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw createRuntimeError('BUDGET_EXHAUSTED', '子 Agent 实际用量报告无效');
+    }
+    const result = {};
+    for (const [field, raw] of Object.entries(value)) {
+      if (!fields.includes(field)) {
+        throw createRuntimeError('BUDGET_EXHAUSTED', `子 Agent 实际用量包含未知字段：${field}`);
+      }
+      if (raw === null) { result[field] = null; continue; }
+      if (!Number.isSafeInteger(raw) || raw < 0) {
+        throw createRuntimeError('BUDGET_EXHAUSTED', `子 Agent 实际用量 ${field} 无效`);
+      }
+      result[field] = raw;
+    }
+    return result;
+  }
+
+  function ledgerRequest(budget) {
+    return {
+      tokens:budget.tokens,
+      cost_micros:budget.cost_micros,
+      wall_time_ms:budget.wall_time_seconds * 1000,
+      turns:budget.turns,
+      tool_calls:0
+    };
+  }
 
   function remaining() {
     const result = {};
-    for (const field of Object.keys(consumed)) {
+    for (const field of fields) {
       const ceiling = Math.min(parentBudget[field], policy.budget[field]);
-      result[field] = ceiling - consumed[field] - reserved[field];
+      result[field] = Math.max(0, ceiling - parentDirect[field]
+        - confirmed[field] - reserved[field]);
     }
     return result;
+  }
+
+  function useParentBudget(actual) {
+    const used = normalizeActual(actual);
+    if (!Object.keys(used).length) {
+      throw createRuntimeError('BUDGET_EXHAUSTED', '父级自身用量至少需要一个有效字段');
+    }
+    if (budgetLedger && parentCallId) {
+      const sequence = typeof allocateReportSequence === 'function'
+        ? allocateReportSequence() : ++parentReportSequence;
+      const values = {};
+      for (const [field, value] of Object.entries(used)) {
+        if (value === null) continue;
+        if (field === 'wall_time_seconds') values.wall_time_ms = value * 1000;
+        else values[field] = value;
+      }
+      budgetLedger.recordBudgetUsage({
+        projectId, callId:parentCallId, reportId:`subagent-parent:${sequence}`,
+        sequence, kind:'incremental', coverage:'exclusive', final:false,
+        trustedSource:'subagent_parent_usage', values, evidence:{ childId:null }
+      });
+    }
+    for (const [field, value] of Object.entries(used)) {
+      if (value === null) continue;
+      const next = parentDirect[field] + value;
+      if (!Number.isSafeInteger(next)) {
+        throw createRuntimeError('BUDGET_EXHAUSTED', '父级自身用量超过安全整数范围');
+      }
+      parentDirect[field] = next;
+    }
+    return { ...parentDirect };
   }
 
   function reserve({ childId, parentId = null, depth = 1, budget }) {
@@ -201,6 +278,24 @@ export function createSubagentBudgetController({
         });
       }
     }
+    let ledgerCall = null;
+    if (budgetLedger) {
+      try {
+        ledgerCall = budgetLedger.reserveBudgetCall({
+          projectId, missionId, parentCallId,
+          invocationId:`subagent:${parentCallId}:${childId}`,
+          kind:'subagent', requested:ledgerRequest(requested),
+          shrinkable:Object.fromEntries(fields.map(field => [field, false])),
+          contract, capability
+        });
+        ledgerCall = budgetLedger.admitBudgetCall({
+          projectId, callId:ledgerCall.id, invocationId:ledgerCall.invocationId
+        });
+      } catch (error) {
+        throw createRuntimeError(error.code || 'BUDGET_EXHAUSTED', error.message || '子级预算预留失败',
+          { details:error.details || {} });
+      }
+    }
     const controller = new AbortController();
     const item = {
       childId,
@@ -209,6 +304,9 @@ export function createSubagentBudgetController({
       status: 'active',
       requested,
       consumed: { tokens: 0, cost_micros: 0, wall_time_seconds: 0, turns: 0 },
+      held: { ...requested },
+      accountingComplete: false,
+      ledgerCallId: ledgerCall?.id || null,
       signal: controller.signal,
       abort: reason => controller.abort(reason),
       duplicate: false
@@ -227,32 +325,89 @@ export function createSubagentBudgetController({
   function finish(childId, { actual, cancelled = false, failed = false, released = false } = {}) {
     const item = reservations.get(childId);
     if (!item) throw createRuntimeError('INVALID_PROFILE', '未知子 Agent 预留');
-    if (item.status === 'completed' || item.status === 'released' || item.status === 'cancelled') {
-      return { ...item.consumed, duplicate: true, status: item.status };
-    }
-    const requested = item.requested;
-    sumInto(reserved, requested, -1);
-    if (!released && actual !== undefined) {
-      const used = normalizeRequest(actual);
-      for (const field of Object.keys(used)) {
-        if (used[field] > requested[field]) {
-          sumInto(reserved, requested, 1);
-          throw createRuntimeError('BUDGET_EXHAUSTED', '子 Agent 实际消耗超过预留上限', {
-            details: { budget: field, reserved: requested[field], actual: used[field] }
-          });
+    const used = normalizeActual(actual);
+    const terminal = ['completed','released','cancelled','failed'].includes(item.status);
+    if (terminal) {
+      if (item.status === 'released' || Object.keys(used).length === 0
+          || item.accountingComplete) {
+        return { ...item.consumed, duplicate:true, status:item.status };
+      }
+      for (const [field, value] of Object.entries(used)) {
+        if (item.consumed[field] > 0 && item.consumed[field] !== value) {
+          throw createRuntimeError('BUDGET_EXHAUSTED', '终态后的迟到账单与原已确认值冲突');
         }
       }
-      sumInto(consumed, used, 1);
-      item.consumed = used;
+      if (item.ledgerCallId && budgetLedger) {
+        const values = {};
+        for (const [field, value] of Object.entries(used)) {
+          if (field === 'wall_time_seconds') values.wall_time_ms = value * 1000;
+          else values[field] = value;
+        }
+        budgetLedger.recordBudgetUsage({
+          projectId, callId:item.ledgerCallId, reportId:`subagent:${childId}:final`,
+          sequence:2, kind:'revision', revisionOf:`subagent:${childId}:final`, final:true,
+          coverage:'inclusive_children', trustedSource:'subagent_settlement', values,
+          evidence:{ childId, lateUsage:true }
+        });
+      }
+      for (const [field, value] of Object.entries(used)) {
+        const held = item.held[field] || 0;
+        const nextHeld = Math.max(0, held - value);
+        item.held[field] = nextHeld;
+        reserved[field] += nextHeld - held;
+        confirmed[field] += value;
+        item.consumed[field] = value;
+      }
+      item.accountingComplete = fields.every(field => Object.hasOwn(used, field));
+      return { ...item.consumed, duplicate:true, lateUsage:true, status:item.status };
     }
-    item.status = cancelled ? 'cancelled' : failed ? 'failed' : released ? 'released' : 'completed';
+    if (item.ledgerCallId && budgetLedger) {
+      if (released) {
+        budgetLedger.releaseBudgetCall({
+          projectId, callId:item.ledgerCallId,
+          proof:{ provablyNotSent:true, source:'subagent_controller', childId }
+        });
+      } else {
+        const values = {
+          tokens:Object.hasOwn(used,'tokens') ? used.tokens : null,
+          cost_micros:Object.hasOwn(used,'cost_micros') ? used.cost_micros : null,
+          wall_time_ms:Object.hasOwn(used,'wall_time_seconds')
+            ? used.wall_time_seconds * 1000 : null,
+          turns:Object.hasOwn(used,'turns') ? used.turns : null,
+          tool_calls:null
+        };
+        budgetLedger.settleBudgetCall({
+          projectId, callId:item.ledgerCallId, reportId:`subagent:${childId}:final`,
+          sequence:1, kind:'cumulative', final:true, coverage:'inclusive_children',
+          trustedSource:'subagent_settlement', values, evidence:{ childId, released:false }
+        });
+      }
+    }
+    sumInto(reserved, item.requested, -1);
+    for (const field of fields) {
+      const held = item.held[field];
+      if (released) item.held[field] = 0;
+      else if (Object.hasOwn(used,field) && Number.isSafeInteger(used[field])) {
+        item.held[field] = 0;
+        item.consumed[field] = used[field];
+        confirmed[field] += used[field];
+      } else {
+        item.held[field] = held;
+        reserved[field] += held;
+      }
+    }
+    item.accountingComplete = released
+      || fields.every(field => Object.hasOwn(used,field) && Number.isSafeInteger(used[field]));
+    item.status = released ? 'released' : cancelled ? 'cancelled'
+      : failed ? 'failed' : 'completed';
     if (evaluation.observability === 'detailed') {
       onEvent(cancelled ? 'run.subagent.cancelled' : failed ? 'run.subagent.failed'
         : 'run.subagent.completed', { childId, status: item.status });
     } else {
       onEvent('run.subagent.aggregate', { total: totalChildren.value, active: remainingActive() });
     }
-    return { ...item.consumed, status: item.status, duplicate: false };
+    return { ...item.consumed, status: item.status, duplicate: false,
+      accountingComplete:item.accountingComplete };
   }
 
   function remainingActive() {
@@ -291,9 +446,14 @@ export function createSubagentBudgetController({
           childId: item.childId,
           parentId: item.parentId,
           depth: item.depth,
-          status: item.status
+          status: item.status,
+          accountingComplete:item.accountingComplete,
+          ledgerCallId:item.ledgerCallId,
+          held:{ ...item.held }
         }))
-        : null
+        : null,
+      held:{ ...reserved },
+      parentUsed:{ ...parentDirect }
     };
   }
 
@@ -301,5 +461,5 @@ export function createSubagentBudgetController({
     parentSignal?.removeEventListener?.('abort', parentAbort);
   }
 
-  return { reserve, finish, cancelAll, remaining, snapshot, dispose };
+  return { reserve, finish, useParentBudget, cancelAll, remaining, snapshot, dispose };
 }

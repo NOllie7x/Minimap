@@ -520,6 +520,7 @@ async function failurePolicyAndRetryCase() {
     execute: async (ctx,{ session }) => exitedResult(ctx.runId,session,{
       processStatus:'crashed',
       exitCode:5,
+      usage:{ tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 },
       error:{ code:'RATE_LIMITED',message:'fixture provider rate limited',retryable:true }
     })
   });
