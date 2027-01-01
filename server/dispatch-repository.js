@@ -3563,6 +3563,33 @@ export function createDispatchRepository({
     });
   }
 
+  function recordAdapterExecutionUsage(input) {
+    if (!budget) conflict('BUDGET_LEDGER_UNAVAILABLE', '当前服务实例没有预算账本');
+    return runTransaction(() => {
+      const ids = scope(input,'actor expectedGeneration event budget');
+      const runId = text(input.runId,'runId');
+      const row = load({...input,runId});
+      assertLease(input,row,['running']);
+      if (row.run.state !== 'running') {
+        conflict('RUN_NOT_ACTIVE','只有运行中的 Attempt 可以合并结算 Adapter 用量');
+      }
+      const event = input.event;
+      if (!isJsonObject(event) || Object.getPrototypeOf(event) !== Object.prototype
+          || ['runId','missionId','projectId','createdBy','source'].some(key =>
+            Object.hasOwn(event,key))
+          || event.type !== 'run.usage') {
+        invalid('Adapter 用量事件无效');
+      }
+      const budgetResult = budget.recordBudgetUsageInTransaction({
+        ...input.budget,projectId:ids[0],missionId:ids[1]
+      });
+      const written = appendRunEvent({
+        ...event,projectId:ids[0],missionId:ids[1],runId,source:'worker'
+      },true);
+      return { event:written, budget:budgetResult };
+    });
+  }
+
   return {
     createAgentRunOnce, bindRunWorkspaceCommand, enqueueRunDispatch, listQueuedDispatches,
     cancelQueuedDispatch,
@@ -3627,6 +3654,7 @@ export function createDispatchRepository({
     createProviderRateLimitRecoveryDecision,
     listMissionProviderRateLimits,
     appendWorkerEvent: input => workerWrite(input,'event',appendRunEvent),
-    createWorkerArtifact: input => workerWrite(input,'artifact',createArtifact)
+    createWorkerArtifact: input => workerWrite(input,'artifact',createArtifact),
+    recordAdapterExecutionUsage
   };
 }

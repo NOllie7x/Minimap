@@ -2048,7 +2048,7 @@ export function createMissionBudgetRepository({
     admitBudgetCallInTransaction, reserveAndAdmitBudgetCall,
     admitReservedExecutionCall,
     authorizeBudgetCallResume,
-    recordBudgetUsage, settleBudgetCall, releaseBudgetCall,
+    recordBudgetUsage, recordBudgetUsageInTransaction, settleBudgetCall, releaseBudgetCall,
     recordWorkerUsageInTransaction,
     pauseBudgetTime, resumeBudgetTime,
     beginBudgetAdjustment, resolveBudgetAdjustment,

@@ -1903,18 +1903,45 @@ export function createMissionRunLauncher({
       const toolReportable = plan.budgetCapabilities?.tool_calls?.report === true;
       values.tool_calls = toolEventIds.size > 0 || toolReportable
         ? toolEventIds.size : null;
+      const usagePayload = usage && Object.values(usage).some(value => value !== null)
+        ? {
+          tokens:usage.tokens ?? null,cost_micros:usage.cost_micros ?? null,
+          wall_time_seconds:usage.wall_time_seconds ?? null,turns:usage.turns ?? null
+        } : null;
+      const usageEvent = usagePayload ? {
+        id:commandKey('usage',plan.run.id,request.expectedGeneration),
+        type:'run.usage',summary:'记录 Adapter 报告的用量',payload:{ usage:usagePayload }
+      } : null;
+      const settlementInput = {
+        callId:activeEntry.budgetCallId,invocationId:activeEntry.budgetInvocationId,
+        reportId:`execution:${request.expectedGeneration}:result`,
+        kind:'cumulative', coverage:plan.subagents.mode === 'native'
+          ? 'inclusive_children' : 'exclusive', final:true,
+        trustedSource:'adapter_result', values,
+        evidence:{ runId:plan.run.id, generation:request.expectedGeneration,
+          processStatus:result?.processStatus ?? null }
+      };
+      if (usageEvent) {
+        try {
+          const combined = repository.recordAdapterExecutionUsage({
+            projectId:trusted.projectId,missionId:trusted.missionId,
+            runId:plan.run.id,actor:trusted.actor,
+            expectedGeneration:request.expectedGeneration,
+            event:usageEvent,budget:settlementInput
+          });
+          activeEntry.budgetSettlement = combined.budget;
+          activeEntry.budgetUsageEventRecorded = true;
+          return activeEntry.budgetSettlement;
+        } catch {
+          // The result may have arrived after lease loss. The trusted usage
+          // still settles below; the original event stays on the normal path.
+        }
+      }
       let lastError = null;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           activeEntry.budgetSettlement = repository.budget.settleBudgetCall({
-            projectId:trusted.projectId, callId:activeEntry.budgetCallId,
-            invocationId:activeEntry.budgetInvocationId,
-            reportId:`execution:${request.expectedGeneration}:result`,
-            kind:'cumulative', coverage:plan.subagents.mode === 'native'
-              ? 'inclusive_children' : 'exclusive', final:true,
-            trustedSource:'adapter_result', values,
-            evidence:{ runId:plan.run.id, generation:request.expectedGeneration,
-              processStatus:result?.processStatus ?? null }
+            projectId:trusted.projectId,...settlementInput
           });
           return activeEntry.budgetSettlement;
         } catch (error) { lastError = error; }
@@ -2528,19 +2555,21 @@ export function createMissionRunLauncher({
             wall_time_seconds: result.usage.wall_time_seconds,
             turns: result.usage.turns
           };
-          repository.appendWorkerEvent({
-            ...ids,
-            runId: plan.run.id,
-            [BUDGET_USAGE_ALREADY_RECORDED]:true,
-            actor: trusted.actor,
-            expectedGeneration: request.expectedGeneration,
-            event: {
-              id: commandKey('usage', plan.run.id, request.expectedGeneration),
-              type: 'run.usage',
-              summary: '记录 Adapter 报告的用量',
-              payload: { usage }
-            }
-          });
+          if (!activeEntry.budgetUsageEventRecorded) {
+            repository.appendWorkerEvent({
+              ...ids,
+              runId: plan.run.id,
+              [BUDGET_USAGE_ALREADY_RECORDED]:true,
+              actor: trusted.actor,
+              expectedGeneration: request.expectedGeneration,
+              event: {
+                id: commandKey('usage', plan.run.id, request.expectedGeneration),
+                type: 'run.usage',
+                summary: '记录 Adapter 报告的用量',
+                payload: { usage }
+              }
+            });
+          }
           if (!repository.budget) {
             const exceeded = [];
             for (const field of ['tokens', 'cost_micros', 'wall_time_seconds', 'turns']) {
