@@ -1,6 +1,6 @@
 # §6.1 顶层调度实施与验证报告
 
-> 状态：§6.1 R7-00～06 第七轮集中返修及 H 组反例完成；实施者专项、持久化演练和用户明确追加的最终完整 46/46 全量回归通过，待架构师独立复验，不代表产品验收
+> 状态：§6.1 R8-00～04 第八轮集中返修完成；实施者受影响专项与持久化演练通过，未跑全量，待架构师独立复验，不代表产品验收
 > 日期：2027-01-01
 > 仓库：`D:\Minimap`
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`（`main`，阶段 4 受验版 `2cc6da7`）
@@ -760,3 +760,62 @@ H 组覆盖了错误代际回放、预算与 Provider 守卫优先级、批准/�
 - 低风险可延期项：Windows 临时目录清理偶发 `ENOTEMPTY` 在本轮 S04 再次出现，责任方为测试维护方，应在重复全量或阶段最终验收前复查 Windows 句柄/删除重试，并保留原始失败；它不是本次请求最终全量的通过替代，最终固定版本已另有完整成功记录。既有 `canRequestRecovery` 提示偏差已在 R6 统一；其余 R1～R6 可延期项不扩大为 R7 范围。
 - 本批只改 R7 契约与测试修正、实施报告和 ADR；用户既有清单修改、`AGENTS.md`、未跟踪协作文档及 `docs/开发指令/` 原样保留，不属于实现或文档提交。未推送、未合并、不代勾产品验收。
 - 交付状态：**R7-00～06 与 H 组已完成，运行代码 `2307fb5`、测试修正 `dc6aaa7`；实施者专项和 `dc6aaa7` 最终完整 46/46 全量均通过。实施者自测、架构师独立复验和产品验收分开记录；停在 §6.1 等待架构师在固定版本独立复验，阶段最终验收不因该自测通过而自动成立。**
+
+## 17. 第八次独立复验后的 R8 第八轮集中返修
+
+### 17.1 固定起点、范围与实现版本
+
+- 本轮起点为产品负责人指定的 `b83db3da593a6fa630aaa5e6890db07aa4fc0944`。只实施 §6.1 的 R8-00～04，处理 W1 受管准备失败重复占位、W2 限流失败记录互相覆盖和 W3 同键首次/重试回放不一致；不进入 §6.2、§6.3 或阶段 6，不恢复 §6.0/T07，不跑性能对照，不触及 `frontend/a`、开发清单、AGENTS.md、协作文档或指令目录。
+- 运行代码与长期回归提交为 `b5243ff199d549f70b21f2bb4ad28085f5681511`，只含 [dispatch-repository.js](../server/dispatch-repository.js)、[mission-run-launcher.js](../server/mission-run-launcher.js)、[mission-scheduler.js](../server/mission-scheduler.js) 和 [mission-scheduler-test.mjs](../tools/mission-scheduler-test.mjs)。Schema 保持 v12，无新增迁移、表、HTTP 权限面、持久在途占位或真实 Provider 调用。
+- 受测内容就是后来提交到 `b5243ff` 的四文件内容；运行器在提交前启动，所以 summary 的 `commit` 字段记录起点 `b83db3d`，并以工作区差异标识受测实现。`untracked_code_file_count=0`，既有用户文档差异原样保留；提交后 `git diff b5243ff -- <四个受测文件>` 为空。实施者自测、架构师独立复验与产品验收继续分列。
+
+### 17.2 R8-00 修前复现、正常对照与原始证据
+
+本轮证据根为 `%LOCALAPPDATA%\Temp\Minimap-6.1-b83db3d-R8`，`before` 与 `after` 分开保存；架构师原始脚本仍保留在 `%LOCALAPPDATA%\Temp\Minimap-6.1-b83db3d-review`。以下仓外探针退出 0 只表示观察完成；通过与否按输出中的实际分支、状态和调用计数判定。
+
+| 反例 | 起点 b83db3d 的修前命中 | 修后同一探针与正常对照 |
+| --- | --- | --- |
+| W1 `narrow-git` / `workspace` | A 缺 `run_tests` 时在 0、31、62、93 秒连续持有第 1～4 代 `claimed`，B 一直 queued/generation 0，失败事件与策略均为 0、Adapter 调用 0；正常工具配置 A/B 各执行一次 | A 只持第 1 代后原子关闭为 `failed/closed`，`run.preflight_failed` 与策略各 1，B 完成且 Adapter 仅执行一次。脏工作区对照仍在领取前以 `WORKTREE_NOT_CLEAN` 拒绝，A generation 保持 0、B 完成 |
+| W2 `isolation` / `detached-peer` | 冻结观察外层读不到 `invocationId`，状态中的标识为 `null`；B 成功会清空 A，B 失败会覆盖 A，同 Run 同代两笔也只留一条；A 停止换代后当前视图为空且历史丢失 | 每笔真实调用三次重试复用同一 UUID，其他调用 UUID 不同；A/B 同失败保留两条各 attempts=3/terminal=true，B 成功只清 B；换代后旧代 UUID、generation=1、attempts=3 仍在历史集合，当前 `rateLimitSettlementFailure=null`，不被新代冒充 |
+| W3 `winner` / `winner-solo` | 首次 COMMIT 回滚后，原句柄重试返回 `rate_limited/replayed=false`，再送同键却回放 `starting`；两个自动调度实例的结果分别为 `launch_settled` 与 `launch_rate_limited` | 原句柄重试、后续同键、并发集合和自动扫描都回放公共 `launch` 赢家：`starting`/`launch_settled`/`replayed=true`；本笔仍保留独立内部 `rate-limit-defer`，Provider 只进入一个周期事实，实际执行仍只有一次 |
+
+修前证据位于 `before/narrow-git.log`、`before/workspace.log`、`before/isolation.log`、`before/detached-peer.log`、`before/winner.log` 和 `before/winner-solo.log`。`after/*-probe.log` 为最终提交上的同输入复测，分别用时：narrow-git 26.816 s、workspace 32.959 s、isolation 0.622 s、detached-peer 0.568 s、winner 0.471 s、winner-solo 0.470 s，退出均为 0；`after/isolation-probe.log` 中 B 同败两笔为 `4015b783-bb00-48d7-8f02-ae22463d14d4` 与 `df094a4d-e889-4058-8d99-7c18fc6df9e2`，换代 detached 为 `a24bf87b-8c4b-4cc1-a686-f18d350d7ea3`，均分别保留三次尝试。
+
+### 17.3 R8-01～03 实现与入口归属
+
+**R8-01　按受信来源关闭当前受管 Attempt。** [mission-run-launcher.js](../server/mission-run-launcher.js) 在每次 `launch` 调用内持有独立分类状态，只在 Launcher 自己确认不可变执行配置、凭证绑定、Adapter 能力或 Adapter 真实失败等可信边界时标记；不从错误码、消息、外部 Error 字段或调用方标志反推。缺失 `adapter.requiredTools` 与 `authorize` 拒绝都可以是 `PERMISSION_DENIED`，前者属于受管不可执行配置，后者不关闭 Attempt；非标准 Adapter 抛值由本次调用的可信边界分类，不受对象是否冻结或是否被其他调用复用影响。Dispatch 的 `recordPreflightFailure` 在写事务内重验当前 actor、claimed、generation、有效租约和未取消事实，再原子写 `failed/closed`、失败事件与策略评估；许可、取消、实际授权拒绝、控制撤销、脏工作区、暂时服务和预算不足均不覆盖当前事实。Launcher 对瞬时关闭写入最多三次复用同一命令键，提交后回复丢失只回放原结果。未受管兼容路径、许可后 `uncertain` 和原有历史用例保持不变；Scheduler 不再采信外部附带的失败来源字段。
+
+**R8-02　失败记录按真实调用 UUID 独立保存。** Launcher 用 [provider-rate-limit-observation.js](../server/provider-rate-limit-observation.js) 的受信读取函数从私有 WeakMap 取 `invocationId`，不读取冻结外层对象属性。`detachedRateLimitSettlementFailures` 以 UUID 为键，同一原句柄与并发重试更新同一项，其他调用各自一项；成功只删除本次 UUID。三次上限后仍保留原 Run 的 UUID、generation、attempts 和 terminal 历史，`status` 的当前失败只匹配当前 generation，历史数组保留旧代；容量仍为 256，公开请求不能自报标识。
+
+**R8-03　首次与重试成功共用公共结果选择。** Repository 提交成功后返回公开命令与内部结算事实；Launcher 的 `publicSettlementResult` 对首次成功和 `retrySettlement` 成功共用同一转换。原 Project、Mission、actor、键、Run、请求 generation 决定匹配：自己的 `rate-limit-defer` 返回本次结果，同义 `launch` 赢家回放赢家结果，异义占键保留原命令并返回本笔内部限流结果，后续同键继续拒绝。`rateLimitSettlementResults` 只传本次调用结果，不把真实观察、错误对象或公共回执混成一个判断；自动 Scheduler 消费同一结果，因此两实例竞争也归类为 `launch_settled`。
+
+### 17.4 R8-04 跨周期组合、长期回归与自主探索
+
+**跨周期组合。** `r8-04-cross` 让原 A/generation 1 预检在 Adapter 内等待；期间撤销控制、以原公共键完成 A 释放，重领 generation 2 并形成异义占键。随后 B 的真实限流建立 revision 1，人工批准并使 B 重新领取完成 cleared revision 2；A/generation 2 在新周期耗尽 revision 3 并获批准。最后令旧观察首次 COMMIT 回滚再恢复，旧观察只写 generation 1 的 `run.provider_rate_limit_observed`，A 仍为 generation 2/queued、版本不变，新周期 revision 3 与其有效批准保持不变，无新许可、无执行；独立连接重开只回放 UUID 内部回执。同周期对照则不释放原代、观察后正常回队并建立一次 Provider 事实。
+
+**固化回归。** S46 新增 `r8-01-preparation`、`r8-02-isolation`、`r8-03-replay`、`r8-04-cross`，内部实际执行项由 42 增至 46；未改 900000 ms 超时、注册入口或旧断言。`r8-01` 保留真实临时 Git/Worktree 的 Plan 单名额、跨 0/2/31/62/93 秒与重建，并另测 Mission 单名额、同码不同来源、许可/取消/换代竞争、控制撤销、合法 B 完成、提交后回复丢失；`r8-02` 覆盖同 Run 同代、不同 Run、交替成功/失败、换代 detached；`r8-03` 覆盖无故障、首次 COMMIT 回滚、提交成功但回复丢失、自动双实例与同键限流 peer；`r8-04` 覆盖异义占键、跨周期完整组合与未换周期对照。
+
+**自主探索。** 除指令反例外，本轮另挑战了三个前提：其一，同一 `Error` 对象先由 Adapter 抛出、再被 `authorize` 抛出，不应携带上次来源；最终以每次调用分类和 `r8-01-reused-error-source` 验证，Adapter 失败关闭、authorize 复用同一对象不关闭，非标准原始抛值仍按 Adapter 来源关闭。其二，同一公共键下两笔真实预检都返回限流时，先成功者为公开赢家，后一笔失败重试应回放赢家但仍保留独立内部结算；`r8-03` 的 same-key 对照核验一条 `run.rate_limited`、一条非等待观察、两个不同 UUID 和 Provider revision 1。其三，关闭 COMMIT 已成功但响应丢失时应按原键回放；`r8-01-close-reply-lost` 核验事件、策略和执行命令各一次。三者均未发现第二个需要扩大范围的产品根因。
+
+### 17.5 最终受影响专项与证据
+
+环境：Windows NT 10.0.26300、x64、Node v24.18.0、npm 11.16.0、Git 2.56.1.windows.1、SQLite `node:sqlite`。未提高超时、未跳过或削弱断言；S46 仍为 900000 ms。
+
+| 命令 | 退出 | 结果、耗时与日志 |
+| --- | --- | --- |
+| `npm.cmd test -- --suite=S46` | 0 | 运行器 `registered=46 selected=1 out_of_scope=45 passed=1 failed=0 skipped=0 not_run=0 completed=1`；S46 内部 46 条 `ok:` 全部实际执行，含 4 条 R8。S46 `duration_ms=886832.405`，运行器墙钟 887098.460 ms，npm 命令墙钟 887910.878 ms，低于未改的 900000 ms；无超时、首败或错误。`after/S46.log`；summary `%TEMP%\minimap-test-runner\run-20270101062043924-48192-0e4b0cdb\summary.json` |
+| `npm.cmd test -- --suite=S21,S27,S29,S31` | 0 | 4/4、失败/跳过/漏跑/超时均 0；S21/S27/S29/S31 分别 4262.690/3102.679/2153.929/36763.542 ms，套件合计 46282.840 ms，运行器墙钟 46915.878 ms，命令墙钟 47834.220 ms。`after/related.log`；summary `%TEMP%\minimap-test-runner\run-20270101061950474-9764-a9d2b443\summary.json` |
+| `node tools/worktree-fourth-remediation-test.mjs K02` | 0 | K02 1/1、failed=0、36.405 s；保留缺前驱证明服务阻断依赖写的行为。`after/K02.log` |
+| `npm.cmd run verify:persistence` | 0 | 2.159 s；v11 备份恢复完整性、外键 0 违规、摘要和负向约束通过，v11→v12、重复迁移幂等、27 表、18 个 v12 guard 和 3 项负向守卫通过。`after/persistence.log` |
+
+测试编写期 `r8-01` 的初版夹具曾因 `PLAN_CONCURRENCY_EXCEEDED`、`INVALID_MISSION`（concurrencyLimit=4）与 `PLAN_WORKSTREAM_COUNT`（4 个 workstream）退出 1；这些是夹具形状不满足既有输入约束，修正为合法 1～3 范围后才进行最终验证，不作为通过记录或产品首败。产品修前首败保存在 §17.2 的 `before` 日志；最终定向和注册专项无失败、跳过、漏跑或超时。
+
+**未执行项：** 本轮按产品负责人明确要求只跑受影响专项，未启动、排队、委托或拆批跑完整 46 套注册表，未触发远端 CI；`S46`、四套跨模块、K02 与持久化通过不构成阶段最终验收或发布全量通过。
+
+### 17.6 未验证面、剩余风险与交付状态
+
+- 真实 Provider、外部 MCP、生产凭证、真实 verifier、Windows 之外平台、跨主机恢复和生产自动调度仍未验证；R8 的限流、凭证与故障结果来自本地受控替身/故障注入。真实临时 Git/Worktree、文件 SQLite、独立连接、本地 Node 子进程和事务回滚是实际行为。
+- S46 最终仍低于 900 秒但余量为 13.168 秒；本轮未为测试效率修改超时或性能路径，独立复验须在固定版本上保留原限时运行。既有 Windows 临时目录清理偶发问题与 §6.0 暂停事项不纳入 R8。
+- 工作区既有清单修改、`AGENTS.md`、未跟踪协作文档和 `docs/开发指令/` 均原样保留，不属于本轮提交。未推送、未合并、未代勾验收，不进入下一阶段。
+
+交付状态：**R8-00～04 已完成；W1、W2 阻断解除，W3 回放统一，跨周期回滚与新批准隔离、自选组合、S46、S21/S27/S29/S31、K02 和持久化演练均通过。运行代码与测试提交为 `b5243ff`；全量未执行。实施者自测与架构师独立复验、产品验收分列；停在 §6.1 等待架构师独立复验。**
