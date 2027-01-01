@@ -1070,6 +1070,71 @@ async function verificationRoundCase() {
       projectId:exhausted.projectId,missionId:exhausted.mission.id,id:run.runId
     }).state,'blocked');
   } finally { exhausted.cleanup(); }
+
+  let awaitedVerifier;
+  const awaitedStart = new Promise(resolve => { awaitedVerifier = resolve; });
+  let signalObserved = false;
+  const localVerifier = deterministicVerifier();
+  const slowVerifier = {
+    id:'slow-costly-verifier',budget:{
+      costly:true,
+      contract:{ schema_version:2,tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 },
+      capability:{ budgetEnforcement:true }
+    },
+    async verify(context) {
+      awaitedVerifier();
+      await new Promise(resolve => {
+        if (context.signal.aborted) resolve();
+        else context.signal.addEventListener('abort',resolve,{ once:true });
+      });
+      signalObserved = context.signal.aborted;
+      return localVerifier.verify(context);
+    }
+  };
+  const { adapter:slowAdapter } = createCountingAdapter({
+    execute: async (ctx,{ session }) => {
+      const artifact = writeArtifactFixture(
+        ctx.workspacePath,'src/a/output.txt','slow verified',`artifact_${ctx.runId}`
+      );
+      await ctx.createArtifact(artifact);
+      return exitedResult(ctx.runId,session,{
+        usage:{ tokens:1,cost_micros:1,wall_time_seconds:1,turns:1 }
+      });
+    }
+  });
+  const slow = createRunFixture({
+    name:'budget-verification-stop',adapters:[slowAdapter],verifier:slowVerifier,
+    workstreams:current => [workstream(current,'A')]
+  });
+  try {
+    const run = await prepareRun(slow,slow.taskA,'verification-stop');
+    const claimed = claimRun(slow,run.runId,'verification-stop');
+    await slow.launcher.launch(worker(slow,'launch'),{
+      runId:run.runId,expectedGeneration:claimed.generation,
+      idempotencyKey:'launch-verification-stop'
+    });
+    const verification = slow.lifecycle.verifyRun(manager(slow,'verify-run'),{
+      missionId:slow.mission.id,runId:run.runId,
+      expectedGeneration:claimed.generation,expectedAttempt:1,
+      verificationId:'slow-v1',idempotencyKey:'slow-v1'
+    });
+    await awaitedStart;
+    slow.setNow(new Date(Date.parse('2026-12-27T08:00:00.000Z') + 1000).toISOString());
+    const scheduler = createMissionScheduler({
+      repository:slow.repository,lifecycle:slow.lifecycle,
+      launcher:slow.launcher,clock:slow.clock
+    });
+    const scan = await scheduler.scanOnce();
+    await scheduler.waitForIdle();
+    const result = await verification;
+    assert.equal(signalObserved,true);
+    assert.equal(result.outcome,'passed');
+    const stop = slow.repository.budget.listBudgetStops({
+      projectId:slow.projectId
+    }).find(item => item.reasons[0]?.code === 'budget_time_exhausted');
+    assert.equal(stop.state,'confirmed');
+    assert.ok(scan.waiting.some(item => item.action === 'budget_time_exhausted'));
+  } finally { slow.cleanup(); }
   console.log('ok: B07 manual/auto verification one execution right and costly verification budget gate');
 }
 

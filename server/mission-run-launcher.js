@@ -245,6 +245,7 @@ export function createMissionRunLauncher({
     adapterMap.set(key, adapter);
   }
   const active = new Map();
+  const budgetStopTargets = new Map();
   const detachedRateLimitSettlementFailures = new Map();
   const rateLimitSettlementResults = new WeakMap();
   const providerGuardResultKey = Symbol('providerGuardResult');
@@ -3128,24 +3129,39 @@ export function createMissionRunLauncher({
     for (const intent of intents) {
       const activeKey = `${intent.runId}\0${intent.generation}`;
       const entry = active.get(activeKey);
-      if (!entry || entry.closed || entry.budgetCallId !== intent.callId) {
+      const target = budgetStopTargets.get(intent.callId) || null;
+      if ((!entry || entry.closed || entry.budgetCallId !== intent.callId) && !target) {
         unavailable.push({ intentId:intent.id, callId:intent.callId,
           runId:intent.runId, generation:intent.generation });
         continue;
       }
-      entry.budgetStopRequested = true;
-      entry.controller.abort('budget_exhausted');
-      for (const waiter of entry.waiters.values()) {
-        waiter.reject(createRuntimeError('BUDGET_EXHAUSTED',
-          '预算硬限已要求停止当前执行实例'));
+      if (entry && !entry.closed && entry.budgetCallId === intent.callId) {
+        entry.budgetStopRequested = true;
+        entry.controller.abort('budget_exhausted');
+        for (const waiter of entry.waiters.values()) {
+          waiter.reject(createRuntimeError('BUDGET_EXHAUSTED',
+            '预算硬限已要求停止当前执行实例'));
+        }
+        entry.waiters.clear();
+      } else {
+        target.controller.abort('budget_exhausted');
       }
-      entry.waiters.clear();
       const marked = repository.budget.markBudgetStopSent({ intentId:intent.id });
       sent.push({ intentId:intent.id, callId:intent.callId,
         runId:intent.runId, generation:intent.generation,
         attempts:marked.attempts, replayed:marked.replayed === true });
     }
     return { attempted:intents.length, sent, unavailable };
+  }
+
+  function registerBudgetStopTarget(callId, controller) {
+    if (typeof callId !== 'string' || !callId || !(controller instanceof AbortController)) {
+      throw createRuntimeError('INVALID_ADAPTER_REQUEST', '预算停止目标无效');
+    }
+    budgetStopTargets.set(callId,{ controller });
+  }
+  function unregisterBudgetStopTarget(callId) {
+    budgetStopTargets.delete(callId);
   }
 
   function inspectBudgetCapabilities(trustedInput, { runId } = {}) {
@@ -3177,6 +3193,7 @@ export function createMissionRunLauncher({
 
   return Object.freeze({
     launch, cancel, signalCancellation, status, deliverInput,
-    enforceBudgetStops, inspectBudgetCapabilities
+    enforceBudgetStops, inspectBudgetCapabilities,
+    registerBudgetStopTarget, unregisterBudgetStopTarget
   });
 }

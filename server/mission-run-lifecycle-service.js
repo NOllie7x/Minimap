@@ -919,6 +919,7 @@ export function createMissionRunLifecycleService({
       exitEventId: exitEvent.id,
       artifactsDigest: verificationArtifactSetDigest(artifacts)
     };
+    const verifierAbortController = new AbortController();
     const verifierContext = Object.freeze({
       projectId:trusted.projectId,
       missionId,
@@ -946,7 +947,8 @@ export function createMissionRunLifecycleService({
         deliveryState:finalSnapshot.deliveryState
       } : null,
       workspacePath,
-      requiredAcceptance:[...(workstream.acceptance_tests || [])]
+      requiredAcceptance:[...(workstream.acceptance_tests || [])],
+      signal:verifierAbortController.signal
     });
     const verificationEvidenceDigest = digestJson({
       baseline:verificationBaseline,
@@ -1002,11 +1004,23 @@ export function createMissionRunLifecycleService({
       verificationRound = repository.budget.startVerificationRound({
         verificationRunId:claimed.round.id
       });
+      if (verificationRound.callId && typeof launcher?.registerBudgetStopTarget === 'function') {
+        launcher.registerBudgetStopTarget(verificationRound.callId,verifierAbortController);
+      }
     }
     let rawResult;
     try {
       rawResult = await verifierSpec.verify(verifierContext);
     } catch (error) {
+      if (verificationRound?.callId && typeof launcher?.unregisterBudgetStopTarget === 'function') {
+        launcher.unregisterBudgetStopTarget(verificationRound.callId);
+      }
+      if (verificationRound?.callId && verifierAbortController.signal.aborted) {
+        repository.budget.acknowledgeBudgetStop({
+          callId:verificationRound.callId,confirmed:true,
+          evidence:{ verifierReturned:false }
+        });
+      }
       if (verificationRound && repository.budget) {
         repository.budget.markVerificationUncertain({
           verificationRunId:verificationRound.id
@@ -1014,6 +1028,15 @@ export function createMissionRunLifecycleService({
       }
       throw lifecycleError('RUN_VERIFICATION_UNAVAILABLE',
         `独立验证器无法完成验证：${error?.code || 'VERIFIER_ERROR'}`);
+    }
+    if (verificationRound?.callId && typeof launcher?.unregisterBudgetStopTarget === 'function') {
+      launcher.unregisterBudgetStopTarget(verificationRound.callId);
+    }
+    if (verificationRound?.callId && verifierAbortController.signal.aborted) {
+      repository.budget.acknowledgeBudgetStop({
+        callId:verificationRound.callId,confirmed:true,
+        evidence:{ verifierReturned:true }
+      });
     }
     if (verificationRound?.callId) {
       settleVerifierBudget(trusted.projectId, verificationRound.callId, rawResult);
