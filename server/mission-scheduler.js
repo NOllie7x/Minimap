@@ -43,8 +43,6 @@ function issue(error) {
     code: typeof error?.code === 'string' ? error.code : 'SCHEDULER_ERROR',
     status: Number.isSafeInteger(error?.status) ? error.status : 500,
     message: typeof error?.message === 'string' ? error.message : String(error),
-    ...(error?.preflightFailureSource
-      ? { preflightFailureSource: error.preflightFailureSource } : {}),
     details: error?.details && typeof error.details === 'object'
       ? structuredClone(error.details) : {}
   };
@@ -322,8 +320,7 @@ export function createMissionScheduler({
             missionId: mission.missionId,
             runId: run.id
           });
-          if ((settled.error.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
-              || settled.error.preflightFailureSource === 'adapter')
+          if (settled.error.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
               && currentRun.state === 'dispatching'
               && currentDispatch?.status === 'claimed'
               && currentRun.leaseOwner === actor

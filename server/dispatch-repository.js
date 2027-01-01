@@ -2447,6 +2447,10 @@ export function createDispatchRepository({
   const recordPreflightFailure = command('preflight-failed',
     fenced+' failureCode failureSummary', (input,row) => {
       assertLease(input,row,['claimed']);
+      if (cancellationRequested(row)) {
+        conflict('RUN_CANCELLATION_REQUESTED',
+          'Run 已收到取消请求，启动前失败不能覆盖取消事实');
+      }
       if (row.run.process_id || row.run.executor_session_id || row.run.started_at) {
         conflict('RUN_LAUNCH_EVIDENCE_CONFLICT',
           '未发许可的 claimed Run 不应已有进程或启动证据');

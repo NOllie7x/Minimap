@@ -31,8 +31,9 @@ import {
   readProviderRateLimitState
 } from '../server/provider-rate-limit-state.js';
 import {
-  createProviderRateLimitObservation
+  createProviderRateLimitObservation, readProviderRateLimitObservation
 } from '../server/provider-rate-limit-observation.js';
+import { createDispatchControl } from '../server/dispatch-control.js';
 import {
   baseBudget, baseCapabilities, basePermission, completeSupportedStatuses,
   createFixtureRuntimeMatrix, fixtureIdentity
@@ -12275,6 +12276,1372 @@ async function r7CrossEntryCompositionAndSelfReview() {
   console.log('ok: R7-06 cross-entry disposition, budget, historical replay and late-observation combinations preserve one current authority');
 }
 
+async function r8ManagedPreparationFailuresCloseOnlyCurrentClaims() {
+  {
+    const base = '2026-12-27T12:00:00.000Z';
+    const time = createControllableClock(base);
+    const setup = await createWorktreeFixture({
+      name: 'scheduler-r8-01-prepared',
+      clock: time.clock,
+      workstreams: fixture => [
+        workstream(fixture, 'A', {
+          tools: ['read_file', 'write_file', 'create_artifact'],
+          budget: {
+            ...workstream(fixture, 'A').budget,
+            cost_micros: 1000
+          }
+        }),
+        workstream(fixture, 'B')
+      ],
+      planBuilder: (fixture, streams) => planV2(fixture, streams, {
+        max_parallel: 1
+      })
+    });
+    const createAutomation = () => {
+      const scheduler = createMissionScheduler({
+        ...setup, actor: 'r8-01-prepared'
+      });
+      const supervisor = createRunSupervisor({
+        scheduler,
+        worktreeManager: setup.manager,
+        integrationManager: setup.integration,
+        runRecoveryService: setup.recovery
+      });
+      return { scheduler, supervisor };
+    };
+    let automation = createAutomation();
+    try {
+      let firstError = null;
+      for (const seconds of [0, 2, 31, 62, 93]) {
+        if (seconds === 31) {
+          automation.supervisor.stop();
+          await automation.scheduler.waitForIdle();
+          automation = createAutomation();
+        }
+        time.set(new Date(Date.parse(base) + seconds * 1000).toISOString());
+        const { scan } = await automation.supervisor.runOnce({
+          recover: seconds === 0 || seconds === 31
+        });
+        await automation.scheduler.waitForIdle();
+        if (seconds === 0) firstError = scan.errors[0]?.error ?? null;
+
+        const runA = row(setup, `SELECT r.state,d.status,r.lease_generation AS generation
+          FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
+          JOIN tasks t ON t.id=r.task_id WHERE t.workstream_key='A'`);
+        const runB = row(setup, `SELECT r.state,d.status,r.lease_generation AS generation
+          FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
+          JOIN tasks t ON t.id=r.task_id WHERE t.workstream_key='B'`);
+        assert.equal(runA.state, 'failed');
+        assert.equal(runA.status, 'closed');
+        assert.equal(runA.generation, 1);
+        if (seconds >= 2) {
+          assert.equal(runB.state, 'completed');
+          assert.equal(runB.status, 'closed');
+        }
+      }
+      assert.equal(firstError?.code, 'PERMISSION_DENIED');
+      assert.deepEqual(firstError?.details?.tools, ['run_tests']);
+      assert.equal(setup.adapterCounter.calls, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events e
+        JOIN agent_runs r ON r.id=e.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE t.workstream_key='A' AND e.type='run.preflight_failed'`).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events e
+        JOIN agent_runs r ON r.id=e.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE t.workstream_key='A' AND e.type='run.failure_policy_evaluated'`).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events e
+        JOIN agent_runs r ON r.id=e.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE t.workstream_key='A' AND e.type='run.launch_requested'`).n, 0);
+      const policy = row(setup, `SELECT e.payload_json FROM run_events e
+        JOIN agent_runs r ON r.id=e.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE t.workstream_key='A' AND e.type='run.failure_policy_evaluated'`);
+      const expectedDecision = JSON.parse(policy.payload_json).decisionId ? 1 : 0;
+      assert.equal(row(setup, `SELECT count(*) AS n FROM human_decisions h
+        JOIN agent_runs r ON r.id=h.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE t.workstream_key='A'
+          AND json_extract(h.context_json,'$.kind')='run_failure_policy'`).n,
+      expectedDecision);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ), null);
+    } finally {
+      automation.supervisor.stop();
+      await automation.scheduler.waitForIdle().catch(() => {});
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-01-mission-slot-sources',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 1,
+      maxParallel: 1,
+      memory: true,
+      workstreamOverrides: key => key === 'A'
+        ? { tools: ['read_file', 'write_file', 'create_artifact'] } : {}
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: 'slot-a' }
+      );
+      const runB = await createR4QueuedRun(
+        setup, setup.taskByKey('B'), { suffix: 'slot-b' }
+      );
+      const claimedA = await claimR4QueuedRun(setup, runA, {
+        actor: 'worker', idempotencyKey: 'r8-01-claim-a'
+      });
+      assert.equal(claimedA.generation, 1);
+      await assert.rejects(() => claimR4QueuedRun(setup, runB, {
+        actor: 'worker', idempotencyKey: 'r8-01-claim-b-blocked'
+      }), { code: 'MISSION_CONCURRENCY_LIMIT' });
+
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const outsider = createTrustedMissionRunContext({
+        actor: 'r8-01-outsider',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch']
+      });
+      const unauthorized = await capturedRejection(() => launcher.launch(
+        outsider, {
+          runId: runA.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-outsider'
+        }
+      ));
+      assert.equal(unauthorized?.code, 'PERMISSION_DENIED');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'claimed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runA.runId).n, 0);
+
+      const preparedFailure = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: runA.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-authoritative'
+        }
+      ));
+      assert.equal(preparedFailure?.code, 'PERMISSION_DENIED');
+      assert.deepEqual(preparedFailure?.details?.tools, ['run_tests']);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runA.runId).n, 1);
+
+      const claimedB = await claimR4QueuedRun(setup, runB, {
+        actor: 'worker', idempotencyKey: 'r8-01-claim-b-after-close'
+      });
+      assert.equal(claimedB.generation, 1);
+      const completedB = await launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r8-01-launch-b'
+      });
+      assert.equal(completedB.dispatchStatus, 'exited');
+      assert.equal(counter.calls, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runA.runId).n, 1);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-01-atomic-close',
+      workstreamKeys: ['A', 'B', 'C'],
+      concurrencyLimit: 3,
+      maxParallel: 3,
+      memory: true,
+      workstreamOverrides: () => ({
+        tools: ['read_file', 'write_file', 'create_artifact']
+      })
+    });
+    try {
+      const runs = {};
+      for (const key of ['A', 'B', 'C']) {
+        runs[key] = await createR4ClaimedRun(
+          setup, setup.taskByKey(key), { suffix: `atomic-${key}` }
+        );
+      }
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      const attemptRace = async (key, race) => {
+        const run = runs[key];
+        const repository = {
+          ...setup.repository,
+          recordPreflightFailure(input) {
+            race(input);
+            return setup.repository.recordPreflightFailure(input);
+          }
+        };
+        const launcher = r7Launcher(setup, {
+          repository, adapters: [adapter]
+        });
+        const failure = await capturedRejection(() => launcher.launch(
+          r7WorkerContext(setup), {
+            runId: run.runId,
+            expectedGeneration: 1,
+            idempotencyKey: `r8-01-race-${key}`
+          }
+        ));
+        assert.equal(failure?.code, 'PERMISSION_DENIED');
+        assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+          WHERE run_id=? AND type='run.preflight_failed'`, run.runId).n, 0);
+        return run;
+      };
+
+      await attemptRace('A', input => {
+        setup.repository.beginRunLaunch({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: input.runId,
+          actor: 'worker',
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-race-permit'
+        });
+      });
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runs.A.runId).status, 'starting');
+      assert.equal(row(setup, `SELECT state FROM agent_runs
+        WHERE id=?`, runs.A.runId).state, 'dispatching');
+
+      await attemptRace('B', input => {
+        const current = setup.repository.getAgentRun({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          id: input.runId
+        });
+        setup.repository.cancelClaimedRun({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: input.runId,
+          actor: 'worker',
+          expectedVersion: current.version,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-race-cancel'
+        });
+      });
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runs.B.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT state FROM agent_runs
+        WHERE id=?`, runs.B.runId).state, 'cancelled');
+
+      await attemptRace('C', input => {
+        setup.repository.releaseRunLease({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: input.runId,
+          actor: 'worker',
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-race-release'
+        });
+        setup.repository.claimRunLease({
+          projectId: setup.projectId,
+          missionId: setup.missionId,
+          runId: input.runId,
+          actor: 'worker',
+          ttlSeconds: 300,
+          idempotencyKey: 'r8-01-race-reclaim'
+        });
+      });
+      const renewed = row(setup, `SELECT d.status,r.lease_generation AS generation
+        FROM run_dispatches d JOIN agent_runs r ON r.id=d.run_id
+        WHERE r.id=?`, runs.C.runId);
+      assert.equal(renewed.status, 'claimed');
+      assert.equal(renewed.generation, 2);
+
+      const control = createDispatchControl({
+        deadlineAt: Date.parse(setup.testClock.readIso()) + 60000
+      });
+      const controlledWorker = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch'],
+        control
+      });
+      control.revoke();
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const stopped = await capturedRejection(() => launcher.launch(
+        controlledWorker, {
+          runId: runs.C.runId,
+          expectedGeneration: 2,
+          idempotencyKey: 'r8-01-revoked-control'
+        }
+      ));
+      assert.equal(stopped?.code, 'SCHEDULER_DISPATCH_STOPPED');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runs.C.runId).status, 'claimed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runs.C.runId).n, 0);
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-01-reused-error-source',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2,
+      memory: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'reused-source-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'reused-source-b' }
+      );
+      const shared = Object.freeze(Object.assign(
+        new Error('shared trusted-layer failure'), { code: 'AUTH_FAILED' }
+      ));
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => { throw shared; };
+      const adapterLauncher = r7Launcher(setup, { adapters: [adapter] });
+      const adapterFailure = await capturedRejection(() => adapterLauncher.launch(
+        r7WorkerContext(setup), {
+          runId: runA.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-adapter-shared-error'
+        }
+      ));
+      assert.equal(adapterFailure, shared);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'closed');
+
+      const authorizeLauncher = createMissionRunLauncher({
+        repository: setup.repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        currentTime: () => setup.testClock.readIso(),
+        authorize: () => { throw shared; }
+      });
+      const authorizeFailure = await capturedRejection(() => authorizeLauncher.launch(
+        r7WorkerContext(setup), {
+          runId: runB.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-authorize-shared-error'
+        }
+      ));
+      assert.equal(authorizeFailure, shared);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'claimed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runB.runId).n, 0);
+      adapter.preflight = () => { throw 'raw-adapter-failure'; };
+      const rawLauncher = r7Launcher(setup, { adapters: [adapter] });
+      const rawFailure = await capturedRejection(() => rawLauncher.launch(
+        r7WorkerContext(setup), {
+          runId: runB.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-adapter-raw-error'
+        }
+      ));
+      assert.equal(rawFailure, 'raw-adapter-failure');
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runB.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, runB.runId).n, 1);
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-01-close-reply-lost',
+      workstreamKeys: ['A'],
+      memory: true,
+      workstreamOverrides: {
+        A: { tools: ['read_file', 'write_file', 'create_artifact'] }
+      }
+    });
+    try {
+      const run = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'close-reply-lost' }
+      );
+      let replyLost = false;
+      const repository = {
+        ...setup.repository,
+        recordPreflightFailure(input) {
+          const receipt = setup.repository.recordPreflightFailure(input);
+          if (!replyLost) {
+            replyLost = true;
+            throw new Error('r8-01 close reply lost after commit');
+          }
+          return receipt;
+        }
+      };
+      const counter = { calls: 0, observations: [] };
+      const adapter = createR4Adapter(setup, { counter });
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const failure = await capturedRejection(() => launcher.launch(
+        r7WorkerContext(setup), {
+          runId: run.runId,
+          expectedGeneration: 1,
+          idempotencyKey: 'r8-01-close-reply-lost'
+        }
+      ));
+      assert.equal(failure?.code, 'PERMISSION_DENIED');
+      assert.equal(replyLost, true);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, run.runId).status, 'closed');
+      assert.equal(row(setup, `SELECT state FROM agent_runs
+        WHERE id=?`, run.runId).state, 'failed');
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.preflight_failed'`, run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.failure_policy_evaluated'`,
+      run.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE operation='preflight-failed'`).n, 1);
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R8-01 deterministic managed preparation failures close one current Attempt while authorization, stop, permit, cancel and generation changes remain authoritative');
+}
+
+async function r8RateLimitSettlementFailuresStayPerInvocation() {
+  const base = async (name, runKeys) => {
+    const setup = createR4LightFixture({
+      name, workstreamKeys: runKeys, memory: true
+    });
+    const failures = new Map();
+    const seen = new Map();
+    const failing = new Set();
+    setup.database.function('r8_fail_settlement', runId => {
+      if (!failing.has(runId)) return 0;
+      const count = failures.get(runId) ?? 0;
+      if (count >= 3) return 0;
+      failures.set(runId, count + 1);
+      return 1;
+    });
+    setup.database.exec(`
+      CREATE TABLE r8_settlement_missing(
+        bad TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER r8_settlement_trip
+      AFTER INSERT ON run_events
+      WHEN NEW.type='scheduler.provider_rate_limit'
+        AND r8_fail_settlement(NEW.run_id)=1
+      BEGIN
+        INSERT INTO r8_settlement_missing VALUES ('missing');
+      END;
+    `);
+    const repository = {
+      ...setup.repository,
+      deferRateLimitedRun(input, observation) {
+        const facts = readProviderRateLimitObservation(observation);
+        assert.ok(facts?.invocationId);
+        const list = seen.get(input.runId) ?? [];
+        list.push(facts.invocationId);
+        seen.set(input.runId, list);
+        return setup.repository.deferRateLimitedRun(input, observation);
+      }
+    };
+    const counter = { calls: 0, observations: [] };
+    const adapter = createR4Adapter(setup, { counter });
+    let preflightCalls = 0;
+    adapter.preflight = () => {
+      preflightCalls += 1;
+      throw createRuntimeError('RATE_LIMITED', `${name} preflight`);
+    };
+    const launcher = r7Launcher(setup, {
+      repository, adapters: [adapter]
+    });
+    const attempt = async (run, key) => {
+      let outcome = await launcher.launch(r7WorkerContext(setup), {
+        runId: run.runId,
+        expectedGeneration: 1,
+        idempotencyKey: key
+      }).catch(error => error);
+      for (let retry = 0; retry < 2
+        && outcome?.code === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED'
+        && typeof outcome.retrySettlement === 'function'; retry += 1) {
+        outcome = await outcome.retrySettlement().catch(error => error);
+      }
+      return outcome;
+    };
+    const status = runId => launcher.status(
+      r7WorkerContext(setup, ['status']), { runId }
+    );
+    return {
+      setup, failures, failing, seen, counter, launcher, attempt, status,
+      preflightCalls: () => preflightCalls
+    };
+  };
+
+  {
+    const lane = await base('r8-02-success-peer', ['A', 'B']);
+    const { setup } = lane;
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'success-peer-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'success-peer-b' }
+      );
+      lane.failing.add(runA.runId);
+      const failedA = await lane.attempt(runA, 'r8-02-a-failed');
+      assert.equal(failedA?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED');
+      const succeededB = await lane.attempt(runB, 'r8-02-b-success');
+      assert.equal(succeededB.rateLimited, true);
+      assert.equal(succeededB.queued, true);
+      const uuidA = lane.seen.get(runA.runId)[0];
+      const uuidB = lane.seen.get(runB.runId)[0];
+      assert.notEqual(uuidA, uuidB);
+      assert.deepEqual(new Set(lane.seen.get(runA.runId)), new Set([uuidA]));
+      assert.deepEqual(new Set(lane.seen.get(runB.runId)), new Set([uuidB]));
+      const failuresA = lane.status(runA.runId).rateLimitSettlementFailures;
+      assert.equal(failuresA.length, 1);
+      assert.equal(failuresA[0].invocationId, uuidA);
+      assert.equal(failuresA[0].attempts, 3);
+      assert.equal(failuresA[0].terminal, true);
+      assert.deepEqual(
+        lane.status(runB.runId).rateLimitSettlementFailures, []
+      );
+      assert.equal(lane.preflightCalls(), 2);
+      assert.equal(lane.counter.calls, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE operation='rate-limit-defer' AND run_id=?`, runA.runId).n, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+      runA.runId).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const lane = await base('r8-02-failure-peer', ['A', 'B']);
+    const { setup } = lane;
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'failure-peer-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'failure-peer-b' }
+      );
+      lane.failing.add(runA.runId);
+      lane.failing.add(runB.runId);
+      await lane.attempt(runA, 'r8-02-failing-a');
+      await lane.attempt(runB, 'r8-02-failing-b');
+      const failuresA = lane.status(runA.runId).rateLimitSettlementFailures;
+      const failuresB = lane.status(runB.runId).rateLimitSettlementFailures;
+      assert.equal(failuresA.length, 1);
+      assert.equal(failuresB.length, 1);
+      assert.notEqual(failuresA[0].invocationId, failuresB[0].invocationId);
+      assert.equal(failuresA[0].invocationId, lane.seen.get(runA.runId)[0]);
+      assert.equal(failuresB[0].invocationId, lane.seen.get(runB.runId)[0]);
+      assert.deepEqual(
+        [failuresA[0].attempts, failuresB[0].attempts], [3, 3]
+      );
+      assert.deepEqual(
+        [failuresA[0].terminal, failuresB[0].terminal], [true, true]
+      );
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      ), null);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE operation='rate-limit-defer'`).n, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const lane = await base('r8-02-same-run', ['A']);
+    const { setup } = lane;
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'same-run-a' }
+      );
+      lane.failing.add(runA.runId);
+      await lane.attempt(runA, 'r8-02-same-one');
+      lane.failures.clear();
+      await lane.attempt(runA, 'r8-02-same-two');
+      const failures = lane.status(runA.runId).rateLimitSettlementFailures;
+      assert.equal(failures.length, 2);
+      assert.equal(new Set(failures.map(item => item.invocationId)).size, 2);
+      assert.deepEqual(
+        failures.map(item => item.attempts).sort(), [3, 3]
+      );
+      assert.ok(failures.every(item => item.terminal === true));
+      assert.equal(lane.seen.get(runA.runId).length, 6);
+      assert.equal(new Set(lane.seen.get(runA.runId)).size, 2);
+      assert.equal(lane.preflightCalls(), 2);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const lane = await base('r8-02-detached-peer', ['A', 'B']);
+    const { setup } = lane;
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'detached-peer-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'detached-peer-b' }
+      );
+      lane.failing.add(runA.runId);
+      await lane.attempt(runA, 'r8-02-detached-a');
+      const uuidA = lane.seen.get(runA.runId)[0];
+      await releaseClaimed(setup, runA.runId, 1, 'r8-02-detached-release');
+      const reclaimed = await claimR4QueuedRun(setup, runA, {
+        actor: 'worker', idempotencyKey: 'r8-02-detached-reclaim'
+      });
+      assert.equal(reclaimed.generation, 2);
+      await lane.attempt(runB, 'r8-02-detached-b-success');
+      const viewA = lane.status(runA.runId);
+      assert.equal(viewA.rateLimitSettlementFailure, null);
+      assert.equal(viewA.rateLimitSettlementFailures.length, 1);
+      assert.equal(viewA.rateLimitSettlementFailures[0].invocationId, uuidA);
+      assert.equal(viewA.rateLimitSettlementFailures[0].generation, 1);
+      assert.equal(viewA.rateLimitSettlementFailures[0].attempts, 3);
+      assert.equal(viewA.rateLimitSettlementFailures[0].terminal, true);
+      assert.equal(
+        readProviderRateLimitState(setup.database, setup.identity.provider)
+          ?.status, 'exhausted'
+      );
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+      runA.runId).n, 0);
+      assert.equal(lane.preflightCalls(), 2);
+      assert.equal(lane.counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R8-02 rate-limit settlement failures keep one trusted UUID per actual invocation, survive peer success and remain visible after generation changes');
+}
+
+async function r8PublicReplayIsConsistentAfterSettlementRetries() {
+  const modes = ['normal', 'commit-rollback', 'reply-lost'];
+  for (const mode of modes) {
+    const setup = createR4LightFixture({
+      name: `r8-03-manual-${mode}`, workstreamKeys: ['A'], memory: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: `manual-${mode}` }
+      );
+      const counter = { calls: 0, observations: [] };
+      const entered = gate();
+      const release = Promise.withResolvers();
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        if (preflightCalls === 1) {
+          entered.open();
+          return release.promise;
+        }
+      };
+      if (mode === 'commit-rollback') {
+        let failOnce = true;
+        setup.database.function('r8_03_fail_once', () => {
+          if (!failOnce) return 0;
+          failOnce = false;
+          return 1;
+        });
+        setup.database.exec(`
+          CREATE TABLE r8_03_missing(
+            bad TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED
+          );
+          CREATE TRIGGER r8_03_trip AFTER INSERT ON run_events
+          WHEN NEW.type='scheduler.provider_rate_limit'
+            AND r8_03_fail_once()=1
+          BEGIN INSERT INTO r8_03_missing VALUES ('missing'); END;
+        `);
+      }
+      const publicKey = `r8-03-public-${mode}`;
+      let lost = false;
+      let invocationId = null;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          if (input.idempotencyKey === publicKey) {
+            invocationId = readProviderRateLimitObservation(observation)
+              ?.invocationId ?? null;
+          }
+          const result = setup.repository.deferRateLimitedRun(
+            input, observation
+          );
+          if (mode === 'reply-lost' && input.idempotencyKey === publicKey
+              && !lost) {
+            lost = true;
+            throw new Error('r8-03 reply lost after commit');
+          }
+          return result;
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const first = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      }).catch(error => error);
+      await withDeadline(entered.promise, `R8-03 ${mode} Adapter entry`, 5000);
+      const winner = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      });
+      assert.equal(winner.dispatchStatus, 'exited');
+      release.reject(createRuntimeError('RATE_LIMITED', `r8-03 ${mode}`));
+      let settled = await first;
+      if (settled?.code === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED') {
+        settled = await settled.retrySettlement();
+      }
+      assert.equal(settled.processStatus, 'starting');
+      assert.equal(settled.replayed, true);
+      assert.equal(settled.launchGranted, false);
+      assert.equal(settled.rateLimited, undefined);
+      assert.ok(invocationId);
+      const publicCommand = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: publicKey
+      });
+      assert.equal(publicCommand.operation, 'launch');
+      const internal = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: `internal:rate-limit-defer:${invocationId}`
+      });
+      assert.equal(internal.operation, 'rate-limit-defer');
+      assert.equal(internal.receipt.requestGeneration, 1);
+      const beforeReplay = row(setup, `SELECT count(*) AS n FROM execution_commands`);
+      const replay = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      });
+      assert.equal(replay.processStatus, settled.processStatus);
+      assert.equal(replay.replayed, true);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands`).n,
+        beforeReplay.n);
+      assert.equal(preflightCalls, 2);
+      assert.equal(counter.calls, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE operation='launch'`).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE operation='rate-limit-defer'`).n, 1);
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      )?.status, 'exhausted');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-03-same-key-rate-limit-peers',
+      workstreamKeys: ['A'],
+      memory: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'same-key-peers' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const firstEntered = gate();
+      const secondEntered = gate();
+      const firstResult = Promise.withResolvers();
+      const secondResult = Promise.withResolvers();
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        if (preflightCalls === 1) {
+          firstEntered.open();
+          return firstResult.promise;
+        }
+        secondEntered.open();
+        return secondResult.promise;
+      };
+      const publicKey = 'r8-03-shared-rate-limit-public';
+      const invocationIds = [];
+      let failSecondOnce = false;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          const facts = readProviderRateLimitObservation(observation);
+          assert.ok(facts?.invocationId);
+          if (invocationIds.length === 0) {
+            invocationIds.push(facts.invocationId);
+          } else if (facts.invocationId !== invocationIds[0]) {
+            if (!invocationIds.includes(facts.invocationId)) {
+              invocationIds.push(facts.invocationId);
+            }
+            if (!failSecondOnce) {
+              failSecondOnce = true;
+              throw new Error('r8-03 second peer transient settlement failure');
+            }
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const first = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      });
+      await withDeadline(firstEntered.promise, 'R8-03 first peer entry', 5000);
+      const second = launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      }).catch(error => error);
+      await withDeadline(secondEntered.promise, 'R8-03 second peer entry', 5000);
+      firstResult.reject(createRuntimeError('RATE_LIMITED', 'first peer'));
+      const publicWinner = await first;
+      assert.equal(publicWinner.rateLimited, true);
+      assert.equal(publicWinner.queued, true);
+      assert.equal(publicWinner.replayed, false);
+      secondResult.reject(createRuntimeError('RATE_LIMITED', 'second peer'));
+      const failedSecond = await second;
+      assert.equal(
+        failedSecond?.code, 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED'
+      );
+      const settledSecond = await failedSecond.retrySettlement();
+      assert.equal(settledSecond.rateLimited, true);
+      assert.equal(settledSecond.queued, true);
+      assert.equal(settledSecond.replayed, true);
+      assert.equal(settledSecond.dispatchStatus, publicWinner.dispatchStatus);
+      assert.equal(settledSecond.rateLimit?.revision,
+        publicWinner.rateLimit?.revision);
+      assert.equal(invocationIds.length, 2);
+      assert.notEqual(invocationIds[0], invocationIds[1]);
+      const publicReceipt = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: publicKey
+      });
+      assert.equal(publicReceipt.operation, 'rate-limit-defer');
+      assert.equal(
+        publicReceipt.receipt.preflightInvocationId, invocationIds[0]
+      );
+      const internalReceipt = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: `internal:rate-limit-defer:${invocationIds[1]}`
+      });
+      assert.equal(internalReceipt.operation, 'rate-limit-defer');
+      assert.equal(
+        internalReceipt.receipt.preflightInvocationId, invocationIds[1]
+      );
+      assert.deepEqual(
+        launcher.status(r7WorkerContext(setup, ['status']), {
+          runId: runA.runId
+        }).rateLimitSettlementFailures,
+        []
+      );
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      )?.revision, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, runA.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+      runA.runId).n, 1);
+      assert.equal(preflightCalls, 2);
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+
+  for (const mode of modes) {
+    const setup = createR4LightFixture({
+      name: `r8-03-auto-${mode}`,
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2,
+      memory: true
+    });
+    try {
+      const runA = await createR4QueuedRun(
+        setup, setup.taskByKey('A'), { suffix: `auto-${mode}-a` }
+      );
+      await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: `auto-${mode}-b` }
+      );
+      const counter = { calls: 0, observations: [] };
+      const entered = gate();
+      const release = Promise.withResolvers();
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        if (preflightCalls === 1) {
+          entered.open();
+          return release.promise;
+        }
+      };
+      if (mode === 'commit-rollback') {
+        let failOnce = true;
+        setup.database.function('r8_03_auto_fail_once', () => {
+          if (!failOnce) return 0;
+          failOnce = false;
+          return 1;
+        });
+        setup.database.exec(`
+          CREATE TABLE r8_03_auto_missing(
+            bad TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED
+          );
+          CREATE TRIGGER r8_03_auto_trip AFTER INSERT ON run_events
+          WHEN NEW.type='scheduler.provider_rate_limit'
+            AND r8_03_auto_fail_once()=1
+          BEGIN INSERT INTO r8_03_auto_missing VALUES ('missing'); END;
+        `);
+      }
+      let lost = false;
+      let invocationId = null;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          const facts = readProviderRateLimitObservation(observation);
+          assert.ok(facts?.invocationId);
+          invocationId = facts.invocationId;
+          const result = setup.repository.deferRateLimitedRun(
+            input, observation
+          );
+          if (mode === 'reply-lost' && !lost) {
+            lost = true;
+            throw new Error('r8-03 auto reply lost after commit');
+          }
+          return result;
+        }
+      };
+      const launcher = createMissionRunLauncher({
+        repository,
+        runtimeMatrix: setup.runtimeMatrix,
+        adapters: [adapter],
+        currentTime: () => setup.testClock.readIso(),
+        rateLimitPolicy: {
+          baseDelaySeconds: 1, maxDelaySeconds: 1, maxAttempts: 1
+        }
+      });
+      const createScheduler = () => createMissionScheduler({
+        repository,
+        lifecycle: setup.lifecycle,
+        launcher,
+        clock: setup.clock,
+        actor: 'r8-03-auto'
+      });
+      const left = createScheduler();
+      const right = createScheduler();
+      const leftScan = await left.scanOnce();
+      await withDeadline(entered.promise, `R8-03 auto ${mode} entry`, 5000);
+      const rightScan = await right.scanOnce();
+      await right.waitForIdle();
+      release.reject(createRuntimeError('RATE_LIMITED', `r8-03 auto ${mode}`));
+      await left.waitForIdle();
+      await new Promise(resolve => setImmediate(resolve));
+      const summary = scan => ({
+        completed: scan.completedLaunches.map(item => item.action),
+        limited: scan.rateLimited.map(item => item.action),
+        errors: scan.errors.map(item => item.error?.code)
+      });
+      assert.deepEqual(summary(leftScan).completed, ['launch_settled']);
+      assert.deepEqual(summary(leftScan).limited, []);
+      assert.deepEqual(summary(leftScan).errors, []);
+      assert.deepEqual(summary(rightScan).completed, ['launch_settled']);
+      assert.deepEqual(summary(rightScan).limited, []);
+      assert.deepEqual(summary(rightScan).errors, []);
+      assert.ok(invocationId);
+      assert.equal(setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'r8-03-auto',
+        idempotencyKey: `internal:rate-limit-defer:${invocationId}`
+      }).operation, 'rate-limit-defer');
+      assert.equal(counter.calls, 1);
+      assert.equal(preflightCalls, 2);
+      assert.equal(row(setup, `SELECT status FROM run_dispatches
+        WHERE run_id=?`, runA.runId).status, 'exited');
+      assert.equal(readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      )?.status, 'exhausted');
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R8-03 first settlement, rollback retry, lost-reply retry and automatic scans expose one public winner while preserving the private rate-limit settlement');
+}
+
+async function r8CrossCycleRollbackPreservesNewCycleAndApproval() {
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-04-cross-cycle',
+      workstreamKeys: ['A', 'B'],
+      concurrencyLimit: 2,
+      maxParallel: 2
+    });
+    let reopened = null;
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'cross-a' }
+      );
+      const runB = await createR4ClaimedRun(
+        setup, setup.taskByKey('B'), { suffix: 'cross-b' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const entered = gate();
+      const delayed = Promise.withResolvers();
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        if (preflightCalls === 1) {
+          entered.open();
+          return delayed.promise;
+        }
+        throw createRuntimeError('RATE_LIMITED', `r8-04 preflight ${preflightCalls}`);
+      };
+      let failNext = false;
+      setup.database.function('r8_04_fail_next', () => {
+        if (!failNext) return 0;
+        failNext = false;
+        return 1;
+      });
+      setup.database.exec(`
+        CREATE TABLE r8_04_missing(
+          bad TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED
+        );
+        CREATE TRIGGER r8_04_trip AFTER INSERT ON run_events
+        WHEN NEW.type='scheduler.provider_rate_limit'
+          AND r8_04_fail_next()=1
+        BEGIN INSERT INTO r8_04_missing VALUES ('missing'); END;
+      `);
+      const publicKey = 'r8-04-original-public';
+      let capturedInput = null;
+      let capturedObservation = null;
+      let capturedInvocationId = null;
+      const repository = {
+        ...setup.repository,
+        deferRateLimitedRun(input, observation) {
+          if (input.idempotencyKey === publicKey) {
+            capturedInput = input;
+            capturedObservation = observation;
+            capturedInvocationId = readProviderRateLimitObservation(observation)
+              ?.invocationId ?? null;
+          }
+          return setup.repository.deferRateLimitedRun(input, observation);
+        }
+      };
+      const launcher = r7Launcher(setup, {
+        repository, adapters: [adapter]
+      });
+      const control = createDispatchControl({
+        deadlineAt: Date.parse(setup.testClock.readIso()) + 60000
+      });
+      const originalContext = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch', 'status'],
+        control
+      });
+      const original = launcher.launch(originalContext, {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      }).then(value => ({ value }), error => ({ error }));
+      await withDeadline(entered.promise, 'R8-04 original Adapter entry', 5000);
+
+      control.revoke();
+      setup.repository.releaseRunLease({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        runId: runA.runId,
+        actor: 'worker',
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      });
+      const reclaimedA = await claimR4QueuedRun(setup, runA, {
+        actor: 'worker', idempotencyKey: 'r8-04-reclaim-a'
+      });
+      assert.equal(reclaimedA.generation, 2);
+      const stopped = await withDeadline(
+        original, 'R8-04 stopped original caller', 5000
+      );
+      assert.equal(stopped.error?.code, 'SCHEDULER_DISPATCH_STOPPED');
+      assert.equal(setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: publicKey
+      }).operation, 'release');
+
+      const bLimit = await launcher.launch(r7WorkerContext(setup), {
+        runId: runB.runId,
+        expectedGeneration: 1,
+        idempotencyKey: 'r8-04-b-limit'
+      });
+      assert.equal(bLimit.rateLimited, true);
+      const firstLimit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(firstLimit.revision, 1);
+      assert.equal(firstLimit.status, 'exhausted');
+      assert.ok(firstLimit.decisionId);
+      approveProviderRecovery(
+        setup, firstLimit.decisionId, 'r8-04-approve-b'
+      );
+      const reclaimedB = await claimR4QueuedRun(setup, runB, {
+        actor: 'worker', idempotencyKey: 'r8-04-reclaim-b-clear'
+      });
+      assert.equal(reclaimedB.generation, 2);
+      const cleared = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(cleared.status, 'cleared');
+      assert.equal(cleared.revision, 2);
+
+      const aNewCycle = await launcher.launch(r7WorkerContext(setup), {
+        runId: runA.runId,
+        expectedGeneration: 2,
+        idempotencyKey: 'r8-04-a-new-cycle'
+      });
+      assert.equal(aNewCycle.rateLimited, true);
+      assert.equal(aNewCycle.dispatchStatus, 'queued');
+      const newLimit = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(newLimit.revision, 3);
+      assert.equal(newLimit.status, 'exhausted');
+      assert.ok(newLimit.decisionId);
+      assert.notEqual(newLimit.decisionId, firstLimit.decisionId);
+      approveProviderRecovery(
+        setup, newLimit.decisionId, 'r8-04-approve-new-cycle'
+      );
+      const approvedBeforeLate = providerRecoveryView(setup);
+      assert.deepEqual(approvedBeforeLate.effectiveIds, [newLimit.decisionId]);
+      assert.deepEqual(approvedBeforeLate.pendingIds, []);
+      const beforeLateA = row(setup, `SELECT r.version,r.state,
+          r.lease_generation AS generation,d.status
+        FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
+        WHERE r.id=?`, runA.runId);
+      assert.equal(beforeLateA.state, 'dispatching');
+      assert.equal(beforeLateA.generation, 2);
+      assert.equal(beforeLateA.status, 'queued');
+
+      failNext = true;
+      delayed.reject(createRuntimeError('RATE_LIMITED', 'r8-04 late original'));
+      await waitForCondition(() => Boolean(capturedInvocationId)
+          && row(setup, `SELECT count(*) AS n FROM execution_commands
+            WHERE operation='rate-limit-defer'
+              AND command_key=?`,
+          `internal:rate-limit-defer:${capturedInvocationId}`).n === 1
+          && row(setup, `SELECT count(*) AS n FROM run_events
+            WHERE run_id=? AND type='run.provider_rate_limit_observed'
+              AND json_extract(payload_json,'$.generation')=1`,
+          runA.runId).n === 1,
+      'R8-04 stale observation settlement', 10000);
+
+      const internalReceipt = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: `internal:rate-limit-defer:${capturedInvocationId}`
+      });
+      assert.equal(internalReceipt.operation, 'rate-limit-defer');
+      assert.equal(
+        internalReceipt.receipt.preflightInvocationId, capturedInvocationId
+      );
+      assert.equal(internalReceipt.receipt.requestGeneration, 1);
+      assert.equal(internalReceipt.receipt.generation, 2);
+      assert.equal(setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: publicKey
+      }).operation, 'release');
+      const afterLateA = row(setup, `SELECT r.version,r.state,
+          r.lease_generation AS generation,d.status
+        FROM agent_runs r JOIN run_dispatches d ON d.run_id=r.id
+        WHERE r.id=?`, runA.runId);
+      assert.deepEqual(afterLateA, beforeLateA);
+      const stateAfterLate = readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      );
+      assert.equal(stateAfterLate.revision, 3);
+      assert.equal(stateAfterLate.status, 'exhausted');
+      assert.equal(stateAfterLate.decisionId, newLimit.decisionId);
+      assert.deepEqual(
+        providerRecoveryView(setup).effectiveIds, [newLimit.decisionId]
+      );
+      assert.equal(row(setup, `SELECT count(*) AS n FROM execution_commands
+        WHERE operation='launch'`).n, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'
+          AND json_extract(payload_json,'$.generation')=1`, runA.runId).n, 0);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'
+          AND json_extract(payload_json,'$.generation')=2`, runA.runId).n, 1);
+      assert.equal(preflightCalls, 3);
+      assert.equal(counter.calls, 0);
+
+      reopened = new DatabaseSync(setup.databaseFile);
+      const reopenedRepository = createRepository({
+        database: reopened,
+        clock: setup.clock,
+        runtimeMatrix: setup.runtimeMatrix
+      });
+      const durable = reopenedRepository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: `internal:rate-limit-defer:${capturedInvocationId}`
+      });
+      assert.equal(durable.operation, 'rate-limit-defer');
+      assert.equal(durable.receipt.preflightInvocationId, capturedInvocationId);
+      const providerBeforeReplay = providerRateLimitSnapshot(setup);
+      const versionBeforeReplay = afterLateA.version;
+      const replayed = reopenedRepository.deferRateLimitedRun(
+        capturedInput, capturedObservation
+      );
+      assert.equal(replayed.replayed, true);
+      assert.equal(replayed.preflightInvocationId, capturedInvocationId);
+      assert.equal(row(setup, `SELECT version FROM agent_runs WHERE id=?`,
+        runA.runId).version, versionBeforeReplay);
+      assert.deepEqual(providerRateLimitSnapshot(setup), providerBeforeReplay);
+      assert.deepEqual(
+        providerRecoveryView(setup).effectiveIds, [newLimit.decisionId]
+      );
+      assert.equal(preflightCalls, 3);
+      assert.equal(counter.calls, 0);
+    } finally {
+      reopened?.close();
+      await setup.cleanup();
+    }
+  }
+
+  {
+    const setup = createR4LightFixture({
+      name: 'r8-04-same-cycle-control',
+      workstreamKeys: ['A'],
+      memory: true
+    });
+    try {
+      const runA = await createR4ClaimedRun(
+        setup, setup.taskByKey('A'), { suffix: 'same-cycle-a' }
+      );
+      const counter = { calls: 0, observations: [] };
+      const entered = gate();
+      const delayed = Promise.withResolvers();
+      let preflightCalls = 0;
+      const adapter = createR4Adapter(setup, { counter });
+      adapter.preflight = () => {
+        preflightCalls += 1;
+        if (preflightCalls === 1) {
+          entered.open();
+          return delayed.promise;
+        }
+        throw createRuntimeError('RATE_LIMITED', 'r8-04 unexpected replay');
+      };
+      let failOnce = true;
+      setup.database.function('r8_04_same_cycle_fail', () => {
+        if (!failOnce) return 0;
+        failOnce = false;
+        return 1;
+      });
+      setup.database.exec(`
+        CREATE TABLE r8_04_same_cycle_missing(
+          bad TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED
+        );
+        CREATE TRIGGER r8_04_same_cycle_trip AFTER INSERT ON run_events
+        WHEN NEW.type='scheduler.provider_rate_limit'
+          AND r8_04_same_cycle_fail()=1
+        BEGIN INSERT INTO r8_04_same_cycle_missing VALUES ('missing'); END;
+      `);
+      const publicKey = 'r8-04-same-cycle-public';
+      const launcher = r7Launcher(setup, { adapters: [adapter] });
+      const control = createDispatchControl({
+        deadlineAt: Date.parse(setup.testClock.readIso()) + 60000
+      });
+      const context = createTrustedMissionRunContext({
+        actor: 'worker',
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        role: 'worker',
+        actions: ['launch'],
+        control
+      });
+      const original = launcher.launch(context, {
+        runId: runA.runId,
+        expectedGeneration: 1,
+        idempotencyKey: publicKey
+      }).then(value => ({ value }), error => ({ error }));
+      await withDeadline(entered.promise, 'R8-04 same-cycle entry', 5000);
+      control.revoke();
+      const stopped = await withDeadline(
+        original, 'R8-04 same-cycle stopped caller', 5000
+      );
+      assert.equal(stopped.error?.code, 'SCHEDULER_DISPATCH_STOPPED');
+      delayed.reject(createRuntimeError('RATE_LIMITED', 'r8-04 same-cycle'));
+      await waitForCondition(() => readProviderRateLimitState(
+        setup.database, setup.identity.provider
+      )?.revision === 1
+          && row(setup, `SELECT status FROM run_dispatches
+            WHERE run_id=?`, runA.runId).status === 'queued',
+      'R8-04 same-cycle settlement', 10000);
+      const receipt = setup.repository.getExecutionCommandReceipt({
+        projectId: setup.projectId,
+        missionId: setup.missionId,
+        actor: 'worker',
+        idempotencyKey: publicKey
+      });
+      assert.equal(receipt.operation, 'rate-limit-defer');
+      assert.equal(receipt.receipt.requestGeneration, 1);
+      assert.equal(receipt.receipt.generation, 1);
+      assert.equal(row(setup, `SELECT lease_generation AS generation
+        FROM agent_runs WHERE id=?`, runA.runId).generation, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.rate_limited'`, runA.runId).n, 1);
+      assert.equal(row(setup, `SELECT count(*) AS n FROM run_events
+        WHERE run_id=? AND type='run.provider_rate_limit_observed'`,
+      runA.runId).n, 0);
+      assert.equal(providerRecoveryView(setup).pendingIds.length, 1);
+      assert.equal(preflightCalls, 1);
+      assert.equal(counter.calls, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  }
+  console.log('ok: R8-04 an old-cycle observation survives rollback, stop, generation and key competition without releasing the new claim, consuming the new approval or replaying execution; the uncleared-cycle control still requeues normally');
+}
+
 const schedulerCases = new Map([
   ['d01', d01aConcurrencyRegression],
   ['d02-state', d02StateOccupancyAndRetirement],
@@ -12317,7 +13684,11 @@ const schedulerCases = new Map([
   ['r7-03-audit', r7AuditIdentityAndFailureBoundaries],
   ['r7-04-owner', r7SettlementOwnershipAndBoundedRetry],
   ['r7-05-guards', r7SynchronousActionGuardsAndRequeueRecheck],
-  ['r7-06-cross', r7CrossEntryCompositionAndSelfReview]
+  ['r7-06-cross', r7CrossEntryCompositionAndSelfReview],
+  ['r8-01-preparation', r8ManagedPreparationFailuresCloseOnlyCurrentClaims],
+  ['r8-02-isolation', r8RateLimitSettlementFailuresStayPerInvocation],
+  ['r8-03-replay', r8PublicReplayIsConsistentAfterSettlementRetries],
+  ['r8-04-cross', r8CrossCycleRollbackPreservesNewCycleAndApproval]
 ]);
 
 function developerCaseSelection(argv) {

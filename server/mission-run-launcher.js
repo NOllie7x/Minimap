@@ -29,7 +29,7 @@ import {
   createDispatchControl, DEFAULT_LAUNCH_TIMEOUT_SECONDS
 } from './dispatch-control.js';
 import {
-  createProviderRateLimitObservation
+  createProviderRateLimitObservation, readProviderRateLimitObservation
 } from './provider-rate-limit-observation.js';
 
 const TRUSTED_CONTEXTS = new WeakSet();
@@ -41,20 +41,15 @@ const inputDeliveryFields = [
   'runId','expectedGeneration','idempotencyKey','requestId','decisionId','deliveryId'
 ];
 const RATE_LIMIT_SETTLEMENT_MAX_ATTEMPTS = 3;
+const PREFLIGHT_FAILURE_WRITE_ATTEMPTS = 3;
 const MAX_PROVIDER_GUARD_RECHECKS = 8;
 const AUDIT_SUMMARY_LIMIT = 1024;
-const PREFLIGHT_PREPARATION_FAILURE_CODES = new Set([
+const CREDENTIAL_INSPECTION_PREPARATION_CODES = new Set([
   'AUTH_FAILED',
   'CREDENTIAL_BACKEND_UNAVAILABLE',
-  'CREDENTIAL_UNAVAILABLE',
-  'CREDENTIAL_SCOPE_MISMATCH',
-  'ADAPTER_UNAVAILABLE',
-  'RUNTIME_BINDING_INVALID',
-  'RUNTIME_CAPABILITY_UNMET',
-  'PROFILE_CONFIG_REQUIRED',
-  'RUN_EXECUTION_POLICY_MISSING',
-  'RUN_EXECUTION_POLICY_INVALID',
-  'DEPENDENCY_BASELINE_REQUIRED',
+  'CREDENTIAL_SCOPE_MISMATCH'
+]);
+const WORKTREE_PREPARATION_CODES = new Set([
   'WORKTREE_MANAGER_UNAVAILABLE',
   'WORKTREE_RECOVERY_REQUIRED',
   'PROJECT_REPOSITORY_NOT_AUTHORIZED',
@@ -229,7 +224,14 @@ export function createMissionRunLauncher({
   }
 
   function settlementFailureKey(observation) {
-    return observation.invocationId;
+    const facts = readProviderRateLimitObservation(observation);
+    if (!facts) {
+      throw createRuntimeError(
+        'PROVIDER_RATE_LIMIT_OBSERVATION_MISMATCH',
+        '限流失败记录缺少受信调用证据'
+      );
+    }
+    return facts.invocationId;
   }
 
   function rememberDetachedSettlementFailure(input, failure, observation) {
@@ -241,7 +243,7 @@ export function createMissionRunLauncher({
       );
     }
     detachedRateLimitSettlementFailures.set(key, {
-      invocationId: observation.invocationId,
+      invocationId: key,
       runId: input.runId,
       generation: input.expectedGeneration,
       sequence: ++settlementFailureSequence,
@@ -282,6 +284,58 @@ export function createMissionRunLauncher({
     );
   }
 
+  function publicSettlementResult(settlementInput, observation, receipt) {
+    const facts = readProviderRateLimitObservation(observation);
+    const ownReceipt = receipt?.preflightInvocationId === facts?.invocationId;
+    const replayInput = {
+      projectId: settlementInput.projectId,
+      missionId: settlementInput.missionId,
+      runId: settlementInput.runId,
+      actor: settlementInput.actor,
+      expectedGeneration: settlementInput.expectedGeneration,
+      idempotencyKey: settlementInput.idempotencyKey,
+      ...(settlementInput.requestId
+        ? { requestId: settlementInput.requestId } : {})
+    };
+    let previous = null;
+    try {
+      previous = repository.assertRunLaunchCommandAvailable(replayInput);
+    } catch (error) {
+      if (error?.code === 'IDEMPOTENCY_KEY_CONFLICT') {
+        return rateLimitLaunchResult(
+          replayInput.runId, receipt, receipt?.replayed === true
+        );
+      }
+      throw error;
+    }
+    if (!previous) {
+      return rateLimitLaunchResult(
+        replayInput.runId, receipt, receipt?.replayed === true
+      );
+    }
+    if (previous.operation === 'launch') {
+      return replayLaunchResult(replayInput.runId, {
+        ...previous.receipt,
+        replayed: true
+      });
+    }
+    if (previous.operation === 'rate-limit-defer' && ownReceipt
+        && previous.receipt?.preflightInvocationId === facts.invocationId) {
+      return rateLimitLaunchResult(
+        replayInput.runId, receipt, receipt?.replayed === true
+      );
+    }
+    if (['rate-limit-defer', 'rate-limit-requeue']
+      .includes(previous.operation)) {
+      return rateLimitLaunchResult(
+        replayInput.runId, previous.receipt, true
+      );
+    }
+    return rateLimitLaunchResult(
+      replayInput.runId, receipt, receipt?.replayed === true
+    );
+  }
+
   function createRateLimitSettlementFailure(
     settlementInput, observation, error, attempts, maximumAttempts
   ) {
@@ -312,10 +366,10 @@ export function createMissionRunLauncher({
           const receipt = repository.deferRateLimitedRun(
             settlementInput, observation
           );
-          forgetDetachedSettlementFailure(observation);
-          state.settledResult = rateLimitLaunchResult(
-            settlementInput.runId, receipt, receipt.replayed === true
+          state.settledResult = publicSettlementResult(
+            settlementInput, observation, receipt
           );
+          forgetDetachedSettlementFailure(observation);
           return state.settledResult;
         } catch (nextError) {
           state.error = rateLimitSettlementError(
@@ -353,10 +407,14 @@ export function createMissionRunLauncher({
       const receipt = repository.deferRateLimitedRun(
         settlementInput, observation
       );
+      const result = publicSettlementResult(
+        settlementInput, observation, receipt
+      );
       forgetDetachedSettlementFailure(observation);
       return {
         ok: true,
-        receipt
+        receipt,
+        result
       };
     } catch (error) {
       if (Number.isSafeInteger(error?.status)
@@ -406,6 +464,36 @@ export function createMissionRunLauncher({
       throw createRuntimeError('CLOCK_FAILURE', 'Launcher 时钟无效');
     }
     return milliseconds;
+  }
+
+  function verifyLaunchWorkspace(input, classification) {
+    const classify = error => {
+      if (WORKTREE_PREPARATION_CODES.has(error?.code)) {
+        classification.source = 'managed-preparation';
+      }
+      return error;
+    };
+    try {
+      return Promise.resolve(worktreeManager.verifyRunWorkspace(input))
+        .catch(error => { throw classify(error); });
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  function inspectCredentialBinding(input, classification) {
+    const classify = error => {
+      if (CREDENTIAL_INSPECTION_PREPARATION_CODES.has(error?.code)) {
+        classification.source = 'managed-preparation';
+      }
+      return error;
+    };
+    try {
+      return Promise.resolve(credentialStore.inspectBinding(input))
+        .catch(error => { throw classify(error); });
+    } catch (error) {
+      throw classify(error);
+    }
   }
 
   function controlError(reason, stage) {
@@ -517,7 +605,7 @@ export function createMissionRunLauncher({
     }
   }
 
-  async function assertRunBaselineCurrent(trusted, run, stage) {
+  async function assertRunBaselineCurrent(trusted, run, stage, classification) {
     if (!run) return;
     const requirement = runRequiresDependencyProof({
       repository,
@@ -528,6 +616,7 @@ export function createMissionRunLauncher({
     });
     if (!integrationManager) {
       if (requirement.required) {
+        classification.source = 'managed-preparation';
         throw createRuntimeError('DEPENDENCY_BASELINE_REQUIRED',
           '依赖前驱的写 Run 需要受信前驱证明服务，当前服务实例未配置', {
             details: {
@@ -538,17 +627,29 @@ export function createMissionRunLauncher({
       }
       return;
     }
-    await integrationManager.assertRunBaselineCurrent({
-      projectId: trusted.projectId,
-      missionId: trusted.missionId,
-      runId: run.id,
-      stage
-    });
+    try {
+      await integrationManager.assertRunBaselineCurrent({
+        projectId: trusted.projectId,
+        missionId: trusted.missionId,
+        runId: run.id,
+        stage
+      });
+    } catch (error) {
+      if (error?.code === 'DEPENDENCY_BASELINE_REQUIRED') {
+        classification.source = 'managed-preparation';
+      }
+      throw error;
+    }
   }
 
   async function preflight(
-    trusted, request, control, launchInput, reconcileProviderGuard = null
+    trusted, request, control, launchInput, reconcileProviderGuard = null,
+    classification
   ) {
+    const managedPreparationError = error => {
+      classification.source = 'managed-preparation';
+      return error;
+    };
     function guarded(operation) {
       for (let attempt = 0; ; attempt += 1) {
         try {
@@ -618,7 +719,7 @@ export function createMissionRunLauncher({
     if (worktreeManager) {
       managedWorkspace = await awaitControlled(
         control,
-        () => worktreeManager.verifyRunWorkspace({
+        () => verifyLaunchWorkspace({
           projectId:trusted.projectId,
           missionId:trusted.missionId,
           runId:run.id,
@@ -626,7 +727,7 @@ export function createMissionRunLauncher({
           requireClean:run.workspaceMode !== 'read_only',
           expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
           requireActive:run.workspaceMode !== 'read_only'
-        }),
+        }, classification),
         'pre-adapter-workspace'
       );
       assertControlUsable(control, 'pre-adapter-workspace');
@@ -641,7 +742,7 @@ export function createMissionRunLauncher({
       }
     }
     await awaitControlled(
-      control, () => assertRunBaselineCurrent(trusted, run, 'pre-adapter'),
+      control, () => assertRunBaselineCurrent(trusted, run, 'pre-adapter', classification),
       'pre-adapter-baseline'
     );
     assertControlUsable(control, 'pre-adapter-baseline');
@@ -658,17 +759,17 @@ export function createMissionRunLauncher({
     const snapshot = run.profileSnapshot;
     const preInspected = runtimeMatrix.inspectSnapshot(snapshot);
     if (preInspected.reason !== 'matched' || !preInspected.row) {
-      throw createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 的 Runtime 绑定无效', {
+      throw managedPreparationError(createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 的 Runtime 绑定无效', {
         details: { reason: preInspected.reason }
-      });
+      }));
     }
     if (!snapshot || snapshot.capabilities?.profile_config_version !== PROFILE_CONFIG_VERSION) {
-      throw createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Run 快照缺少版本化执行策略');
+      throw managedPreparationError(createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Run 快照缺少版本化执行策略'));
     }
     try {
       validateRuntimePolicy(snapshot.capabilities);
     } catch (error) {
-      throw createRuntimeError('RUNTIME_BINDING_INVALID', error.message || 'Profile 能力策略无效');
+      throw managedPreparationError(createRuntimeError('RUNTIME_BINDING_INVALID', error.message || 'Profile 能力策略无效'));
     }
     let permissionScope;
     let budget;
@@ -679,8 +780,8 @@ export function createMissionRunLauncher({
           ...ids, runId: run.id
         });
         if (!boundPolicy?.policy) {
-          throw createRuntimeError('RUN_EXECUTION_POLICY_MISSING',
-            'execution Run 缺少服务端有效执行策略绑定');
+          throw managedPreparationError(createRuntimeError('RUN_EXECUTION_POLICY_MISSING',
+            'execution Run 缺少服务端有效执行策略绑定'));
         }
         permissionScope = normalizeStrictPermissionScope(
           boundPolicy.policy.permissionScope
@@ -694,9 +795,9 @@ export function createMissionRunLauncher({
       }
     } catch (error) {
       if (['RUN_EXECUTION_POLICY_MISSING','RUN_EXECUTION_POLICY_INVALID'].includes(error?.code)) {
-        throw error;
+        throw managedPreparationError(error);
       }
-      throw createRuntimeError('PROFILE_CONFIG_REQUIRED', error.message || 'Profile 权限或预算无效');
+      throw managedPreparationError(createRuntimeError('PROFILE_CONFIG_REQUIRED', error.message || 'Profile 权限或预算无效'));
     }
     if (run.agentProfileId !== snapshot.profile_id
         || run.agentProfileVersion !== snapshot.profile_version
@@ -704,7 +805,7 @@ export function createMissionRunLauncher({
         || run.executorType !== snapshot.executor_type
         || run.model !== snapshot.model
         || (run.reasoningLevel ?? null) !== (snapshot.reasoning_level ?? null)) {
-      throw createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 身份与不可变快照不一致');
+      throw managedPreparationError(createRuntimeError('RUNTIME_BINDING_INVALID', 'Run 身份与不可变快照不一致'));
     }
 
     const inspected = preInspected;
@@ -713,14 +814,14 @@ export function createMissionRunLauncher({
     if (comparison.reason !== 'matched' || comparison.matches !== true) {
       if (comparison.unmet.length) {
         const unmet = comparison.unmet[0];
-        throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', `Runtime 能力不满足：${unmet.name}`, {
+        throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', `Runtime 能力不满足：${unmet.name}`, {
           details: { capability: unmet.name, expected: unmet.expected, actual: unmet.actual,
             reason: comparison.reason }
-        });
+        }));
       }
-      throw createRuntimeError('RUNTIME_BINDING_INVALID', 'Runtime 快照未通过受信要求检查', {
+      throw managedPreparationError(createRuntimeError('RUNTIME_BINDING_INVALID', 'Runtime 快照未通过受信要求检查', {
         details: { reason: comparison.reason }
-      });
+      }));
     }
 
     // Adapter identity must exactly match the reviewed matrix row. A generic
@@ -736,56 +837,60 @@ export function createMissionRunLauncher({
       platform: row.platform
     };
     if (row.model !== null && row.model !== run.model) {
-      throw createRuntimeError('RUNTIME_BINDING_INVALID', '精确模型目录行与 Run 模型不一致');
+      throw managedPreparationError(createRuntimeError('RUNTIME_BINDING_INVALID', '精确模型目录行与 Run 模型不一致'));
     }
     const adapter = adapterMap.get(adapterIdentityKey(adapterIdentity));
     if (!adapter) {
-      throw createRuntimeError('ADAPTER_UNAVAILABLE', '当前 Run 没有经服务端注册的可信 Adapter', {
+      throw managedPreparationError(createRuntimeError('ADAPTER_UNAVAILABLE', '当前 Run 没有经服务端注册的可信 Adapter', {
         details: { provider: row.provider, executorType: row.executorType, runtime: row.runtime,
           version: row.version }
-      });
+      }));
     }
-    assertWorkspacePermissions(run.workspaceMode, permissionScope);
+    try {
+      assertWorkspacePermissions(run.workspaceMode, permissionScope);
+    } catch (error) {
+      throw managedPreparationError(error);
+    }
     const missingTools = (adapter.requiredTools || []).filter(tool => !permissionScope.tools.includes(tool));
     if (missingTools.length) {
-      throw createRuntimeError('PERMISSION_DENIED', 'Profile 未授权 Adapter 所需工具', {
+      throw managedPreparationError(createRuntimeError('PERMISSION_DENIED', 'Profile 未授权 Adapter 所需工具', {
         details: { tools: missingTools }
-      });
+      }));
     }
     if (!adapter.enforcement?.workspaceContainment || !adapter.enforcement?.environmentWhitelist
         || !adapter.enforcement?.outputLimit || !adapter.enforcement?.cancellation
         || !adapter.enforcement?.networkDenial) {
-      throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制必要的执行边界', {
+      throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制必要的执行边界', {
         details: {
           capability: 'execution_boundary_enforcement', expected: 'enforced', actual: 'unavailable',
           reason: 'adapter_enforcement_contract'
         }
-      });
+      }));
     }
     if (!adapter.enforcement?.budgetEnforcement) {
-      throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制或核算四项预算', {
+      throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制或核算四项预算', {
         details: {
           capability: 'budget_enforcement', expected: 'enforced', actual: 'unavailable',
           reason: 'adapter_enforcement_contract'
         }
-      });
+      }));
     }
     if (permissionScope.tools.some(tool => tool === 'run_command' || tool === 'run_tests')
         && adapter.enforcement.commandPolicy !== true) {
-      throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制命令策略', {
+      throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', 'Adapter 无法强制命令策略', {
         details: {
           capability: 'command_policy', expected: 'enforced', actual: 'unavailable',
           reason: 'adapter_enforcement_contract'
         }
-      });
+      }));
     }
     if (permissionScope.tools.includes('mcp_tool')) {
       const mcp = runtimeMatrix.compareRequirements(snapshot, { supports_mcp: 'supported' });
       if (mcp.reason !== 'matched' || !mcp.matches) {
         const actual = mcp.unmet.find(item => item.name === 'supports_mcp')?.actual ?? 'unknown';
-        throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', '启用 MCP 工具需要行为级支持证据', {
+        throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', '启用 MCP 工具需要行为级支持证据', {
           details: { capability: 'supports_mcp', expected: 'supported', actual, reason: mcp.reason }
-        });
+        }));
       }
     }
     if (permissionScope.tools.includes('network_request')
@@ -793,12 +898,12 @@ export function createMissionRunLauncher({
       const network = runtimeMatrix.compareRequirements(snapshot, { permission_config: 'supported' });
       if (network.reason !== 'matched' || !network.matches) {
         const actual = network.unmet.find(item => item.name === 'permission_config')?.actual ?? 'unknown';
-        throw createRuntimeError('RUNTIME_CAPABILITY_UNMET', '网络白名单需要可配置权限能力证据', {
+        throw managedPreparationError(createRuntimeError('RUNTIME_CAPABILITY_UNMET', '网络白名单需要可配置权限能力证据', {
           details: {
             capability: 'permission_config', expected: 'supported', actual,
             reason: network.reason
           }
-        });
+        }));
       }
     }
 
@@ -819,7 +924,7 @@ export function createMissionRunLauncher({
       const limit = missionBudget[budgetField];
       if (limit !== undefined) {
         if (!Number.isSafeInteger(limit) || limit < 0) {
-          throw createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Mission 预算无效');
+          throw managedPreparationError(createRuntimeError('PROFILE_CONFIG_REQUIRED', 'Mission 预算无效'));
         }
         if (missionUsage[usageField] >= limit) {
           throw budgetExhausted({ scope: 'mission', budget: budgetField, limit,
@@ -865,6 +970,12 @@ export function createMissionRunLauncher({
       });
     }
     const workspacePath = workspaceObservation.path;
+    let scopeDigest;
+    try {
+      scopeDigest = credentialScopeDigest(permissionScope);
+    } catch (error) {
+      throw managedPreparationError(error);
+    }
     const credentialBinding = {
       projectId: trusted.projectId,
       provider: run.provider,
@@ -872,17 +983,17 @@ export function createMissionRunLauncher({
       model: run.model,
       profileId: run.agentProfileId,
       role: snapshot.role,
-      scopeDigest: credentialScopeDigest(permissionScope),
+      scopeDigest,
       workerId: trusted.actor,
       missionId: trusted.missionId
     };
     const credentialRef = snapshot.credential_ref ?? snapshot.credentialRef ?? null;
     if (adapter.requiresCredential && !credentialRef) {
-      throw createRuntimeError('CREDENTIAL_UNAVAILABLE', 'API Adapter 需要执行凭证引用');
+      throw managedPreparationError(createRuntimeError('CREDENTIAL_UNAVAILABLE', 'API Adapter 需要执行凭证引用'));
     }
     if (credentialRef) {
       if (!credentialStore) {
-        throw createRuntimeError('CREDENTIAL_BACKEND_UNAVAILABLE', '没有可用的安全凭证后端');
+        throw managedPreparationError(createRuntimeError('CREDENTIAL_BACKEND_UNAVAILABLE', '没有可用的安全凭证后端'));
       }
       // A queued Run consumes an approved recovery cycle atomically at claim
       // time. A Run that was already claimed before that approval must consume
@@ -901,9 +1012,9 @@ export function createMissionRunLauncher({
             return providerGuardOutcome(consumed.value);
           }
           assertControlUsable(control, 'pre-adapter-credential');
-          return credentialStore.inspectBinding({
+          return inspectCredentialBinding({
             ref: credentialRef, context: credentialBinding
-          });
+          }, classification);
         },
         'pre-adapter-credential'
       );
@@ -981,7 +1092,7 @@ export function createMissionRunLauncher({
                 if (!['SCHEDULER_DISPATCH_STOPPED',
                   'ADAPTER_PREFLIGHT_TIMEOUT',
                   'ADAPTER_LAUNCH_TIMEOUT'].includes(error?.code)) {
-                  control.preflightFailureSource = 'adapter';
+                  classification.source = 'adapter';
                 }
                 throw error;
               }
@@ -1021,7 +1132,7 @@ export function createMissionRunLauncher({
             'RATE_LIMITED', 'Adapter 预检触发限流', { status: 429 }
           );
           rateLimitSettlementResults.set(
-            limitedError, adapterObservation.settlement.receipt
+            limitedError, adapterObservation.settlement.result
           );
           throw limitedError;
         }
@@ -1054,7 +1165,7 @@ export function createMissionRunLauncher({
     if (worktreeManager) {
       const postAdapterWorkspace = await awaitControlled(
         control,
-        () => worktreeManager.verifyRunWorkspace({
+        () => verifyLaunchWorkspace({
           projectId:trusted.projectId,
           missionId:trusted.missionId,
           runId:run.id,
@@ -1062,7 +1173,7 @@ export function createMissionRunLauncher({
           requireClean:run.workspaceMode !== 'read_only',
           expectedHead:run.workspaceMode === 'read_only' ? null : run.baseCommit,
           requireActive:run.workspaceMode !== 'read_only'
-        }),
+        }, classification),
         'post-adapter-preflight-workspace'
       );
       assertControlUsable(control, 'post-adapter-preflight-workspace');
@@ -1085,7 +1196,7 @@ export function createMissionRunLauncher({
     await awaitControlled(
       control,
       () => assertRunBaselineCurrent(
-        trusted, run, 'post-adapter-preflight'
+        trusted, run, 'post-adapter-preflight', classification
       ),
       'post-adapter-preflight-baseline'
     );
@@ -1191,24 +1302,32 @@ export function createMissionRunLauncher({
 
   async function postPreflightFailure(input, run, error) {
     const serialized = safeErrorMessage(error);
-    try {
-      await Promise.resolve(repository.recordPreflightFailure({
-        projectId: input.projectId,
-        missionId: input.missionId,
-        runId: run.id,
-        actor: input.actor,
-        expectedGeneration: input.generation,
-        idempotencyKey: commandKey(
-          'preflight-failed', run.id, input.generation
-        ),
-        failureCode: serialized.code,
-        failureSummary: serialized.message
-      }));
-      return true;
-    } catch {
-      // A concurrent cancel, recovery or lease change remains authoritative.
-      return false;
+    for (let attempt = 0;
+      attempt < PREFLIGHT_FAILURE_WRITE_ATTEMPTS; attempt += 1) {
+      try {
+        await Promise.resolve(repository.recordPreflightFailure({
+          projectId: input.projectId,
+          missionId: input.missionId,
+          runId: run.id,
+          actor: input.actor,
+          expectedGeneration: input.generation,
+          idempotencyKey: commandKey(
+            'preflight-failed', run.id, input.generation
+          ),
+          failureCode: serialized.code,
+          failureSummary: serialized.message
+        }));
+        return true;
+      } catch (recordError) {
+        if (Number.isSafeInteger(recordError?.status)
+            && recordError.status >= 400 && recordError.status < 500) {
+          // A concurrent cancel, permit, generation change or lease change
+          // remains authoritative and is never overwritten by the close.
+          return false;
+        }
+      }
     }
+    return false;
   }
 
   async function markUncertain(
@@ -1423,24 +1542,19 @@ export function createMissionRunLauncher({
         return false;
       }
     }
+    const classification = { source: null };
     let plan;
     for (let guardAttempt = 0; ; guardAttempt += 1) {
       try {
         const prepared = await preflight(
-          trusted, request, control, launchInput, reconcilePrePermitGuard
+          trusted, request, control, launchInput, reconcilePrePermitGuard,
+          classification
         );
         const guardResult = providerGuardResultOf(prepared);
         if (guardResult) return guardResult;
         plan = prepared;
         break;
       } catch (error) {
-        const replay = error?.code === 'IDEMPOTENCY_KEY_CONFLICT'
-          ? null : replayMatchingLaunchCommand(launchInput);
-        const priorCommand = repository.getExecutionCommandReceipt({
-          ...ids,
-          actor: trusted.actor,
-          idempotencyKey: request.idempotencyKey
-        });
         if (error?.code === 'PROVIDER_RATE_LIMIT_SETTLEMENT_FAILED') {
           // The real Adapter result is held by the retry closure on this error.
           // A later launch request must not disguise the missing settlement as
@@ -1450,18 +1564,9 @@ export function createMissionRunLauncher({
         const deferred = error?.code === 'RATE_LIMITED'
           ? rateLimitSettlementResults.get(error) : null;
         if (deferred) {
-          // A matching launch receipt created while this Adapter preflight was
-          // running remains the public replay result. The real observation was
-          // already settled under its own internal identity.
-          const ownRateLimitReceipt = priorCommand?.operation
-              === 'rate-limit-defer'
-            && priorCommand.receipt?.preflightInvocationId
-              === deferred.preflightInvocationId;
-          if (replay && !ownRateLimitReceipt) return replay;
-          return rateLimitLaunchResult(
-            request.runId, deferred, deferred.replayed === true
-          );
+          return deferred;
         }
+        const replay = replayMatchingLaunchCommand(launchInput);
         if (replay) return replay;
         if (['PROVIDER_RATE_LIMITED', 'RATE_LIMIT_EXHAUSTED']
           .includes(error?.code)
@@ -1474,15 +1579,15 @@ export function createMissionRunLauncher({
           if (rechecked.kind === 'retry'
               && guardAttempt < MAX_PROVIDER_GUARD_RECHECKS) continue;
         }
-        const preparationFailure = PREFLIGHT_PREPARATION_FAILURE_CODES
-          .has(error?.code);
-        const managedPreparationFailure = preparationFailure
-          && isManagedExecutionAttempt();
+        const failureSource = classification.source;
+        const managedPreparationFailure = failureSource
+            === 'managed-preparation'
+          && control.active && isManagedExecutionAttempt();
         if (initialDispatch?.status === 'claimed'
             && error?.code !== 'SCHEDULER_DISPATCH_STOPPED'
             && (
               error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
-              || control.preflightFailureSource === 'adapter'
+              || failureSource === 'adapter'
               || managedPreparationFailure
             )) {
           await postPreflightFailure({
@@ -1500,7 +1605,7 @@ export function createMissionRunLauncher({
       strictCurrent = worktreeManager
         ? await awaitControlled(
           control,
-          () => worktreeManager.verifyRunWorkspace({
+          () => verifyLaunchWorkspace({
             projectId:trusted.projectId,
             missionId:trusted.missionId,
             runId:plan.run.id,
@@ -1509,7 +1614,7 @@ export function createMissionRunLauncher({
             expectedHead:plan.run.workspaceMode === 'read_only'
               ? null : plan.run.baseCommit,
             requireActive:plan.run.workspaceMode !== 'read_only'
-          }),
+          }, classification),
           'pre-permit-workspace'
         )
         : null;
@@ -1520,7 +1625,7 @@ export function createMissionRunLauncher({
       const replay = replayMatchingLaunchCommand(launchInput);
       if (replay) return replay;
       if (error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
-          || control.preflightFailureSource === 'adapter') {
+          || classification.source === 'adapter') {
         await postPreflightFailure({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
         }, plan.run, error);
@@ -1549,7 +1654,7 @@ export function createMissionRunLauncher({
           });
       }
       await awaitControlled(
-        control, () => assertRunBaselineCurrent(trusted, plan.run, 'pre-permit'),
+        control, () => assertRunBaselineCurrent(trusted, plan.run, 'pre-permit', classification),
         'pre-permit-baseline'
       );
       assertControlUsable(control, 'pre-permit-baseline');
@@ -1560,7 +1665,7 @@ export function createMissionRunLauncher({
       assertControlUsable(control, 'pre-permit-authorized');
     } catch (error) {
       if (error?.code === 'ADAPTER_PREFLIGHT_TIMEOUT'
-          || control.preflightFailureSource === 'adapter') {
+          || classification.source === 'adapter') {
         await postPreflightFailure({
           ...ids, actor: trusted.actor, generation: request.expectedGeneration
         }, plan.run, error);
@@ -1674,7 +1779,7 @@ export function createMissionRunLauncher({
         await awaitControlled(
           control,
           () => assertRunBaselineCurrent(
-            trusted, plan.run, 'post-permit'
+            trusted, plan.run, 'post-permit', classification
           ),
           'post-permit-baseline'
         );
@@ -1720,7 +1825,7 @@ export function createMissionRunLauncher({
           assertControlUsable(control, 'post-permit-workspace');
           const postPermitWorkspace = await awaitControlled(
             control,
-            () => worktreeManager.verifyRunWorkspace({
+            () => verifyLaunchWorkspace({
               projectId:trusted.projectId,
               missionId:trusted.missionId,
               runId:plan.run.id,
@@ -1729,7 +1834,7 @@ export function createMissionRunLauncher({
               expectedHead:plan.run.workspaceMode === 'read_only'
                 ? null : plan.run.baseCommit,
               requireActive:plan.run.workspaceMode !== 'read_only'
-            }),
+            }, classification),
             'post-permit-workspace'
           );
           assertControlUsable(control, 'post-permit-workspace');
@@ -1756,7 +1861,7 @@ export function createMissionRunLauncher({
         await awaitControlled(
           control,
           () => assertRunBaselineCurrent(
-            trusted, plan.run, 'post-permit-workspace'
+            trusted, plan.run, 'post-permit-workspace', classification
           ),
           'post-permit-workspace-baseline'
         );
