@@ -1,7 +1,7 @@
 # ADR-0008：顶层调度、Run Supervisor 与 Provider 限流事实
 
-> 状态：§6.1 已实施；第六次独立复验后的 R6 返修已完成实施者专项自测，待架构师独立复验；全量回归按产品负责人要求未执行
-> 日期：2026-12-31
+> 状态：§6.1 已实施；R7-00～06 第七轮集中返修完成，实施者专项与用户明确追加的最终 46/46 全量回归通过，待架构师独立复验
+> 日期：2027-01-01
 > 起点：`c14c499306faed852fa9fe21efa20f22d9804b76`；Schema v12，无新增迁移
 > 关联：[完整清单](../v0.3%20research/Minimap-v0.3-MVP-开发清单-完整实施版.md) §6.1、[ADR-0002](0002-incremental-persistence.md)、[ADR-0004](0004-runtime-adapter-subagent-security-boundary.md)、[ADR-0005](0005-mission-planning-command-authority.md)、[ADR-0006](0006-run-lifecycle-and-recovery.md)、[ADR-0007](0007-worktree-manager.md)
 
@@ -201,3 +201,20 @@ R6 保持 Schema v12，没有新增迁移、表或公共权限入口。长期回
 - `providerRateLimitRecoveryRunIsWaiting` 现同时核对当前有效的 Profile 版本、唯一批准 Plan、Task 归属/状态/未解决依赖与工作区绑定；原/ fresh 决定、`createProviderRateLimitRecoveryDecision`、`resolveHumanDecision`、guard、claim/消费和 `listMissionProviderRateLimits.canRequestRecovery` 读取同一资格。Profile 更新的旧决定不能阻塞另一 Project 的合法等待者，列表也不再对过期 `claimed` 给出相反的恢复提示。
 
 这些改动不改变 R6 的业务边界，不新增持久占位。长期回归新增 `r6-auto-retry`，并扩展 `r6-01`、`r6-02`、`r6-03` 与 `r5-02`；它们覆盖自动/手动恢复、detached 迟到结算、跨连接准入与结算、原键占用、最终消费竞争、旧周期回调、Profile 失效和重复句柄，仍不等同架构师独立复验。
+
+## R7 第七轮集中返修
+
+第七轮把前六轮仍在多个入口重复判断的事实重新归位。根因不是缺少单点断言，而是 Dispatch、Launcher 与 Provider 治理分别保存了预算、当前决定、真实调用和等待资格的一部分，导致组合后出现“零额度先占名额”“旧批准从筛选尾部复活”“等待结束就无人记账”“公共幂等键代替真实调用身份”“准备失败靠换代持续重试”。R7 采用以下共同边界：
+
+- **预算在任何新占位前裁决，并在每个实际效果前复核。** Dispatch Repository 的 `checkEligibility`/`assertRunBudgetCurrent` 是硬预算唯一最终判断；预选、手动/自动领取、动作前、最终许可和 Provider 回队共用。Provider-only 回队不降低预算优先级；守卫误拒后的回队在同一写事务核对持有、取消、并发、最新限制和预算，然后重新裁决，不消费仍可能有效的批准。
+- **一个 exhausted revision 的唯一当前处置由不可变前驱链表达。** 新决定只以当前链尾为前驱，拒绝、取消、过期或暂时无资格的记录仍保留在链中；读取只认链尾。显式治理 `cancelled` 能关闭当前 pending 且不授予新效果，自动 stale 或 Mission blocked 不是取消，不能清限或伪造人工决定。旧开发数据缺少可信顺序时返回需要审计的冲突，不按列表位置或时间任取赢家。
+- **真实观察拥有自己的结算责任。** 公共命令键负责公开回放；进入 Adapter 前生成的进程内身份负责一次真实调用的 Provider 记账。手动首次失败后由调用方持有原观察，自动和延迟路径继续同一观察的剩余次数，总计最多三次；并发句柄合并，成功缓存，持续失败按键与序号保留有界诊断。等待停止、租约或 generation 变化不撤销已经发生的外部效果，也不授予新的回队、许可或调用资格。
+- **回放同时保留原请求代际与现场代际。** 原请求只能以发起时的 generation 匹配；旧结果即使晚于换代提交，也只回放旧代请求。新一代同键是冲突，不因数据库“现在已是新一代”而追认旧结果。
+- **效果前同步检查，效果后只记账。** 凭证读取、Adapter preflight、最终执行和 `execute` 的真实同步入口复核控制、持有、预算和 Provider；有效批准在第一次需要它的动作前消费一次。动作已进入 Adapter 后返回的限制只按原周期结算，不能重新许可。错误摘要先脱敏、后限长并规范化 Unicode；外部错误不靠文本冒充受信限流，回执不写外部 Error 对象。
+- **确定性准备失败关闭当前受管 Attempt。** 生命周期明确托管的 execution Run 在许可前因缺前驱证明、服务/凭证不可用等确定、不可重试原因失败时，原子进入 `failed/closed` 并保存失败事件、策略评估和必要的人工决定。显式 Retry/人工处置才能创建后续 Attempt；旧夹具若没有生命周期绑定则保持原语义。
+
+被拒绝的做法包括：在领取或回队末尾再补查预算；把 Provider 决定只当可过滤集合并在空集时回退；以当前数据库代际解释所有历史回放；把“有人仍持有等待权”当作真实调用记账的前提；在原结算失败后重新调用 Adapter；把自动 stale 等同于用户取消；以及沿用租约换代让确定性准备失败无限尝试。这些做法各自看似局部正确，组合后仍会重复效果、吞掉已发生限制或让失效批准复活。
+
+前驱链复用既有 `human_decisions.context_json`，调用身份与成功/失败诊断仅保存在进程内有界结构；R7 因此继续使用 Schema v12，不新增迁移、表、HTTP 权限面或持久在途占位。缺失可信顺序的旧开发数据选择保守拒绝并提示审计，代价是可能需要人工清理，而不是猜测后放行。生产 Adapter/verifier 仍为空并保持 fail closed。
+
+长期回归位于 S46 的 `r7-01-budget`～`r7-06-cross`，注册表为 42 条；另按新契约调整 S27、S31、原 S46 `r3-02` 和 S40-K02。实施者在固定版本 `dc6aaa7` 上按产品负责人明确追加要求完整执行 `npm.cmd test`，46/46、退出 0、无失败/跳过/未运行/超时；该记录覆盖真实临时 Git/Worktree、SQLite、独立连接和本地 Node，但 Provider/凭证/verifier 远程响应仍为受控替身。它是实施者自测，不代替架构师固定版本独立复验，也不构成阶段最终验收或产品验收。
